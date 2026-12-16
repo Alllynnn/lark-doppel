@@ -16,6 +16,8 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -40,6 +42,22 @@ BINDINGS_FILE = STATE_DIR / "auto-bindings.json"
 BINDINGS_LOCK = STATE_DIR / "auto-bindings.lock"
 DEFAULT_OWNER_COMMAND_CHAT_IDS: Set[str] = set()
 LEGACY_MASTER_THREAD_ID = ""
+PROVIDER_CACHE_FILE = STATE_DIR / "provider-cache.json"
+PROVIDER_CACHE_TTL_SECS = 300
+MEMORY_MD_FILE = Path(os.environ.get("FEISHU_AVATAR_MEMORY_MD", str(STATE_DIR / "MEMORY.md"))).expanduser()
+TASK_CARDS_FILE = Path(os.environ.get("FEISHU_AVATAR_TASK_CARDS", str(STATE_DIR / "task-cards.md"))).expanduser()
+AI_MEMORY_DATA_DIR = Path(os.environ.get("AI_MEMORY_DATA_DIR", str(Path.home() / ".ai-memory" / "data"))).expanduser()
+
+_HEAVY_EXEC_INTENT_RE = re.compile(
+    r"(?:改代码|修\s*bug|修复|合版|合并|发版|上线|部署|重启|关机|清理|删除|删库|防火墙|ssh|服务器|打包|构建|"
+    r"建单|提单|plane|写脚本|跑测试|跑一下|查日志|看日志|源码|代码仓|看下截图|看图|下载|安装|卸载|执行|开工|开始做)",
+    re.IGNORECASE,
+)
+_SEARCH_STOPWORDS = {
+    "一下", "一个", "这个", "那个", "什么", "怎么", "为什么", "请问", "帮忙", "帮我",
+    "可以", "没有", "现在", "最近", "今天", "昨天", "目前", "如何", "是否", "有没有",
+    "老师", "麻烦", "看下", "看一下", "查一下",
+}
 
 
 def _load_json(path: Path, default: Any) -> Any:
@@ -449,6 +467,465 @@ def _lookup_dispatch_history_hints(
     return hits
 
 
+
+def _excluded_master_threads(cfg: Dict[str, Any]) -> Set[str]:
+    excluded = set(LEGACY_MASTER_THREAD_IDS)
+    master_tid = str(cfg.get("master_thread_id") or "").strip()
+    if master_tid:
+        excluded.add(master_tid)
+    for r in (cfg.get("direct_webhook_routes") or []):
+        if isinstance(r, dict):
+            dtid = str(r.get("dispatcher_thread_id") or "").strip()
+            ttid = str(r.get("target_thread_id") or "").strip()
+            if dtid and dtid != ttid:
+                excluded.add(dtid)
+    return excluded
+
+
+def _is_non_worker_source_thread(tid: str, excluded: Set[str]) -> bool:
+    s = str(tid or "").strip()
+    if not s or s in excluded:
+        return True
+    low = s.lower()
+    if low.startswith(("daemon:", "fast_l0:", "moment:", "instant_ack")):
+        return True
+    return False
+
+
+def _parse_iso_dt(raw: str) -> Optional[datetime]:
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    try:
+        return datetime.fromisoformat(s.replace(" ", "T"))
+    except Exception:
+        return None
+
+
+def _format_ago(dt: datetime, now_dt: datetime) -> str:
+    mins = max(0, int(round((now_dt - dt).total_seconds() / 60.0)))
+    if mins < 60:
+        return f"{mins}m ago"
+    hours = int(round(mins / 60.0))
+    return f"{hours}h ago"
+
+
+def build_recent_active_threads(
+    cfg: Dict[str, Any],
+    hours: int = 48,
+    limit: int = 10,
+    bindings_path: Path = BINDINGS_FILE,
+    dispatch_log_path: Optional[Path] = None,
+    now_dt: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    """Orca-inspired 48h cross-session active thread radar for zero-amnesia master rotation & routing."""
+    now = now_dt or datetime.now()
+    cutoff_secs = max(1, int(hours)) * 3600.0
+    excluded = _excluded_master_threads(cfg)
+    pmo_cfg = cfg.get("pmo_collaboration") or {}
+    log_path = dispatch_log_path or Path(str(pmo_cfg.get("dispatch_log_file") or DISPATCH_LOG_FILE)).expanduser()
+
+    merged: Dict[str, Dict[str, Any]] = {}
+
+    def _upsert(
+        tid: str,
+        dt: datetime,
+        title_or_chat: str,
+        chat_id: str,
+        project_id: str,
+        summary: str,
+        source: str,
+    ) -> None:
+        age = (now - dt).total_seconds()
+        if age > cutoff_secs or age < -300:
+            return
+        cur = merged.get(tid)
+        if cur is None or dt > cur["_dt"]:
+            merged[tid] = {
+                "_dt": dt,
+                "thread_id": tid,
+                "title_or_chat": (title_or_chat or (cur["title_or_chat"] if cur else ""))[:80],
+                "chat_id": chat_id or (cur["chat_id"] if cur else ""),
+                "project_id": project_id or (cur["project_id"] if cur else ""),
+                "last_active_at": dt.isoformat(timespec="seconds"),
+                "ago": _format_ago(dt, now),
+                "last_summary": (summary or (cur["last_summary"] if cur else ""))[:140],
+                "source": source,
+            }
+        else:
+            if not cur["project_id"] and project_id:
+                cur["project_id"] = project_id
+            if not cur["title_or_chat"] and title_or_chat:
+                cur["title_or_chat"] = title_or_chat[:80]
+            if not cur["last_summary"] and summary:
+                cur["last_summary"] = summary[:140]
+
+    if log_path.is_file():
+        try:
+            lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-400:]
+        except Exception:
+            lines = []
+        for line in lines:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except Exception:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            tid = str(obj.get("source_thread") or obj.get("target_thread_id") or obj.get("thread_id") or "").strip()
+            if not tid or tid.startswith("daemon:") or tid in excluded:
+                continue
+            dt = _parse_iso_dt(str(obj.get("ts") or ""))
+            if dt is None:
+                continue
+            chat_name = str(obj.get("chat_name") or "").strip()
+            chat_id = str(obj.get("chat_id") or "").strip()
+            summary = str(obj.get("summary") or obj.get("title") or obj.get("note") or "").strip()
+            _upsert(tid, dt, chat_name or chat_id, chat_id, "", summary, "dispatch_log")
+
+    auto_data = _load_json(bindings_path, {"bindings": {}})
+    auto_bindings = auto_data.get("bindings") if isinstance(auto_data, dict) else {}
+    if isinstance(auto_bindings, dict):
+        for bkey, meta in auto_bindings.items():
+            if not isinstance(meta, dict):
+                continue
+            tid = str(meta.get("thread_id") or "").strip()
+            if not tid or tid.startswith("daemon:") or tid in excluded:
+                continue
+            dt = _parse_iso_dt(str(meta.get("updated_at") or ""))
+            if dt is None and meta.get("updated_ts"):
+                try:
+                    dt = datetime.fromtimestamp(float(meta["updated_ts"]))
+                except Exception:
+                    dt = None
+            if dt is None:
+                continue
+            title = str(meta.get("title") or bkey).strip()
+            chat_id = str(meta.get("chat_id") or "").strip()
+            project_id = str(meta.get("project_id") or "").strip()
+            _upsert(tid, dt, title, chat_id, project_id, "", "auto_binding")
+
+    ordered = sorted(merged.values(), key=lambda x: x["_dt"], reverse=True)[: max(1, int(limit))]
+    threads_out = []
+    fp_parts = []
+    for item in ordered:
+        clean = {k: v for k, v in item.items() if k != "_dt"}
+        threads_out.append(clean)
+        fp_parts.append([clean["thread_id"], clean["title_or_chat"], clean["last_summary"], clean["last_active_at"]])
+    fp = hashlib.sha1(json.dumps(fp_parts, ensure_ascii=False).encode("utf-8")).hexdigest()[:12]
+    return {
+        "window_hours": int(hours),
+        "count": len(threads_out),
+        "fingerprint": fp,
+        "threads": threads_out,
+    }
+
+
+def format_recent_active_threads_markdown(radar: Dict[str, Any]) -> str:
+    threads = radar.get("threads") or []
+    if not threads:
+        return "（过去 48 小时内暂无其他活跃业务线程记录）"
+    lines = []
+    for t in threads:
+        tid = t.get("thread_id", "")
+        title = t.get("title_or_chat") or "(未命名)"
+        ago = t.get("ago") or ""
+        summ = t.get("last_summary") or ""
+        proj = t.get("project_id") or ""
+        parts = [f"- `{tid}` | {title} ({ago})"]
+        if proj:
+            parts.append(f"project=`{proj}`")
+        if summ:
+            parts.append(f"最近动态：{summ}")
+        lines.append(" · ".join(parts))
+    return "\n".join(lines)
+
+
+def _acp_mcp_call(tool_name: str, payload: Dict[str, Any], timeout: int = 45) -> Tuple[bool, Dict[str, Any], str]:
+    node_bin = os.environ.get("T3_ACP_MCP_NODE", "").strip()
+    entrypoint = os.environ.get("T3_ACP_MCP_ENTRYPOINT", "").strip()
+    if not node_bin:
+        return False, {}, "T3_ACP_MCP_NODE env var is missing; must be run inside a T3 agent shell."
+    cmd = [node_bin]
+    if entrypoint:
+        cmd.append(entrypoint)
+    cmd.extend(["acp-mcp-call", tool_name, json.dumps(payload, ensure_ascii=False)])
+    env = dict(os.environ)
+    env["ELECTRON_RUN_AS_NODE"] = "1"
+    proc = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=timeout)
+    raw_out = (proc.stdout or "").strip()
+    raw_err = (proc.stderr or "").strip()
+    if proc.returncode != 0:
+        return False, {"stdout": raw_out[:500], "stderr": raw_err[:500]}, f"acp-mcp-call exited {proc.returncode}"
+    try:
+        parsed = json.loads(raw_out) if raw_out else {}
+    except Exception:
+        return False, {"raw": raw_out[:500]}, "non-json response from acp-mcp-call"
+    if isinstance(parsed, dict) and parsed.get("isError"):
+        return False, parsed, f"{tool_name} returned isError"
+    sc = parsed.get("structuredContent") if isinstance(parsed, dict) else None
+    if isinstance(sc, dict):
+        return True, sc, ""
+    return True, parsed if isinstance(parsed, dict) else {"raw": parsed}, ""
+
+
+DEFAULT_FALLBACK_PROVIDER = "antigravity_2"
+
+
+def resolve_active_provider(
+    requested_provider: str = "auto",
+    model: str = "gemini-4-neon",
+    preferred_provider: str = "",
+    acp_call=_acp_mcp_call,
+    cache_ttl_secs: float = 300.0,
+) -> str:
+    """Resolve an enabled T3 provider instanceId dynamically via orchestrator_capabilities.
+
+    - Explicit non-"auto" `requested_provider` is respected as-is.
+    - Uses a lightweight 5-minute file cache (`provider-cache.json`) when using default `_acp_mcp_call`
+      so `router_state.py launch` avoids spawning an extra Node process on every dispatch.
+    - Otherwise prefers `preferred_provider` (if enabled & supports `model`), then
+      `inheritedProviderInstanceId`, then the first enabled provider supporting `model`,
+      falling back to `preferred_provider` -> `inheritedProviderInstanceId` -> `DEFAULT_FALLBACK_PROVIDER`.
+    """
+    req = str(requested_provider or "").strip()
+    if req and req.lower() != "auto":
+        return req
+
+    pref = str(preferred_provider or "").strip()
+    model_str = str(model or "").strip()
+    use_cache = (acp_call is _acp_mcp_call) and cache_ttl_secs > 0
+    cache_key = f"{model_str}|{pref}"
+    if use_cache:
+        cdata = _load_json(PROVIDER_CACHE_FILE, {})
+        if isinstance(cdata, dict):
+            entry = cdata.get(cache_key)
+            if isinstance(entry, dict):
+                ts = float(entry.get("ts") or 0.0)
+                cached_pid = str(entry.get("provider") or "").strip()
+                if cached_pid and (time.time() - ts) < cache_ttl_secs:
+                    return cached_pid
+
+    ok, caps, _err = acp_call("orchestrator_capabilities", {}, timeout=20)
+    if not ok or not isinstance(caps, dict):
+        return pref or DEFAULT_FALLBACK_PROVIDER
+
+    inherited = str(caps.get("inheritedProviderInstanceId") or "").strip()
+    providers = caps.get("providers")
+    if not isinstance(providers, list) or not providers:
+        return pref or inherited or DEFAULT_FALLBACK_PROVIDER
+
+    def _is_enabled(p: Dict[str, Any]) -> bool:
+        if p.get("canRunChildTask") is True:
+            return True
+        constraints = p.get("constraints")
+        if isinstance(constraints, list) and any("disabled" in str(c).lower() for c in constraints):
+            return False
+        return bool(p.get("models"))
+
+    def _supports_model(p: Dict[str, Any], target_model: str) -> bool:
+        if not target_model:
+            return True
+        models = p.get("models")
+        if not isinstance(models, list):
+            return False
+        for m in models:
+            if isinstance(m, dict) and str(m.get("id") or "") == target_model:
+                return True
+            if isinstance(m, str) and m == target_model:
+                return True
+        return False
+
+    enabled_by_id: Dict[str, Dict[str, Any]] = {}
+    enabled_list: List[Dict[str, Any]] = []
+    for p in providers:
+        if not isinstance(p, dict):
+            continue
+        pid = str(p.get("providerInstanceId") or "").strip()
+        if not pid:
+            continue
+        if _is_enabled(p):
+            enabled_by_id[pid] = p
+            enabled_list.append(p)
+
+    chosen = ""
+    if pref and pref in enabled_by_id and _supports_model(enabled_by_id[pref], model_str):
+        chosen = pref
+    elif inherited and inherited in enabled_by_id and _supports_model(enabled_by_id[inherited], model_str):
+        chosen = inherited
+    else:
+        for p in enabled_list:
+            if _supports_model(p, model_str):
+                chosen = str(p.get("providerInstanceId"))
+                break
+    if not chosen:
+        if pref and pref in enabled_by_id:
+            chosen = pref
+        elif inherited and inherited in enabled_by_id:
+            chosen = inherited
+        elif enabled_list:
+            chosen = str(enabled_list[0].get("providerInstanceId"))
+        else:
+            chosen = pref or inherited or DEFAULT_FALLBACK_PROVIDER
+
+    if use_cache and chosen:
+        try:
+            cdata = _load_json(PROVIDER_CACHE_FILE, {})
+            if not isinstance(cdata, dict):
+                cdata = {}
+            cdata[cache_key] = {"provider": chosen, "ts": time.time()}
+            _save_json_atomic(PROVIDER_CACHE_FILE, cdata)
+        except Exception:
+            pass
+    return chosen
+
+
+def _extract_memory_search_query(text: str) -> str:
+    """Extract a concise FTS5-friendly query string from an inbound message."""
+    s = str(text or "").strip()
+    s = re.sub(r"@\S+", " ", s)
+    s = re.sub(r"\[(?:富文本|图片|视频|文件|语音|表情|卡片)\]", " ", s)
+    s = re.sub(r"https?://\S+", " ", s)
+    s = re.sub(r"[^\w\u4e00-\u9fff\-\.]+", " ", s)
+    tokens = [t.strip() for t in s.split() if len(t.strip()) >= 2 and t.strip().lower() not in _SEARCH_STOPWORDS]
+    if not tokens:
+        compact = re.sub(r"\s+", " ", s).strip()
+        return compact[:48]
+    return " ".join(tokens[:6])[:64]
+
+
+def _search_ai_memory_fts(
+    query: str,
+    limit: int = 3,
+    timeout: float = 1.5,
+    data_dir: Path = AI_MEMORY_DATA_DIR,
+) -> List[Dict[str, str]]:
+    """Run local `ai-memory search` (FTS5, ~85ms) and parse concise hits. Fail-open."""
+    q = str(query or "").strip()
+    if len(q) < 2:
+        return []
+    ai_bin = shutil.which("ai-memory") or str(Path.home() / ".local" / "bin" / "ai-memory")
+    if not Path(ai_bin).is_file():
+        return []
+    cmd = [ai_bin]
+    if data_dir.is_dir():
+        cmd.extend(["--data-dir", str(data_dir)])
+    cmd.extend(["search", q, "--limit", str(max(1, min(limit, 5)))])
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except Exception:
+        return []
+    if proc.returncode != 0 or not proc.stdout:
+        return []
+    hits: List[Dict[str, str]] = []
+    cur: Optional[Dict[str, str]] = None
+    for raw_line in proc.stdout.splitlines():
+        line = raw_line.rstrip()
+        if not line or line.startswith(("0 result", "No results")) or re.match(r"^\d+\s+result\(s\)\s+for\b", line):
+            continue
+        m = re.match(r"^\s{2}(\S+\.md)\s+rank=([-\d.]+)", line)
+        if m:
+            if cur:
+                hits.append(cur)
+            cur = {"path": m.group(1), "rank": m.group(2), "title": "", "snippet": ""}
+            continue
+        if cur is not None and line.startswith("    "):
+            clean = re.sub(r"</?mark>", "", line.strip())
+            if not cur["title"]:
+                cur["title"] = clean[:120]
+            else:
+                sep = " " if cur["snippet"] else ""
+                cur["snippet"] = (cur["snippet"] + sep + clean)[:240]
+    if cur:
+        hits.append(cur)
+    return hits[:limit]
+
+
+def _load_memory_md_summary(path: Path = MEMORY_MD_FILE, max_chars: int = 1600) -> str:
+    if not path.is_file():
+        return ""
+    try:
+        txt = path.read_text(encoding="utf-8", errors="ignore").strip()
+    except Exception:
+        return ""
+    if len(txt) <= max_chars:
+        return txt
+    return txt[:max_chars].rstrip() + "\n...(已截断)"
+
+
+def _load_open_task_cards_summary(path: Path = TASK_CARDS_FILE, limit: int = 10) -> Dict[str, Any]:
+    data = _load_json(path, {})
+    cards = data.get("cards") if isinstance(data, dict) else (data if isinstance(data, list) else [])
+    if not isinstance(cards, list):
+        return {"open_count": 0, "waiting_owner": [], "blocked": [], "in_progress_sample": []}
+    waiting: List[Dict[str, str]] = []
+    blocked: List[Dict[str, str]] = []
+    in_prog: List[Dict[str, str]] = []
+    for c in cards:
+        if not isinstance(c, dict):
+            continue
+        st = str(c.get("status") or "").strip().lower()
+        if st in ("done", "closed", "cancelled", "archived"):
+            continue
+        brief = {
+            "id": str(c.get("id") or ""),
+            "title": str(c.get("title") or "")[:70],
+            "owner": str(c.get("owner_label") or c.get("owner") or "")[:40],
+            "waiting_for": str(c.get("waiting_for") or "")[:80],
+        }
+        if st == "waiting_owner":
+            waiting.append(brief)
+        elif st == "blocked":
+            blocked.append(brief)
+        else:
+            in_prog.append(brief)
+    return {
+        "open_count": len(waiting) + len(blocked) + len(in_prog),
+        "waiting_owner": waiting[:limit],
+        "blocked": blocked[:limit],
+        "in_progress_sample": in_prog[:limit],
+    }
+
+
+def _is_fast_answer_candidate(ev: Dict[str, Any], bound: Optional[Dict[str, Any]]) -> bool:
+    """Return True when an event is a strong candidate for L1 direct memory answer inside master router."""
+    if bound is not None:
+        return False
+    if bool(ev.get("has_media")):
+        return False
+    if str(ev.get("event_kind") or "message") == "reaction":
+        return False
+    content = str(ev.get("content") or "").strip()
+    if not content or len(content) > 350:
+        return False
+    if _HEAVY_EXEC_INTENT_RE.search(content):
+        return False
+    return True
+
+
+def _enrich_events(events: List[Dict[str, Any]], cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
+    auto_data = _load_json(BINDINGS_FILE, {"bindings": {}})
+    auto_bindings = auto_data.get("bindings") if isinstance(auto_data, dict) else {}
+    if not isinstance(auto_bindings, dict):
+        auto_bindings = {}
+
+    perms = cfg.get("permissions") or {}
+    static_topics = perms.get("topic_thread_bindings") or {}
+    static_chats = cfg.get("chat_thread_bindings") or {}
+    pmo_cfg = cfg.get("pmo_collaboration") or {}
+    dispatch_log = Path(str(pmo_cfg.get("dispatch_log_file") or DISPATCH_LOG_FILE)).expanduser()
+    env_cfg = larkx_watch.EnvConfig()
+    db_path = env_cfg.db_path
+    cmd_chats = _owner_command_chat_ids(cfg)
+    exclude_threads = {
+        str(cfg.get("master_thread_id") or "").strip(),
+        str(cfg.get("legacy_master_thread_id") or "").strip(),
+        LEGACY_MASTER_THREAD_ID,
+    }
+
 def _enrich_events(events: List[Dict[str, Any]], cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
     auto_data = _load_json(BINDINGS_FILE, {"bindings": {}})
     auto_bindings = auto_data.get("bindings") if isinstance(auto_data, dict) else {}
@@ -551,6 +1028,14 @@ def _enrich_events(events: List[Dict[str, Any]], cfg: Dict[str, Any]) -> List[Di
             item["history_thread_hints"] = _lookup_dispatch_history_hints(
                 dispatch_log, chat_id, sender_name, exclude_threads=exclude_threads, limit=5
             )
+        is_fast = _is_fast_answer_candidate(ev, bound)
+        item["fast_answer_candidate"] = is_fast
+        if is_fast and not (item.get("owner_live_chat") or {}).get("blocked"):
+            q = _extract_memory_search_query(str(ev.get("content") or ""))
+            if len(q) >= 2:
+                hits = _search_ai_memory_fts(q, limit=3, timeout=1.2)
+                if hits:
+                    item["memory_hints"] = hits
         enriched.append(item)
     return enriched
 
@@ -575,23 +1060,26 @@ def cmd_pull(args: argparse.Namespace) -> int:
         prev_data["updated_at"] = datetime.now().isoformat(timespec="seconds")
         _save_json_atomic(proc_path, prev_data)
     guarded_count = sum(1 for e in enriched if (e.get("owner_live_chat") or {}).get("blocked"))
-    print(
-        json.dumps(
-            {
-                "lane": args.lane,
-                "last_processed_id": last_proc,
-                "last_processed_reaction_id": last_proc_react,
-                "max_event_id": max_id,
-                "max_reaction_id": max_react_id,
-                "count": len(enriched),
-                "actionable_count": len(enriched) - guarded_count,
-                "live_chat_guarded_count": guarded_count,
-                "events": enriched,
-            },
-            ensure_ascii=False,
-            indent=2,
-        )
-    )
+    out_payload: Dict[str, Any] = {
+        "lane": args.lane,
+        "last_processed_id": last_proc,
+        "last_processed_reaction_id": last_proc_react,
+        "max_event_id": max_id,
+        "max_reaction_id": max_react_id,
+        "count": len(enriched),
+        "actionable_count": len(enriched) - guarded_count,
+        "live_chat_guarded_count": guarded_count,
+        "events": enriched,
+    }
+    if args.lane == "main_inbox" and enriched:
+        out_payload["recent_active_threads"] = build_recent_active_threads(cfg, hours=48, limit=8)
+        mem_summary = _load_memory_md_summary(MEMORY_MD_FILE, max_chars=1600)
+        if mem_summary:
+            out_payload["memory_summary"] = mem_summary
+        cards_summary = _load_open_task_cards_summary(TASK_CARDS_FILE, limit=10)
+        if cards_summary.get("open_count", 0) > 0:
+            out_payload["open_task_cards"] = cards_summary
+    print(json.dumps(out_payload, ensure_ascii=False, indent=2))
     return 0
 
 
