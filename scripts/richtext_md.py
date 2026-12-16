@@ -9,7 +9,7 @@ into Feishu's native PutMessageRequest(type=2, POST) RichText protobuf tree.
 from __future__ import annotations
 
 import re
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 # Tag constants from larkx.proto.proto_pb2.RichTextElement.Tag
 TAG_TEXT = 1
@@ -26,10 +26,134 @@ TAG_QUOTE = 29
 TAG_CODE = 30
 TAG_CODE_BLOCK = 31
 TAG_HR = 32
+TAG_CODE_BLOCK_V2 = 37
+
+# Feishu RichTextElement.CodeBlockV2Property.Language enum numbers (from lark_all_pb2)
+_CODE_BLOCK_V2_LANGUAGES: Dict[str, int] = {
+    "plain": 0,
+    "plaintext": 0,
+    "plain_text": 0,
+    "text": 0,
+    "txt": 0,
+    "abap": 1,
+    "ada": 2,
+    "apache": 3,
+    "apex": 4,
+    "asm": 5,
+    "assembly": 5,
+    "bash": 6,
+    "zsh": 6,
+    "cs": 7,
+    "csharp": 7,
+    "c#": 7,
+    "c_sharp": 7,
+    "cpp": 8,
+    "c++": 8,
+    "cxx": 8,
+    "cc": 8,
+    "c": 9,
+    "cmake": 10,
+    "cobol": 11,
+    "css": 12,
+    "coffee": 13,
+    "coffeescript": 13,
+    "coffee_script": 13,
+    "d": 14,
+    "dart": 15,
+    "delphi": 16,
+    "diff": 17,
+    "patch": 17,
+    "django": 18,
+    "docker": 19,
+    "dockerfile": 19,
+    "docker_file": 19,
+    "erlang": 20,
+    "fortran": 21,
+    "gherkin": 22,
+    "go": 23,
+    "golang": 23,
+    "graphql": 24,
+    "gql": 24,
+    "groovy": 25,
+    "html": 26,
+    "htm": 26,
+    "htmlbars": 27,
+    "http": 28,
+    "haskell": 29,
+    "hs": 29,
+    "json": 30,
+    "jsonc": 30,
+    "java": 31,
+    "js": 32,
+    "javascript": 32,
+    "jsx": 32,
+    "julia": 33,
+    "kt": 34,
+    "kotlin": 34,
+    "latex": 35,
+    "tex": 35,
+    "lisp": 36,
+    "lua": 37,
+    "matlab": 38,
+    "make": 39,
+    "makefile": 39,
+    "md": 40,
+    "markdown": 40,
+    "nginx": 41,
+    "objc": 42,
+    "objective-c": 42,
+    "objective_c": 42,
+    "glsl": 43,
+    "php": 44,
+    "perl": 45,
+    "pl": 45,
+    "ps": 46,
+    "ps1": 46,
+    "powershell": 46,
+    "pwsh": 46,
+    "prolog": 47,
+    "properties": 48,
+    "ini": 48,
+    "env": 48,
+    "dotenv": 48,
+    "proto": 49,
+    "protobuf": 49,
+    "py": 50,
+    "python": 50,
+    "python3": 50,
+    "r": 51,
+    "rb": 52,
+    "ruby": 52,
+    "rs": 53,
+    "rust": 53,
+    "sas": 54,
+    "scss": 55,
+    "sass": 55,
+    "sql": 56,
+    "scala": 57,
+    "scheme": 58,
+    "sh": 59,
+    "shell": 59,
+    "sol": 60,
+    "solidity": 60,
+    "swift": 61,
+    "toml": 62,
+    "thrift": 63,
+    "ts": 64,
+    "typescript": 64,
+    "tsx": 64,
+    "vbscript": 65,
+    "vbs": 65,
+    "vb": 66,
+    "visual_basic": 66,
+    "xml": 67,
+    "svg": 67,
+    "yaml": 68,
+    "yml": 68,
+}
 
 _RICH_DETECT_PATTERNS = [
     re.compile(r"(?m)^\s{0,3}#{1,6}\s+\S"),          # headings (H1-H6)
-    re.compile(r"(?m)^\s*```"),                       # fenced code block
     re.compile(r"(?m)^\s*[-*•]\s+\S"),                # unordered list
     re.compile(r"(?m)^\s*\d+\.\s+\S"),                # ordered list
     re.compile(r"(?m)^\s*>\s+\S"),                    # blockquote
@@ -54,8 +178,97 @@ _UL_RE = re.compile(r"^(\s*)[-*•]\s+(.*)$")
 _OL_RE = re.compile(r"^(\s*)(\d+)\.\s+(.*)$")
 _QUOTE_RE = re.compile(r"^\s*>\s?(.*)$")
 _HR_RE = re.compile(r"^\s*([-*_])\1{2,}\s*$")
-_FENCE_RE = re.compile(r"^\s*```([A-Za-z0-9_+-]*)\s*$")
+_FENCE_RE = re.compile(r"^([ \t]*)(`{3,}|~{3,})(.*)$")
 _TABLE_SEP_RE = re.compile(r"^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?\s*$")
+
+
+def _find_code_fences(lines: List[str]) -> Iterator[Tuple[int, int, str, str]]:
+    """Yield opening and closing line indices, indent, and marker. EOF acts as a close."""
+    marker = ""
+    for index, line in enumerate(lines):
+        match = _FENCE_RE.fullmatch(line)
+        if not match:
+            continue
+        indent, candidate, info = match.groups()
+        if marker:
+            if (
+                candidate.startswith(marker)
+                and not info.strip(" \t")
+                and len(indent.expandtabs(4)) <= closing_indent_limit
+            ):
+                yield start, index, opening_indent, marker
+                marker = ""
+        elif candidate[0] == "~" or "`" not in info:
+            start, opening_indent, marker = index, indent, candidate
+            closing_indent_limit = len(indent.expandtabs(4)) + 3
+    if marker:
+        yield start, len(lines), opening_indent, marker
+
+
+def _remove_fence_indent(line: str, width: int) -> str:
+    if not width:
+        return line
+    if width % 4:
+        # Preserve visual columns when the shift changes the tab stops.
+        body = line.lstrip(" \t")
+        prefix = line[:len(line) - len(body)]
+        return prefix.expandtabs(4)[width:] + body
+
+    column = 0
+    for index, char in enumerate(line):
+        if char not in " \t":
+            return line[index:]
+        column += 4 - column % 4 if char == "\t" else 1
+        if column >= width:
+            return " " * (column - width) + line[index + 1:]
+    return ""
+
+
+def _dedent_fence_body(lines: List[str], opening_indent: str) -> List[str]:
+    width = len(opening_indent.expandtabs(4))
+    for line in lines:
+        if not width:
+            return lines
+        body = line.lstrip(" \t")
+        if body:
+            indent = line[:len(line) - len(body)]
+            width = min(width, len(indent.expandtabs(4)))
+    return [_remove_fence_indent(line, width) for line in lines]
+
+
+def normalize_fenced_code_blocks(
+    text: str, transform_prose: Optional[Callable[[str], str]] = None,
+) -> str:
+    """Move fenced blocks to column one for Feishu Markdown and leave code literal."""
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    lines = normalized.split("\n")
+    trailing_newline = lines[-1] == "" and bool(normalized)
+    if trailing_newline:
+        lines.pop()
+
+    out: List[str] = []
+    cursor = 0
+    for start, end, indent, marker in _find_code_fences(lines):
+        if start > cursor:
+            prose = "\n".join(lines[cursor:start])
+            if transform_prose:
+                prose = transform_prose(prose)
+            out.extend(prose.split("\n"))
+        if out and out[-1].strip():
+            out.append("")
+        out.append(lines[start][len(indent):])
+        out.extend(_dedent_fence_body(lines[start + 1:end], indent))
+        out.append(lines[end].strip(" \t") if end < len(lines) else marker)
+        cursor = end + 1
+        if cursor < len(lines) and lines[cursor].strip():
+            out.append("")
+
+    if not cursor:
+        return transform_prose(text) if transform_prose else text
+    if cursor < len(lines):
+        prose = "\n".join(lines[cursor:])
+        out.append(transform_prose(prose) if transform_prose else prose)
+    return "\n".join(out) + ("\n" if trailing_newline else "")
 
 
 def _split_table_row(line: str) -> List[str]:
@@ -103,7 +316,10 @@ def has_rich_markdown(text: str, title: Optional[str] = None) -> bool:
         return True
     if not text:
         return False
-    return any(p.search(text) for p in _RICH_DETECT_PATTERNS)
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    return any(p.search(text) for p in _RICH_DETECT_PATTERNS) or next(
+        _find_code_fences(lines), None,
+    ) is not None
 
 
 def _encode_varint(n: int) -> bytes:
@@ -119,10 +335,18 @@ def _encode_varint(n: int) -> bytes:
     return bytes(out)
 
 
-def _encode_pb_str(field_num: int, value: str) -> bytes:
-    raw = value.encode("utf-8")
+def _encode_pb_varint(field_num: int, value: int) -> bytes:
+    tag = (field_num << 3) | 0
+    return _encode_varint(tag) + _encode_varint(value)
+
+
+def _encode_pb_bytes(field_num: int, raw: bytes) -> bytes:
     tag = (field_num << 3) | 2
     return _encode_varint(tag) + _encode_varint(len(raw)) + raw
+
+
+def _encode_pb_str(field_num: int, value: str) -> bytes:
+    return _encode_pb_bytes(field_num, value.encode("utf-8"))
 
 
 def _encode_anchor_property(href: str, text_content: str) -> bytes:
@@ -130,9 +354,40 @@ def _encode_anchor_property(href: str, text_content: str) -> bytes:
     return _encode_pb_str(1, href) + _encode_pb_str(2, text_content) + _encode_pb_str(3, text_content)
 
 
-def _encode_code_block_property(code_text: str) -> bytes:
-    # Feishu CodeBlockProperty: 2 = content (string)
-    return _encode_pb_str(2, code_text)
+def _resolve_code_block_v2_language(lang: str) -> int:
+    raw = (lang or "").strip()
+    if not raw:
+        return 0
+    token = raw.split(None, 1)[0].lower()
+    return _CODE_BLOCK_V2_LANGUAGES.get(token, 0)
+
+
+def _encode_code_block_v2_property(code_lines: List[str], lang: str = "") -> bytes:
+    """Encode Feishu RichTextElement.CodeBlockV2Property (tag=37).
+
+    Modern Feishu desktop/mobile clients render legacy CODE_BLOCK (tag=31) without
+    legacy styleRefs as an empty 1-line box ("1."). CODE_BLOCK_V2 (tag=37) stores
+    each line as LineContent { contents: [Content { content: line, type: TEXT(0) }] }.
+    """
+    expanded: List[str] = []
+    for raw_line in code_lines:
+        norm = raw_line.replace("\r\n", "\n").replace("\r", "\n")
+        expanded.extend(norm.split("\n"))
+    if not expanded:
+        expanded = [""]
+    parts = [_encode_pb_varint(1, _resolve_code_block_v2_language(lang))]
+    for line in expanded:
+        token_msg = _encode_pb_str(1, line) + _encode_pb_varint(2, 0)
+        line_msg = _encode_pb_bytes(1, token_msg)
+        parts.append(_encode_pb_bytes(2, line_msg))
+    parts.append(_encode_pb_varint(4, 0))  # wordWrap = False
+    parts.append(_encode_pb_varint(5, 0))  # version = 0
+    return b"".join(parts)
+
+
+def _encode_code_block_property(code_text: str, lang: str = "") -> bytes:
+    # Backward-compatible alias encoding CodeBlockV2Property lines.
+    return _encode_code_block_v2_property(code_text.split("\n") if code_text else [""], lang=lang)
 
 
 def _strip_markdown_inline(text: str) -> str:
@@ -279,12 +534,12 @@ class _RichTextBuilder:
 
     def add_code_block(self, code_lines: List[str], lang: str = "") -> str:
         code_text = "\n".join(code_lines)
-        child_id = self.add_text(code_text)
         self.plain_lines.append(code_text)
+        # CODE_BLOCK_V2 (tag=37) is a leaf element with NO childIds (attaching TEXT children
+        # causes Feishu server to linkify URLs inside hidden children and duplicates decoded text).
         return self._add_elem(
-            TAG_CODE_BLOCK,
-            prop_bytes=_encode_code_block_property(code_text),
-            child_ids=[child_id],
+            TAG_CODE_BLOCK_V2,
+            prop_bytes=_encode_code_block_v2_property(code_lines, lang=lang),
         )
 
     def add_hr(self) -> str:
@@ -329,6 +584,7 @@ def build_post_richtext(
 
     b = _RichTextBuilder(proto_mod, cid_fn, pm_content.richText)
     lines = markdown_text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    fences = {start: (end, indent) for start, end, indent, _ in _find_code_fences(lines)}
     top_ids: List[str] = []
 
     i = 0
@@ -341,18 +597,13 @@ def build_post_richtext(
             i += 1
             continue
 
-        # Fenced code block ```...```
-        fm = _FENCE_RE.match(line)
-        if fm:
-            lang = fm.group(1) or ""
-            code_lines: List[str] = []
-            i += 1
-            while i < n and not _FENCE_RE.match(lines[i]):
-                code_lines.append(lines[i])
-                i += 1
-            if i < n:
-                i += 1  # consume closing ```
+        if i in fences:
+            end, indent = fences[i]
+            open_match = _FENCE_RE.fullmatch(line)
+            lang = open_match.group(3).strip() if open_match else ""
+            code_lines = _dedent_fence_body(lines[i + 1:end], indent)
             top_ids.append(b.add_code_block(code_lines, lang=lang))
+            i = end + 1
             continue
 
         # Horizontal rule
@@ -386,7 +637,7 @@ def build_post_richtext(
             headers = _split_table_row(line)
             i += 2
             rows: List[List[str]] = []
-            while i < n and "|" in lines[i] and lines[i].strip():
+            while i < n and i not in fences and "|" in lines[i] and lines[i].strip():
                 rows.append(_split_table_row(lines[i]))
                 i += 1
             t_items = _format_table_as_items(headers, rows)

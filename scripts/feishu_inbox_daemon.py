@@ -163,11 +163,11 @@ def _init_cursor(cursor_path: Path, legacy_path: Path, db_path: Path) -> int:
     return last_id
 
 
-def _read_processed_cursors(path: Path) -> Tuple[int, int]:
-    """Return (last_processed_id, last_processed_reaction_id)."""
+def _read_lane_cursor_state(path: Path) -> Tuple[int, int, int, int]:
+    """Return (last_processed_id, last_processed_reaction_id, last_pulled_id, last_pulled_reaction_id)."""
     data = _load_json(path)
     if not data:
-        return 0, 0
+        return 0, 0, 0, 0
 
     def _int_from(keys: Tuple[str, ...]) -> int:
         for key in keys:
@@ -178,7 +178,17 @@ def _read_processed_cursors(path: Path) -> Tuple[int, int]:
                 return int(val)
         return 0
 
-    return _int_from(("last_processed_id", "last_id")), _int_from(("last_processed_reaction_id",))
+    proc_id = _int_from(("last_processed_id", "last_id"))
+    proc_react = _int_from(("last_processed_reaction_id",))
+    pulled_id = max(proc_id, _int_from(("last_pulled_id",)))
+    pulled_react = max(proc_react, _int_from(("last_pulled_reaction_id",)))
+    return proc_id, proc_react, pulled_id, pulled_react
+
+
+def _read_processed_cursors(path: Path) -> Tuple[int, int]:
+    """Return (last_processed_id, last_processed_reaction_id)."""
+    proc_id, proc_react, _, _ = _read_lane_cursor_state(path)
+    return proc_id, proc_react
 
 
 def _read_processed_cursor(path: Path) -> int:
@@ -1536,7 +1546,9 @@ def _flush_lane_wakeups(
         if latest_queued_id <= 0 and latest_queued_react_id <= 0:
             continue
 
-        processed_id, processed_react_id = _read_processed_cursors(lane["processed_cursor_file"])
+        processed_id, processed_react_id, pulled_id, pulled_react_id = _read_lane_cursor_state(
+            lane["processed_cursor_file"]
+        )
         msg_pending = latest_queued_id > processed_id
         react_pending = latest_queued_react_id > processed_react_id
         if not msg_pending and not react_pending:
@@ -1553,13 +1565,16 @@ def _flush_lane_wakeups(
         last_pushed_react_id = int(st.get("last_pushed_reaction_id") or 0)
         last_push_ts = float(st.get("last_push_ts") or 0.0)
         next_retry_ts = float(st.get("next_retry_ts") or 0.0)
-        cooldown = float(lane.get("fallback_cooldown_secs") or 120.0)
+        in_flight_cooldown = float(lane.get("fallback_cooldown_secs") or 90.0)
+        unpulled_retry = float(lane.get("unpulled_retry_secs") or min(25.0, in_flight_cooldown))
 
         if now < next_retry_ts:
             continue
 
         ready_for_next = (processed_id >= last_pushed_id) and (processed_react_id >= last_pushed_react_id)
-        cooldown_expired = (now - last_push_ts) >= cooldown
+        agent_pulled = (pulled_id >= last_pushed_id) and (pulled_react_id >= last_pushed_react_id)
+        effective_cooldown = in_flight_cooldown if agent_pulled else unpulled_retry
+        cooldown_expired = (now - last_push_ts) >= effective_cooldown
 
         if not ready_for_next and not cooldown_expired:
             last_coalesced_id = int(st.get("last_coalesced_logged_id") or 0)
@@ -1567,7 +1582,8 @@ def _flush_lane_wakeups(
             if latest_queued_id > last_coalesced_id or latest_queued_react_id > last_coalesced_react_id:
                 _log(
                     f"WAKE_COALESCED lane={lane_name} queued={latest_queued_id} react_queued={latest_queued_react_id} "
-                    f"(in_flight pushed={last_pushed_id}/{last_pushed_react_id} processed={processed_id}/{processed_react_id})"
+                    f"(in_flight pushed={last_pushed_id}/{last_pushed_react_id} pulled={pulled_id}/{pulled_react_id} "
+                    f"processed={processed_id}/{processed_react_id})"
                 )
                 st["last_coalesced_logged_id"] = latest_queued_id
                 st["last_coalesced_logged_reaction_id"] = latest_queued_react_id
@@ -1581,7 +1597,12 @@ def _flush_lane_wakeups(
             dirty = True
             continue
 
-        reason = "ready" if ready_for_next else "cooldown_fallback"
+        if ready_for_next:
+            reason = "ready"
+        elif not agent_pulled:
+            reason = "unpulled_retry"
+        else:
+            reason = "cooldown_fallback"
         ev_id_parts = [lane_name]
         if msg_pending:
             ev_id_parts.append(f"m{processed_id + 1}-{latest_queued_id}")

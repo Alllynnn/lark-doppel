@@ -128,6 +128,36 @@ def _get_force_topic_chat_ids(cfg_data: Dict[str, Any]) -> Set[str]:
     return ids
 
 
+def _should_force_group_topic(
+    cfg_data: Dict[str, Any],
+    chat_id: str,
+    *,
+    no_topic: bool = False,
+) -> bool:
+    """Return True when group replies should always go inside a topic thread.
+
+    By default ALL group chats reply inside a topic (`default_group_reply_in_thread=True`)
+    so replies never pollute the main group stream. Callers may opt out per-call via
+    `--no-topic`, per-chat via `reply_threading_policy.no_topic_chat_ids`, or globally
+    via `reply_threading_policy.default_group_reply_in_thread = false`.
+    """
+    if no_topic:
+        return False
+    cid = str(chat_id or "").strip()
+    if cid in _get_force_topic_chat_ids(cfg_data):
+        return True
+    perms = cfg_data.get("permissions") or {}
+    threading_policy = perms.get("reply_threading_policy") or {}
+    no_topic_ids = {
+        str(x).strip()
+        for x in (threading_policy.get("no_topic_chat_ids") or [])
+        if str(x).strip()
+    }
+    if cid in no_topic_ids:
+        return False
+    return bool(threading_policy.get("default_group_reply_in_thread", True))
+
+
 def _resolve_threading(
     cfg_data: Dict[str, Any],
     db_path: Path,
@@ -137,6 +167,7 @@ def _resolve_threading(
     explicit_root: Optional[str],
     explicit_quote: Optional[str],
     explicit_at: List[str],
+    no_topic: bool = False,
 ) -> Dict[str, Any]:
     """Compute safe (--root, --quote, --at, chat_name, chat_type, mode_reason)."""
     force_topic_ids = _get_force_topic_chat_ids(cfg_data)
@@ -201,7 +232,7 @@ def _resolve_threading(
             or (db_anchor and db_anchor != target_mid)
         )
     )
-    force_topic = chat_id in force_topic_ids
+    force_topic = _should_force_group_topic(cfg_data, chat_id, no_topic=no_topic)
 
     if is_group and (in_existing_topic or force_topic):
         topic_root = db_root or db_anchor or target_mid
@@ -363,6 +394,22 @@ def _find_lark_cli() -> str:
 
 
 _CARD_AT_USER_ID_RE = re.compile(r'<at\s+user_id="([^"]+)">[^<]*</at>')
+_CARD_BACKTICKS_RE = re.compile(
+    r"\\[\\`]|(?P<ticks>`+)(?!`)"
+    r"(?:[^\r\n]|\r?\n(?![ \t]*[\r\n])|\r(?![ \t]*[\r\n]))*?"
+    r"(?<!`)(?P=ticks)(?!`)|`+"
+)
+
+
+def _convert_card_mentions(prose: str) -> str:
+    parts = []
+    cursor = 0
+    for match in _CARD_BACKTICKS_RE.finditer(prose):
+        parts.append(_CARD_AT_USER_ID_RE.sub(r"<at id=\1></at>", prose[cursor:match.start()]))
+        parts.append(match.group(0))
+        cursor = match.end()
+    parts.append(_CARD_AT_USER_ID_RE.sub(r"<at id=\1></at>", prose[cursor:]))
+    return "".join(parts)
 
 
 def _pick_card_template(title: str) -> str:
@@ -375,7 +422,7 @@ def _pick_card_template(title: str) -> str:
 
 
 def _build_bot_card_json(text: str, title: Optional[str]) -> str:
-    card_md = _CARD_AT_USER_ID_RE.sub(r"<at id=\1></at>", text or "")
+    card_md = richtext_md.normalize_fenced_code_blocks(text or "", _convert_card_mentions)
     card: Dict[str, Any] = {
         "schema": "2.0",
         "config": {
@@ -1154,6 +1201,7 @@ def main() -> int:
     parser.add_argument("--summary", default="", help="Short summary for dispatch log")
     parser.add_argument("--kind", default="direct_reply", help="Audit log action kind (e.g. direct_reply, instant_ack)")
     parser.add_argument("--config", default=str(DEFAULT_CONFIG_PATH))
+    parser.add_argument("--no-topic", action="store_true", help="Disable default group topic threading for this reply")
     parser.add_argument("--no-log", action="store_true", help="Skip appending to feishu-dispatch-log.jsonl")
     parser.add_argument("--execute", action="store_true", help="Actually send message (without this, runs dry-run)")
     args = parser.parse_args()
@@ -1187,6 +1235,7 @@ def main() -> int:
         explicit_root=args.root,
         explicit_quote=args.quote,
         explicit_at=args.at,
+        no_topic=args.no_topic,
     )
 
     # Auto-route group @BotName & bot-replied topics through bot via lark-cli --as bot

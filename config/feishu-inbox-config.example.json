@@ -53,7 +53,8 @@
       "modalities": [
         "audio",
         "image",
-        "video"
+        "video",
+        "pdf"
       ],
       "max_files": 2,
       "download_timeout_secs": 8.0,
@@ -67,6 +68,7 @@
       "video_max_duration_secs": 30,
       "video_max_edge": 640,
       "video_fps": 1,
+      "pdf_max_raw_bytes": 2097152,
       "max_inline_payload_bytes": 2097152,
       "gate_p2p_media_with_multimodal": true,
       "gate_group_mention_media_with_multimodal": false

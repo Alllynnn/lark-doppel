@@ -52,6 +52,7 @@ POST_MEDIA_TAGS = ("[图片]", "[视频]", "[文件]")
 AUDIO_FILE_EXTS = {".mp3", ".wav", ".ogg", ".opus", ".m4a", ".flac", ".aac", ".amr"}
 IMAGE_FILE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp"}
 VIDEO_FILE_EXTS = {".mp4", ".mov", ".m4v", ".webm", ".mkv", ".avi"}
+PDF_FILE_EXTS = {".pdf"}
 
 DEFAULT_MULTIMODAL_CFG: Dict[str, Any] = {
     "enabled": False,
@@ -68,6 +69,7 @@ DEFAULT_MULTIMODAL_CFG: Dict[str, Any] = {
     "video_max_duration_secs": 30.0,
     "video_max_edge": 640,
     "video_fps": 1,
+    "pdf_max_raw_bytes": 2 * 1024 * 1024,
     "max_inline_payload_bytes": 2 * 1024 * 1024,
     "gate_p2p_media_with_multimodal": True,
     "gate_group_mention_media_with_multimodal": False,
@@ -639,6 +641,8 @@ def _classify_multimodal_target(row: Dict[str, Any], mm_cfg: Dict[str, Any]) -> 
             return "image"
         if ext in VIDEO_FILE_EXTS and "video" in allowed:
             return "video"
+        if (ext in PDF_FILE_EXTS or mime == "application/pdf" or "(application/pdf" in content.lower()) and "pdf" in allowed:
+            return "pdf"
     return ""
 
 
@@ -995,6 +999,34 @@ def _encode_video_part(
         return None, 0, f"video_transcode_err:{type(e).__name__}"
 
 
+def _encode_pdf_part(
+    path: Path, content_type: str, mm_cfg: Dict[str, Any]
+) -> Tuple[Optional[Dict[str, Any]], int, str]:
+    max_raw = int(mm_cfg.get("pdf_max_raw_bytes") or (2 * 1024 * 1024))
+    max_payload = int(mm_cfg.get("max_inline_payload_bytes") or (2 * 1024 * 1024))
+    effective_limit = min(max_raw, max_payload)
+
+    raw_size = path.stat().st_size
+    if raw_size <= 0:
+        return None, 0, "empty_pdf"
+    if raw_size > effective_limit:
+        return None, 0, f"pdf_over_limit({raw_size}>{effective_limit})"
+
+    data_bytes = path.read_bytes()
+    if not data_bytes.startswith(b"%PDF-"):
+        return None, 0, "invalid_pdf_header"
+
+    return (
+        {
+            "type": "document",
+            "mime_type": "application/pdf",
+            "data": base64.b64encode(data_bytes).decode("ascii"),
+        },
+        len(data_bytes),
+        "ok_pdf",
+    )
+
+
 def _download_media_for_gate(
     row: Dict[str, Any],
     db_path: Path,
@@ -1108,6 +1140,12 @@ def _prepare_multimodal_parts(
             meta["reason"] = f"image_size_over_limit({size_b}>{max_raw})"
             meta["prep_ms"] = int((time.monotonic() - t0) * 1000)
             return [], meta
+    elif target_modality == "pdf":
+        max_raw = int(mm_cfg.get("pdf_max_raw_bytes") or (2 * 1024 * 1024))
+        if size_b > max_raw:
+            meta["reason"] = f"pdf_size_over_limit({size_b}>{max_raw})"
+            meta["prep_ms"] = int((time.monotonic() - t0) * 1000)
+            return [], meta
     else:
         meta["reason"] = f"unsupported_modality({target_modality})"
         meta["prep_ms"] = int((time.monotonic() - t0) * 1000)
@@ -1146,6 +1184,8 @@ def _prepare_multimodal_parts(
                 part, nbytes, status = _encode_image_part(fpath, ct, mm_cfg)
             elif target_modality == "audio":
                 part, nbytes, status = _encode_audio_part(fpath, ct, mm_cfg, tmp_dir)
+            elif target_modality == "pdf":
+                part, nbytes, status = _encode_pdf_part(fpath, ct, mm_cfg)
             else:
                 part, nbytes, status = _encode_video_part(fpath, ct, mm_cfg, tmp_dir)
             if part is None:
@@ -1243,7 +1283,8 @@ def _call_decisions_api(
                     "instructions": "综合文本与附带的多媒体（如有图片/语音/视频），对这条飞书消息进行意图分类。",
                     "criteria": {
                         "work_issue": "公司业务系统或代码的技术报错、故障、线上异常、报错截图/录屏、语音报障或工作求助",
-                        "work_request": "明确的公司工作任务、项目排期、验收反馈、生产部署、服务器运维、正式权限工单、工作文档/演示，或同事认真请教技术架构/工程方案/工具配置",
+                        "work_request": "需要我方回复、排查或立刻执行的明确工作任务、需求提问、排期确认提问、验收反馈、生产部署、服务器运维、正式权限工单，或同事认真请教技术架构/工程方案/工具配置",
+                        "fyi_notice": "纯通知、知会、公告或单向同步类工作消息（如排期公示/预计顺序、上线通告、功能演示播报、进度知会、会议纪要/文档分享等）：即使@了多人或提及排期，但正文没有提问、没有报错求助、也没有要求我方立刻排查、回复或执行任务",
                         "banter": "闲聊、情绪感叹、开玩笑、娱乐梗图/短视频、玩笑式试探自动回复/机器人",
                         "ack_or_thanks": "纯表情、纯致谢、结单确认（如谢谢/好的/收到/OK/可以了）",
                         "offline_personal": "纯线下当面事务、生活照/聚餐美食/语音聊私事、个人信用卡/付款/转账或私人生活交流",
@@ -1308,7 +1349,17 @@ def _call_decisions_api(
         }
 
     # If category is clearly non-work noise/banter/personal and action wasn't high-confidence WAKE, respect IGNORE
-    non_work_cats = {"banter", "ack_or_thanks", "offline_personal", "system_noise"}
+    non_work_cats = {"banter", "ack_or_thanks", "offline_personal", "system_noise", "fyi_notice"}
+    if action == "WAKE" and category == "fyi_notice" and (confidence is None or confidence < 0.85):
+        conf_str = f"{confidence:.2f}" if confidence is not None else "n/a"
+        return {
+            "action": "IGNORE",
+            "category": category,
+            "route_hint": "",
+            "confidence": confidence,
+            "reason": f"decisions{mm_tag}_cat_ignore:{category}({conf_str},{elapsed_ms}ms)",
+            "elapsed_ms": elapsed_ms,
+        }
     if action == "WAKE" and category in non_work_cats and confidence is not None and confidence < 0.70:
         return {
             "action": "IGNORE",
