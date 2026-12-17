@@ -1805,6 +1805,17 @@ def evaluate_row(
         return dec
 
     # Layer 2: LLM decision model (OpenAI-compatible /chat/completions or /decisions API)
+    if not gate_cfg.get("enabled", True):
+        dec = {
+            "action": "WAKE",
+            "layer": "gate_disabled",
+            "category": "disabled",
+            "route_hint": "",
+            "reason": "decision_gate.enabled=false，跳过LLM门控直接放行",
+        }
+        _log_decision(log_path, r, dec)
+        return dec
+
     resolved_env = env_path or Path(gate_cfg.get("env_file") or DEFAULT_ENV_PATH).expanduser()
     env_vals = _load_env_file(resolved_env)
     api_key = (

@@ -172,6 +172,15 @@ class TestContextAndDecisionCard(unittest.TestCase):
             self.assertEqual(dec["category"], "no_api_key")
             self.assertIn("config_warning", dec)
 
+            # When decision_gate.enabled=false, Layer 2 LLM must be skipped cleanly (no no_api_key fail_open)
+            cfg_disabled = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg_disabled["decision_gate"]["enabled"] = False
+            cfg_path.write_text(json.dumps(cfg_disabled), encoding="utf-8")
+            dec2 = decision_gate.evaluate_row(row, db_path, config_path=cfg_path, env_path=env_path)
+            self.assertEqual(dec2["action"], "WAKE")
+            self.assertEqual(dec2["layer"], "gate_disabled")
+            self.assertEqual(dec2["category"], "disabled")
+
 
 if __name__ == "__main__":
     unittest.main()
