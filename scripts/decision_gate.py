@@ -37,6 +37,22 @@ DEFAULT_BASE_URL = "https://api.openai.com/v1"
 DEFAULT_MODEL = "gpt-4o-mini"
 DEFAULT_TIMEOUT_SECS = 20.0
 DEFAULT_LOG_PATH = str(avatar_paths.get_state_dir() / "gate-decisions.log")
+_NO_API_KEY_WARNED = False
+
+
+def _warn_missing_gate_api_key(env_file: Path) -> None:
+    global _NO_API_KEY_WARNED
+    if _NO_API_KEY_WARNED:
+        return
+    _NO_API_KEY_WARNED = True
+    try:
+        sys.stderr.write(
+            f"[decision_gate] WARN: GATE_API_KEY/OPENAI_API_KEY not configured (checked env and {env_file}); "
+            "LLM filter is bypassed in fail-open mode!\n"
+        )
+        sys.stderr.flush()
+    except Exception:
+        pass
 DEFAULT_ENV_PATH = str(avatar_paths.get_env_file())
 DEFAULT_BINDINGS_FILE = avatar_paths.get_state_dir() / "auto-bindings.json"
 DEFAULT_AI_SENT_IDS_FILE = avatar_paths.get_state_dir() / "ai_sent_msg_ids.txt"
@@ -1815,12 +1831,14 @@ def evaluate_row(
     timeout_secs = float(gate_cfg.get("timeout_secs") or DEFAULT_TIMEOUT_SECS)
 
     if not api_key:
+        _warn_missing_gate_api_key(resolved_env)
         dec = {
             "action": "WAKE",
             "layer": "fail_open",
             "category": "no_api_key",
             "route_hint": "",
             "reason": "未配置门控Key，fail-open放行",
+            "config_warning": f"missing GATE_API_KEY/OPENAI_API_KEY in env or {resolved_env}",
         }
         _log_decision(log_path, r, dec)
         return dec

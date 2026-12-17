@@ -421,8 +421,119 @@ def _pick_card_template(title: str) -> str:
     return "blue"
 
 
-def _build_bot_card_json(text: str, title: Optional[str]) -> str:
+def _parse_decision_options(raw: Optional[str]) -> List[str]:
+    if not raw:
+        return []
+    out: List[str] = []
+    for part in re.split(r"[,，|]+", str(raw)):
+        s = part.strip()
+        if s and s not in out:
+            out.append(s)
+    return out
+
+
+def _pick_decision_button_type(label: str, idx: int) -> str:
+    if any(k in label for k in ("拒绝", "驳回", "取消", "终止", "否决", "Reject", "Deny")):
+        return "danger"
+    if idx == 0 or any(k in label for k in ("批准", "同意", "确认", "通过", "开始", "Approve", "OK")):
+        return "primary"
+    return "default"
+
+
+def _build_bot_card_json(
+    text: str,
+    title: Optional[str],
+    *,
+    decision_id: Optional[str] = None,
+    decision_options: Optional[List[str]] = None,
+    allow_custom_reply: bool = True,
+    source_thread: str = "",
+) -> str:
     card_md = richtext_md.normalize_fenced_code_blocks(text or "", _convert_card_mentions)
+    elements: List[Dict[str, Any]] = [
+        {
+            "tag": "markdown",
+            "content": card_md,
+        }
+    ]
+    opts = list(decision_options or [])
+    dec_id = (decision_id or "").strip()
+    if dec_id and not opts:
+        opts = ["批准", "暂缓", "驳回"]
+
+    if opts:
+        eff_dec_id = dec_id or f"dec_{int(time.time())}"
+        elements.append({"tag": "hr"})
+        columns: List[Dict[str, Any]] = []
+        for idx, label in enumerate(opts):
+            columns.append(
+                {
+                    "tag": "column",
+                    "width": "auto",
+                    "elements": [
+                        {
+                            "tag": "button",
+                            "text": {"tag": "plain_text", "content": label},
+                            "type": _pick_decision_button_type(label, idx),
+                            "behaviors": [
+                                {
+                                    "type": "callback",
+                                    "value": {
+                                        "kind": "avatar_decision",
+                                        "decision_id": eff_dec_id,
+                                        "choice": label,
+                                        "source_thread": source_thread,
+                                    },
+                                }
+                            ],
+                        }
+                    ],
+                }
+            )
+        elements.append(
+            {
+                "tag": "column_set",
+                "flex_mode": "none",
+                "horizontal_spacing": "small",
+                "columns": columns,
+            }
+        )
+        if allow_custom_reply:
+            elements.append(
+                {
+                    "tag": "form",
+                    "name": f"decision_form_{eff_dec_id}",
+                    "elements": [
+                        {
+                            "tag": "input",
+                            "name": "custom_reply",
+                            "placeholder": {
+                                "tag": "plain_text",
+                                "content": "输入自定义回复或补充意见...",
+                            },
+                            "width": "fill",
+                        },
+                        {
+                            "tag": "button",
+                            "name": "submit_custom_reply",
+                            "text": {"tag": "plain_text", "content": "提交自定义回复"},
+                            "type": "default",
+                            "form_action_type": "submit",
+                            "behaviors": [
+                                {
+                                    "type": "callback",
+                                    "value": {
+                                        "kind": "avatar_decision_custom",
+                                        "decision_id": eff_dec_id,
+                                        "source_thread": source_thread,
+                                    },
+                                }
+                            ],
+                        },
+                    ],
+                }
+            )
+
     card: Dict[str, Any] = {
         "schema": "2.0",
         "config": {
@@ -430,12 +541,7 @@ def _build_bot_card_json(text: str, title: Optional[str]) -> str:
             "update_multi": True,
         },
         "body": {
-            "elements": [
-                {
-                    "tag": "markdown",
-                    "content": card_md,
-                }
-            ]
+            "elements": elements,
         },
     }
     clean_title = (title or "").strip()
@@ -458,6 +564,8 @@ def _should_use_bot_card(
     is_group: bool = False,
     default_group_card: bool = True,
 ) -> bool:
+    if getattr(args, "decision_id", None) or getattr(args, "decision_options", None):
+        return True
     if args.format == "plain":
         return False
     if args.kind == "instant_ack" and not (title and title.strip()):
@@ -481,7 +589,14 @@ def _send_owner_bot_dm(
     lark_cli = _find_lark_cli()
 
     if use_card:
-        payload = _build_bot_card_json(text, title)
+        payload = _build_bot_card_json(
+            text,
+            title,
+            decision_id=getattr(args, "decision_id", None),
+            decision_options=_parse_decision_options(getattr(args, "decision_options", None)),
+            allow_custom_reply=not bool(getattr(args, "no_custom_reply", False)),
+            source_thread=getattr(args, "source_thread", "") or "",
+        )
         fmt_name = "bot_card"
         cmd = [
             lark_cli,
@@ -1045,7 +1160,14 @@ def _send_group_bot_reply(
         mode_name = "group_bot_direct_message"
 
     if use_card:
-        payload = _build_bot_card_json(text, title)
+        payload = _build_bot_card_json(
+            text,
+            title,
+            decision_id=getattr(args, "decision_id", None),
+            decision_options=_parse_decision_options(getattr(args, "decision_options", None)),
+            allow_custom_reply=not bool(getattr(args, "no_custom_reply", False)),
+            source_thread=getattr(args, "source_thread", "") or "",
+        )
         fmt_name = "bot_card"
         cmd = [*base_cmd, "--msg-type", "interactive", "--content", "-", "--format", "json"]
     elif args.format == "plain":
@@ -1190,6 +1312,9 @@ def main() -> int:
     parser.add_argument("--no-auto-at", action="store_true", help="Disable auto @mention on quote")
     parser.add_argument("--as", dest="as_identity", choices=["auto", "user", "bot"], default="auto", help="Reply identity: auto (bot on @bot / bot-topic / bot-DM, else user), bot, or user")
     parser.add_argument("--title", default=None, help="Rich-text title for medium/long replies")
+    parser.add_argument("--decision-id", default=None, help="Enable interactive decision card with this decision ID (bot card mode)")
+    parser.add_argument("--decision-options", default=None, help="Comma-separated quick button labels for decision card (default: 批准,暂缓,驳回)")
+    parser.add_argument("--no-custom-reply", action="store_true", help="Disable custom-reply form input on decision cards")
     parser.add_argument("--format", choices=["auto", "rich", "plain"], default="auto")
     parser.add_argument("--text", default=None, help="Inline reply text")
     parser.add_argument("--text-file", default=None, help="Path to UTF-8 file containing reply text")

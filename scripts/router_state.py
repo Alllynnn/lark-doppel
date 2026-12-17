@@ -200,15 +200,45 @@ def _match_project_hint(ev: Dict[str, Any], cfg: Dict[str, Any]) -> Optional[Dic
     return None
 
 
-def _fetch_recent_chat_context(db_path: Path, chat_id: str, root_id: str, up_to_id: int, limit: int = 6) -> List[Dict[str, Any]]:
-    """Read last N messages from local messages.db so stateless shards + new threads never lose context."""
+def _fetch_recent_chat_context(
+    db_path: Path,
+    chat_id: str,
+    root_id: str,
+    up_to_id: int,
+    limit: int = 16,
+    max_chars: int = 400,
+    fallback_chat_limit: int = 6,
+) -> List[Dict[str, Any]]:
+    """Read last N messages from local messages.db so stateless shards + new threads never lose context.
+
+    When `root_id` is present but the topic has fewer than `fallback_chat_limit` messages,
+    supplement with recent chat-level messages (deduplicated and sorted chronologically)
+    so newly-opened topics retain immediate surrounding context even without external memory.
+    """
     if not chat_id or not db_path.is_file():
         return []
     con = sqlite3.connect(platform_compat.sqlite_ro_uri(db_path), uri=True, timeout=3.0)
     con.row_factory = sqlite3.Row
     try:
+        up_to = int(up_to_id or 10**12)
+        lim = max(1, int(limit))
+        char_cap = max(80, int(max_chars))
+        merged: Dict[int, Dict[str, Any]] = {}
+
+        def _row_to_item(r: sqlite3.Row, scope: str) -> Dict[str, Any]:
+            return {
+                "id": int(r["id"]),
+                "msg_id": str(r["msg_id"] or ""),
+                "time": larkx_watch.format_ts(r["create_time"]),
+                "dir": str(r["direction"] or ""),
+                "sender": str(r["sender_name"] or ""),
+                "type": str(r["msg_type_name"] or ""),
+                "scope": scope,
+                "content": str(r["content"] or "").replace("\n", " / ")[:char_cap],
+            }
+
         if root_id:
-            rows = con.execute(
+            topic_rows = con.execute(
                 """
                 SELECT id, msg_id, sender_name, direction, msg_type_name, create_time, content
                 FROM messages
@@ -216,8 +246,26 @@ def _fetch_recent_chat_context(db_path: Path, chat_id: str, root_id: str, up_to_
                 ORDER BY id DESC
                 LIMIT ?
                 """,
-                (str(chat_id), str(root_id), str(root_id), int(up_to_id or 10**12), int(limit)),
+                (str(chat_id), str(root_id), str(root_id), up_to, lim),
             ).fetchall()
+            for r in topic_rows:
+                merged[int(r["id"])] = _row_to_item(r, "topic")
+            if len(topic_rows) < int(fallback_chat_limit or 0):
+                extra_need = max(int(fallback_chat_limit), lim - len(topic_rows))
+                chat_rows = con.execute(
+                    """
+                    SELECT id, msg_id, sender_name, direction, msg_type_name, create_time, content
+                    FROM messages
+                    WHERE chat_id = ? AND id <= ?
+                    ORDER BY id DESC
+                    LIMIT ?
+                    """,
+                    (str(chat_id), up_to, extra_need),
+                ).fetchall()
+                for r in chat_rows:
+                    rid = int(r["id"])
+                    if rid not in merged:
+                        merged[rid] = _row_to_item(r, "chat_recent")
         else:
             rows = con.execute(
                 """
@@ -227,22 +275,13 @@ def _fetch_recent_chat_context(db_path: Path, chat_id: str, root_id: str, up_to_
                 ORDER BY id DESC
                 LIMIT ?
                 """,
-                (str(chat_id), int(up_to_id or 10**12), int(limit)),
+                (str(chat_id), up_to, lim),
             ).fetchall()
-        out = []
-        for r in reversed(rows):
-            out.append(
-                {
-                    "id": int(r["id"]),
-                    "msg_id": str(r["msg_id"] or ""),
-                    "time": larkx_watch.format_ts(r["create_time"]),
-                    "dir": str(r["direction"] or ""),
-                    "sender": str(r["sender_name"] or ""),
-                    "type": str(r["msg_type_name"] or ""),
-                    "content": str(r["content"] or "").replace("\n", " / ")[:240],
-                }
-            )
-        return out
+            for r in rows:
+                merged[int(r["id"])] = _row_to_item(r, "chat")
+
+        ordered = [merged[k] for k in sorted(merged.keys())]
+        return ordered[-lim:]
     except Exception:
         return []
     finally:
@@ -1020,9 +1059,19 @@ def _enrich_events(events: List[Dict[str, Any]], cfg: Dict[str, Any]) -> List[Di
         item["owner_live_chat"] = lcg
         if lcg.get("blocked"):
             item["skip_recommended"] = True
+        ctx_cfg = cfg.get("context") if isinstance(cfg.get("context"), dict) else {}
+        ctx_limit = int(ctx_cfg.get("recent_limit") or 16)
+        ctx_max_chars = int(ctx_cfg.get("max_chars_per_message") or 400)
+        ctx_fallback_limit = int(ctx_cfg.get("topic_fallback_chat_limit") or 6)
         ctx_up_to = 10**12 if str(ev.get("event_kind") or "message") == "reaction" else int(ev.get("id") or 0)
         item["recent_chat_context"] = _fetch_recent_chat_context(
-            db_path, chat_id, root_id, ctx_up_to, limit=8
+            db_path,
+            chat_id,
+            root_id,
+            ctx_up_to,
+            limit=ctx_limit,
+            max_chars=ctx_max_chars,
+            fallback_chat_limit=ctx_fallback_limit,
         )
         if bound is None:
             item["history_thread_hints"] = _lookup_dispatch_history_hints(
