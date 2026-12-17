@@ -464,40 +464,68 @@ def _build_bot_card_json(
     if opts:
         eff_dec_id = dec_id or f"dec_{int(time.time())}"
         elements.append({"tag": "hr"})
-        columns: List[Dict[str, Any]] = []
-        for idx, label in enumerate(opts):
-            columns.append(
+        # Mobile-friendly button layout:
+        # - Short labels (<= 4 chars) & <= 3 buttons: equal-width single row (trisect/bisect)
+        # - Longer labels or > 3 buttons: full-width stacked buttons so mobile never truncates to "..."
+        use_inline_row = len(opts) <= 3 and all(len(lbl) <= 4 for lbl in opts)
+        if use_inline_row:
+            columns: List[Dict[str, Any]] = []
+            for idx, label in enumerate(opts):
+                columns.append(
+                    {
+                        "tag": "column",
+                        "width": "weighted",
+                        "weight": 1,
+                        "elements": [
+                            {
+                                "tag": "button",
+                                "text": {"tag": "plain_text", "content": label},
+                                "type": _pick_decision_button_type(label, idx),
+                                "width": "fill",
+                                "behaviors": [
+                                    {
+                                        "type": "callback",
+                                        "value": {
+                                            "kind": "avatar_decision",
+                                            "decision_id": eff_dec_id,
+                                            "choice": label,
+                                            "source_thread": source_thread,
+                                        },
+                                    }
+                                ],
+                            }
+                        ],
+                    }
+                )
+            elements.append(
                 {
-                    "tag": "column",
-                    "width": "auto",
-                    "elements": [
-                        {
-                            "tag": "button",
-                            "text": {"tag": "plain_text", "content": label},
-                            "type": _pick_decision_button_type(label, idx),
-                            "behaviors": [
-                                {
-                                    "type": "callback",
-                                    "value": {
-                                        "kind": "avatar_decision",
-                                        "decision_id": eff_dec_id,
-                                        "choice": label,
-                                        "source_thread": source_thread,
-                                    },
-                                }
-                            ],
-                        }
-                    ],
+                    "tag": "column_set",
+                    "flex_mode": "bisect" if len(opts) == 2 else ("trisect" if len(opts) == 3 else "none"),
+                    "horizontal_spacing": "small",
+                    "columns": columns,
                 }
             )
-        elements.append(
-            {
-                "tag": "column_set",
-                "flex_mode": "none",
-                "horizontal_spacing": "small",
-                "columns": columns,
-            }
-        )
+        else:
+            for idx, label in enumerate(opts):
+                elements.append(
+                    {
+                        "tag": "button",
+                        "text": {"tag": "plain_text", "content": label},
+                        "type": _pick_decision_button_type(label, idx),
+                        "width": "fill",
+                        "behaviors": [
+                            {
+                                "type": "callback",
+                                "value": {
+                                    "kind": "avatar_decision",
+                                    "decision_id": eff_dec_id,
+                                    "choice": label,
+                                    "source_thread": source_thread,
+                                },
+                            }
+                        ],
+                    }
+                )
         if allow_custom_reply:
             elements.append(
                 {
@@ -505,31 +533,51 @@ def _build_bot_card_json(
                     "name": f"decision_form_{eff_dec_id}",
                     "elements": [
                         {
-                            "tag": "input",
-                            "name": "custom_reply",
-                            "placeholder": {
-                                "tag": "plain_text",
-                                "content": "输入自定义回复或补充意见...",
-                            },
-                            "width": "fill",
-                        },
-                        {
-                            "tag": "button",
-                            "name": "submit_custom_reply",
-                            "text": {"tag": "plain_text", "content": "提交自定义回复"},
-                            "type": "default",
-                            "form_action_type": "submit",
-                            "behaviors": [
+                            "tag": "column_set",
+                            "flex_mode": "none",
+                            "horizontal_spacing": "small",
+                            "columns": [
                                 {
-                                    "type": "callback",
-                                    "value": {
-                                        "kind": "avatar_decision_custom",
-                                        "decision_id": eff_dec_id,
-                                        "source_thread": source_thread,
-                                    },
-                                }
+                                    "tag": "column",
+                                    "width": "weighted",
+                                    "weight": 4,
+                                    "elements": [
+                                        {
+                                            "tag": "input",
+                                            "name": "custom_reply",
+                                            "placeholder": {
+                                                "tag": "plain_text",
+                                                "content": "输入自定义意见...",
+                                            },
+                                            "width": "fill",
+                                        }
+                                    ],
+                                },
+                                {
+                                    "tag": "column",
+                                    "width": "auto",
+                                    "elements": [
+                                        {
+                                            "tag": "button",
+                                            "name": "submit_custom_reply",
+                                            "text": {"tag": "plain_text", "content": "发送"},
+                                            "type": "default",
+                                            "form_action_type": "submit",
+                                            "behaviors": [
+                                                {
+                                                    "type": "callback",
+                                                    "value": {
+                                                        "kind": "avatar_decision_custom",
+                                                        "decision_id": eff_dec_id,
+                                                        "source_thread": source_thread,
+                                                    },
+                                                }
+                                            ],
+                                        }
+                                    ],
+                                },
                             ],
-                        },
+                        }
                     ],
                 }
             )

@@ -77,9 +77,25 @@ class TestContextAndDecisionCard(unittest.TestCase):
         self.assertEqual(btns[0]["behaviors"][0]["value"]["choice"], "批准")
 
         form_el = elements[3]
-        self.assertEqual(form_el["elements"][0]["tag"], "input")
-        self.assertEqual(form_el["elements"][0]["name"], "custom_reply")
-        self.assertEqual(form_el["elements"][1]["form_action_type"], "submit")
+        self.assertEqual(form_el["elements"][0]["tag"], "column_set")
+        form_cols = form_el["elements"][0]["columns"]
+        self.assertEqual(form_cols[0]["elements"][0]["tag"], "input")
+        self.assertEqual(form_cols[0]["elements"][0]["name"], "custom_reply")
+        self.assertEqual(form_cols[1]["elements"][0]["form_action_type"], "submit")
+        self.assertEqual(form_cols[1]["elements"][0]["text"]["content"], "发送")
+
+    def test_decision_card_long_labels_stack_vertically(self) -> None:
+        raw = feishu_reply._build_bot_card_json(
+            "请选择方案",
+            "方案确认",
+            decision_id="dec_44",
+            decision_options=["合入主干并接回调", "仅合入主干", "暂缓"],
+            allow_custom_reply=False,
+        )
+        card = json.loads(raw)
+        tags = [e["tag"] for e in card["body"]["elements"]]
+        self.assertEqual(tags, ["markdown", "hr", "button", "button", "button"])
+        self.assertEqual(card["body"]["elements"][2]["width"], "fill")
 
     def test_decision_card_without_custom_reply_omits_form(self) -> None:
         raw = feishu_reply._build_bot_card_json(
