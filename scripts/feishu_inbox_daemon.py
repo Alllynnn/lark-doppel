@@ -1534,9 +1534,15 @@ def _flush_lane_wakeups(
     push_state: Dict[str, Dict[str, Any]],
     push_state_path: Path,
     now: float,
+    *,
+    gate_cfg: Optional[Dict[str, Any]] = None,
 ) -> None:
-    """3-cursor zero-race wakeup scheduler across all lanes (supports both message & reaction cursors)."""
+    """3-cursor zero-race wakeup scheduler across all lanes (supports zero-hop direct dispatch + webhook fallback)."""
     dirty = False
+    fp_cfg = (gate_cfg.get("fast_path") if isinstance(gate_cfg, dict) and isinstance(gate_cfg.get("fast_path"), dict) else {}) or {}
+    zh_cfg = fp_cfg.get("zero_hop_direct_dispatch") if isinstance(fp_cfg.get("zero_hop_direct_dispatch"), dict) else {}
+    zero_hop_enabled = bool(zh_cfg.get("enabled", False))
+    zero_hop_lanes = {str(x).strip() for x in (zh_cfg.get("lanes") or []) if str(x).strip()}
     for lane_name, lane in lanes.items():
         st = push_state.get(lane_name)
         if not isinstance(st, dict):
@@ -1590,6 +1596,48 @@ def _flush_lane_wakeups(
                 dirty = True
             continue
 
+        # Control-plane zero-hop direct dispatch (bypasses webhook & middleman LLM gateway, <1s latency)
+        if zero_hop_enabled and lane_name in zero_hop_lanes and isinstance(gate_cfg, dict):
+            zh_t0 = time.monotonic()
+            try:
+                zh_res = router_state.dispatch_bound_lane(
+                    lane_name,
+                    gate_cfg,
+                    dry_run=False,
+                    daemon_zero_hop=True,
+                )
+            except Exception as zh_exc:
+                zh_res = {"ok": False, "transient_error": True, "error": str(zh_exc)}
+            zh_ms = int((time.monotonic() - zh_t0) * 1000)
+            if zh_res.get("ok"):
+                new_proc_id = max(processed_id, int(zh_res.get("last_processed_id") or latest_queued_id))
+                new_proc_react = max(processed_react_id, int(zh_res.get("last_processed_reaction_id") or latest_queued_react_id))
+                st["last_pushed_id"] = max(last_pushed_id, new_proc_id)
+                st["last_pushed_reaction_id"] = max(last_pushed_react_id, new_proc_react)
+                st["last_push_ts"] = now
+                st["fail_count"] = 0
+                st["next_retry_ts"] = 0.0
+                st["last_coalesced_logged_id"] = latest_queued_id
+                st["last_coalesced_logged_reaction_id"] = latest_queued_react_id
+                st.pop("pending_msg_ids", None)
+                dirty = True
+                if int(zh_res.get("fallback_to_main_inbox_count") or 0) > 0 and "main_inbox" in lanes:
+                    m_st = push_state.setdefault(
+                        "main_inbox",
+                        {"latest_queued_id": 0, "last_pushed_id": 0, "latest_queued_reaction_id": 0, "last_pushed_reaction_id": 0, "last_push_ts": 0.0},
+                    )
+                    m_st["latest_queued_id"] = max(int(m_st.get("latest_queued_id") or 0), new_proc_id)
+                _log(
+                    f"ZERO_HOP_DISPATCHED lane={lane_name} count={zh_res.get('count', 0)} "
+                    f"dispatched={len(zh_res.get('dispatched') or [])} "
+                    f"fallback={zh_res.get('fallback_to_main_inbox_count', 0)} elapsed_ms={zh_ms}"
+                )
+                continue
+            _log(
+                f"WARN ZERO_HOP_FALLBACK lane={lane_name} elapsed_ms={zh_ms} "
+                f"err={str(zh_res.get('error') or zh_res.get('transient_failures') or 'unknown')[:180]}; falling back to webhook"
+            )
+
         webhook_cfg = _load_json(lane["webhook_config_file"])
         if not webhook_cfg:
             _log(f"ERROR webhook config missing/invalid for lane={lane_name} at {lane['webhook_config_file']}")
@@ -1628,6 +1676,9 @@ def _flush_lane_wakeups(
             st["next_retry_ts"] = 0.0
             st["last_coalesced_logged_id"] = latest_queued_id
             st["last_coalesced_logged_reaction_id"] = latest_queued_react_id
+            pending_mids = st.pop("pending_msg_ids", None)
+            if isinstance(pending_mids, list) and pending_mids:
+                router_state.record_span_events("wake_delivered", lane_name, [str(x) for x in pending_mids], ts=now)
             dirty = True
             _log(
                 f"WAKE_DELIVERED lane={lane_name} reason={reason} "
@@ -1648,6 +1699,100 @@ def _flush_lane_wakeups(
 
     if dirty:
         _save_json_atomic(push_state_path, push_state)
+
+
+def _check_and_trigger_auto_rotation(
+    gate_cfg: Dict[str, Any],
+    now: float,
+    rot_state: Dict[str, Any],
+) -> None:
+    """Event-driven zero-LLM master rotation monitor.
+
+    Polls `t3 thread show --json <master_thread_id>` at low frequency (default 300s, 0 tokens).
+    Only fires the on-demand rotation webhook when `runCount >= threshold`, `activeRunId is None`,
+    and the master thread has been idle for >= `min_idle_secs`.
+    """
+    ar_cfg = gate_cfg.get("auto_rotation") if isinstance(gate_cfg.get("auto_rotation"), dict) else {}
+    if not bool(ar_cfg.get("enabled", False)):
+        return
+    check_interval = max(60.0, float(ar_cfg.get("check_interval_secs") or 300.0))
+    cooldown_secs = max(300.0, float(ar_cfg.get("cooldown_secs") or 1800.0))
+    if (now - float(rot_state.get("last_check_ts") or 0.0)) < check_interval:
+        return
+    if rot_state.get("in_flight"):
+        return
+    if (now - float(rot_state.get("last_trigger_ts") or 0.0)) < cooldown_secs:
+        rot_state["last_check_ts"] = now
+        return
+
+    master_tid = str(gate_cfg.get("master_thread_id") or "").strip()
+    wh_path_raw = str(ar_cfg.get("webhook_config_file") or "").strip()
+    if not master_tid or not wh_path_raw:
+        rot_state["last_check_ts"] = now
+        return
+    wh_path = Path(wh_path_raw).expanduser()
+    if not wh_path.is_file():
+        rot_state["last_check_ts"] = now
+        return
+
+    threshold = max(20, int(ar_cfg.get("threshold") or 90))
+    min_idle_secs = max(30.0, float(ar_cfg.get("min_idle_secs") or 180.0))
+    t3_bin = router_state._resolve_t3_bin(gate_cfg)
+    rot_state["last_check_ts"] = now
+    rot_state["in_flight"] = True
+
+    def _probe_worker() -> None:
+        try:
+            ok, data, err = router_state.t3_cli_thread_show(master_tid, t3_bin=t3_bin, timeout=12)
+            if not ok or not isinstance(data, dict):
+                _log(f"WARN AUTO_ROTATION_PROBE_ERR master={master_tid} err={err}")
+                return
+            tinfo = data.get("thread") if isinstance(data.get("thread"), dict) else {}
+            run_count = int(tinfo.get("runCount") or 0)
+            active_run = tinfo.get("activeRunId")
+            updated_raw = str(tinfo.get("updatedAt") or "").strip()
+            if run_count < threshold or active_run:
+                return
+            idle_secs = min_idle_secs
+            if updated_raw:
+                try:
+                    dt = datetime.fromisoformat(updated_raw.replace("Z", "+00:00"))
+                    idle_secs = max(0.0, time.time() - dt.timestamp())
+                except Exception:
+                    idle_secs = min_idle_secs
+            if idle_secs < min_idle_secs:
+                _log(
+                    f"AUTO_ROTATION_WAIT_IDLE master={master_tid} run_count={run_count}/{threshold} "
+                    f"idle={idle_secs:.0f}s<{min_idle_secs:.0f}s"
+                )
+                return
+            wh_cfg = _load_json(wh_path)
+            if not wh_cfg:
+                _log(f"WARN AUTO_ROTATION_WEBHOOK_INVALID path={wh_path}")
+                return
+            payload = {
+                "kind": str(ar_cfg.get("webhook_kind") or "master_auto_rotation"),
+                "master_thread_id": master_tid,
+                "run_count": run_count,
+                "threshold": threshold,
+                "idle_secs": round(idle_secs, 1),
+                "daemon_ts": datetime.now().isoformat(timespec="seconds"),
+            }
+            w_ok, status, resp_text = _post_webhook(wh_cfg, payload)
+            if w_ok:
+                rot_state["last_trigger_ts"] = time.time()
+                _log(
+                    f"AUTO_ROTATION_TRIGGERED master={master_tid} run_count={run_count}/{threshold} "
+                    f"idle={idle_secs:.0f}s status={status} resp={resp_text}"
+                )
+            else:
+                _log(f"WARN AUTO_ROTATION_TRIGGER_FAIL master={master_tid} status={status} err={resp_text!r}")
+        except Exception as exc:
+            _log(f"WARN AUTO_ROTATION_ERR err={exc}")
+        finally:
+            rot_state["in_flight"] = False
+
+    threading.Thread(target=_probe_worker, name="auto-rotation-probe", daemon=True).start()
 
 
 def _resolve_daemon_paths(args: argparse.Namespace) -> Dict[str, Path]:
@@ -1887,6 +2032,7 @@ def _run_daemon_loop(args: argparse.Namespace, paths: Optional[Dict[str, Path]] 
     reaction_scan_cursor = last_reaction_id
 
     push_state: Dict[str, Dict[str, Any]] = _load_json(push_state_path) or {}
+    auto_rotation_state: Dict[str, Any] = {}
     # Per-lane short debounce buffers: lane_name -> {"events": [...], "first_ts": float, "last_ts": float}
     pending_by_lane: Dict[str, Dict[str, Any]] = {}
 
@@ -2187,6 +2333,11 @@ def _run_daemon_loop(args: argparse.Namespace, paths: Optional[Dict[str, Path]] 
                 st["latest_queued_id"] = max(int(st.get("latest_queued_id") or 0), max(msg_ids))
             if react_ids:
                 st["latest_queued_reaction_id"] = max(int(st.get("latest_queued_reaction_id") or 0), max(react_ids))
+            queued_mids = [str(e.get("msg_id") or "").strip() for e in evs if str(e.get("msg_id") or "").strip()]
+            if queued_mids:
+                prev_pending = st.get("pending_msg_ids") if isinstance(st.get("pending_msg_ids"), list) else []
+                st["pending_msg_ids"] = (prev_pending + queued_mids)[-32:]
+                router_state.record_span_events("queued", lane["name"], queued_mids, ts=time.time())
             _log(
                 f"QUEUED lane={lane['name']} event_id={payload['event_id']} count={len(evs)} "
                 f"chats={sorted({e['chat_name'] or e['chat_id'] for e in evs})}"
@@ -2206,7 +2357,9 @@ def _run_daemon_loop(args: argparse.Namespace, paths: Optional[Dict[str, Path]] 
                 _save_reaction_cursor(reaction_cursor_path, last_reaction_id)
 
         # Run 3-cursor wakeup scheduler across all lanes on EVERY tick (zero lost wakeups!)
-        _flush_lane_wakeups(lanes, push_state, push_state_path, time.time())
+        _flush_lane_wakeups(lanes, push_state, push_state_path, time.time(), gate_cfg=gate_cfg_live)
+        # Event-driven zero-LLM auto-rotation monitor
+        _check_and_trigger_auto_rotation(gate_cfg_live, time.time(), auto_rotation_state)
 
         sleep_secs = min(1.0, max(0.5, float(args.interval))) if pending_by_lane else max(0.5, float(args.interval))
         time.sleep(sleep_secs)

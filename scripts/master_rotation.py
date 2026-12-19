@@ -27,7 +27,7 @@ if str(SCRIPT_DIR) not in sys.path:
 import router_state  # noqa: E402
 
 DEFAULT_PROJECT_ID = os.environ.get("FEISHU_AVATAR_MASTER_PROJECT_ID", "")
-DEFAULT_WEBHOOK_TASK_ID = "scheduled-task:62f3d484-8d88-41dd-8bf7-5e0d1f39e881"
+DEFAULT_WEBHOOK_TASK_ID = os.environ.get("FEISHU_AVATAR_MASTER_WEBHOOK_TASK_ID", "")
 DEFAULT_PROVIDER = "auto"
 DEFAULT_MODEL = "gemini-4-neon"
 DEFAULT_THOUGHT_LEVEL = "low"
@@ -74,9 +74,9 @@ def _build_handoff_prompt(
         "【后续常驻约束】\n"
         "1. 原样输出 `schedule_task` 返回的 JSON，不要调用 `feishu_reply.py` 发飞书消息，也不要 `settle`（你是常驻主总控）。\n"
         "2. 后续每次收到 `飞书唤醒` 严格按工作区 `AGENTS.md` 中的三级响应 SOP 执行：\n"
-        "   - **L1 总控记忆直答**：对简单常识、记忆事实、在途任务进度查询等（`fast_answer_candidate: true`），优先利用 `pull` 预注入的 `memory_summary` / `memory_hints` / `open_task_cards`（至多再做 1 次只读记忆或 `t3_thread_read`），直接调 `feishu_reply.py` 秒回，不再冷启动新线程；\n"
-        "   - **L2 重任务派发**：凡涉及查/改代码仓、SSH/服务器部署、下载查看图片/视频、写 Plane 工单，仍必须秒级派发至对应真实业务项目线程（非代码轻查询可用 `--thought-level low`，代码/排障用 `--thought-level high`），严禁在总控内做源码排障或下载媒体；\n"
-        "   - 主人机器人私聊已关闭固定模板秒回；已绑定群话题追问与私聊引用回复均由 `topic_direct` 独立快车道绕过总控直投。\n"
+        "   - **L1 总控记忆直答**：对简单常识、记忆事实、在途任务进度查询等（`intent_tier == 'l1_master_direct'` / `fast_answer_candidate: true`），优先利用 `pull` 预注入的 `memory_summary` / `memory_hints` / `open_task_cards`（至多再做 1 次只读记忆或 `t3_thread_read`），直接调 `feishu_reply.py` 秒回，不再冷启动新线程；\n"
+        "   - **L2 轻重分流派发**：纯只读外部查询（`intent_tier == 'l2_readonly_light'`，如查文档/知识库/日历）使用 `--thought-level low` 快速线程秒查秒回；涉及查/改代码仓、SSH/服务器部署、下载查看图片/视频、写工单（`l2_heavy_exec`）用 `--thought-level high`，严禁在总控内做源码排障或下载媒体；\n"
+        "   - 主人机器人私聊已关闭固定模板秒回；已绑定群话题追问、私聊引用回复与短确认词均由控制面零中转直投快车道绕过总控秒级直达。\n"
     )
 
 
@@ -103,6 +103,7 @@ def rotate_if_needed(
     check_only: bool = False,
     force: bool = False,
     dry_run: bool = False,
+    min_idle_secs: float = 0.0,
     project_id: str = DEFAULT_PROJECT_ID,
     webhook_task_id: str = DEFAULT_WEBHOOK_TASK_ID,
     provider: str = DEFAULT_PROVIDER,
@@ -152,6 +153,25 @@ def rotate_if_needed(
             "threshold": threshold,
             "status": status,
         }
+
+    if not force and min_idle_secs > 0:
+        updated_raw = str(thread_info.get("updatedAt") or "").strip()
+        if updated_raw:
+            try:
+                upd_dt = datetime.fromisoformat(updated_raw.replace("Z", "+00:00"))
+                idle_s = max(0.0, datetime.now(upd_dt.tzinfo).timestamp() - upd_dt.timestamp())
+                if idle_s < min_idle_secs:
+                    return {
+                        "ok": True,
+                        "action": "skip",
+                        "reason": "not_idle_enough",
+                        "master_thread_id": old_thread_id,
+                        "run_count": run_count,
+                        "idle_secs": round(idle_s, 1),
+                        "min_idle_secs": min_idle_secs,
+                    }
+            except Exception:
+                pass
 
     radar = router_state.build_recent_active_threads(cfg, hours=48, limit=10)
     radar_md = router_state.format_recent_active_threads_markdown(radar)
@@ -275,6 +295,7 @@ def main() -> int:
     parser.add_argument("--provider", default=DEFAULT_PROVIDER)
     parser.add_argument("--model", default=DEFAULT_MODEL)
     parser.add_argument("--thought-level", default=DEFAULT_THOUGHT_LEVEL)
+    parser.add_argument("--min-idle-secs", type=float, default=0.0)
     parser.add_argument("--check-only", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--force", action="store_true")
@@ -286,6 +307,7 @@ def main() -> int:
         check_only=args.check_only,
         force=args.force,
         dry_run=args.dry_run,
+        min_idle_secs=args.min_idle_secs,
         project_id=args.project_id,
         webhook_task_id=args.webhook_task_id,
         provider=args.provider,

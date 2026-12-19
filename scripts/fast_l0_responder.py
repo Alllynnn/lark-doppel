@@ -41,6 +41,12 @@ _CMD_ACTIVE_THREADS_RE = re.compile(
 _CMD_SEARCH_MEMORY_RE = re.compile(
     r"^(?:查记忆|搜记忆|检索记忆|知识库搜索|搜知识库|查知识库)\s*[:：]?\s*(.+?)\s*$"
 )
+_CMD_ROUTER_HEALTH_RE = re.compile(
+    r"^(?:查一下|看下|看一下|查下)?\s*(?:总控状态|路由状态|总控健康|巡检状态|巡检数据|今天响应怎么样|系统状态|服务正常吗|飞书总控状态)[？?！!。.\s]*$"
+)
+_CMD_TODAY_DIGEST_RE = re.compile(
+    r"^(?:查一下|看下|看一下|查下)?\s*(?:今天干了啥|今天做了什么|今日进展|今日动态|今天完成了什么|最近完成了什么|今日交付)[？?！!。.\s]*$"
+)
 _LLM_DISALLOWED_RE = re.compile(
     r"(?:改代码|修\s*bug|修复|合版|合并|发版|上线|部署|重启|关机|清理|删除|删库|防火墙|ssh|服务器|"
     r"打包|构建|建单|提单|plane|写脚本|跑测试|跑一下|查日志|看日志|源码|代码仓|看下截图|看图|"
@@ -83,6 +89,10 @@ def _match_deterministic_command(content: str) -> Tuple[str, str]:
         return "task_cards", ""
     if _CMD_ACTIVE_THREADS_RE.match(txt):
         return "active_threads", ""
+    if _CMD_ROUTER_HEALTH_RE.match(txt):
+        return "router_health", ""
+    if _CMD_TODAY_DIGEST_RE.match(txt):
+        return "today_digest", ""
     m = _CMD_SEARCH_MEMORY_RE.match(txt)
     if m:
         q = m.group(1).strip()
@@ -220,6 +230,87 @@ def _format_memory_search_reply(
     lines.append("")
     lines.append("如需进一步结合代码或历史完整对话深挖，直接追问即可。")
     return f"记忆速查 · {query[:20]}", "\n".join(lines)
+
+
+def _format_router_health_reply(cfg: Dict[str, Any]) -> Optional[Tuple[str, str]]:
+    try:
+        import router_health_report  # noqa: WPS433
+
+        rep = router_health_report.build_report(hours=24.0)
+    except Exception:
+        return None
+    ov = rep.get("overall_latency") or {}
+    ds = rep.get("daemon_signals") or {}
+    master_tid = str(rep.get("master_thread_id") or cfg.get("master_thread_id") or "").strip()
+    run_count_note = ""
+    if master_tid and hasattr(router_state, "t3_cli_thread_show"):
+        ok, data, _ = router_state.t3_cli_thread_show(master_tid, t3_bin=router_state._resolve_t3_bin(cfg), timeout=6)
+        if ok and isinstance(data.get("thread"), dict):
+            rc = int(data["thread"].get("runCount") or 0)
+            run_count_note = f"当前累计 **{rc}** 轮（建议轮换阈值 90 轮）"
+
+    p50 = ov.get("p50_s")
+    p90 = ov.get("p90_s")
+    min_s = ov.get("min_s")
+    samples = int(ov.get("matched_samples") or 0)
+    zh_cnt = int(ds.get("zero_hop_dispatched") or 0)
+    fails = int(ds.get("wake_failed") or 0)
+    restarts = int(ds.get("daemon_restarts") or 0)
+
+    lines = [
+        "过去 24 小时飞书总控实时健康速览（本地秒出）：",
+        "",
+        f"- **响应速度（{samples} 条闭环）**：最快 **{min_s} 秒**，中位数 **{p50} 秒**，P90 **{p90} 秒**",
+        f"- **通道直投**：零中转直投 **{zh_cnt}** 次，引用/话题快车道 **{int(ds.get('bound_topic_fasttrack') or 0)}** 次",
+        f"- **稳定性**：推送失败 **{fails}** 次，丢唤醒补推 **{int(ds.get('wake_unpulled_retry') or 0)}** 次，后台重启 **{restarts}** 次",
+    ]
+    if run_count_note:
+        lines.append(f"- **总控负载**：{run_count_note}")
+    return "飞书总控实时状态", "\n".join(lines)
+
+
+def _format_today_digest_reply(
+    cfg: Dict[str, Any],
+    dispatch_log_path: Optional[Path] = None,
+) -> Optional[Tuple[str, str]]:
+    pmo_cfg = cfg.get("pmo_collaboration") or {}
+    dlog = dispatch_log_path or Path(str(pmo_cfg.get("dispatch_log_file") or router_state.DISPATCH_LOG_FILE)).expanduser()
+    if not dlog.is_file():
+        return None
+    today_prefix = time.strftime("%Y-%m-%d")
+    items: List[str] = []
+    seen: set[str] = set()
+    try:
+        raw_lines = dlog.read_text(encoding="utf-8", errors="ignore").splitlines()[-500:]
+    except Exception:
+        return None
+    for raw in reversed(raw_lines):
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            d = json.loads(raw)
+        except Exception:
+            continue
+        ts = str(d.get("ts") or "")
+        if not ts.startswith(today_prefix):
+            continue
+        title = str(d.get("title") or "").strip()
+        summ = str(d.get("summary") or "").strip().replace("\n", " ")
+        label = title or summ[:48]
+        if not label or label in seen:
+            continue
+        seen.add(label)
+        hhmm = ts[11:16] if len(ts) >= 16 else ts
+        chat = str(d.get("chat_name") or "").strip()
+        chat_tag = f"（{chat}）" if chat else ""
+        items.append(f"- **{hhmm}** {label}{chat_tag}")
+        if len(items) >= 12:
+            break
+    if not items:
+        return "今日动态速览", "今天暂未记录到已完成的飞书外发进展。"
+    lines = [f"今天（{today_prefix}）最新 **{len(items)}** 项动态（秒级本地直出）：", ""] + items
+    return f"今日进展速览 · {today_prefix}", "\n".join(lines)
 
 
 def _call_fast_llm_qa(
@@ -410,6 +501,10 @@ def try_handle_event(
                 rendered = _format_task_cards_reply(task_cards_path=task_cards_path)
             elif cmd_kind == "active_threads":
                 rendered = _format_active_threads_reply(cfg)
+            elif cmd_kind == "router_health":
+                rendered = _format_router_health_reply(cfg)
+            elif cmd_kind == "today_digest":
+                rendered = _format_today_digest_reply(cfg)
             elif cmd_kind == "search_memory":
                 rendered = _format_memory_search_reply(
                     arg,

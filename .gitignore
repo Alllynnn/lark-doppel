@@ -3,6 +3,7 @@
 .env.*
 !.env.example
 .gate.env
+.ai-memory.toml
 *.secret
 *.key
 *.pem

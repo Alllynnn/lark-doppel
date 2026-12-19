@@ -54,10 +54,11 @@ flowchart LR
 
 - **单窗口反模式**：把所有飞书消息都塞进一个 Agent 对话里，10 轮之后上下文就会被无关截图、日志和不同项目的代码彻底污染，响应越来越慢、串台频发。
 - **本框架解法（三级响应）**：
-  - **L0 守护进程本地秒答（`fast_l0_responder.py`，1～8 秒，免唤醒总控）**：主人私聊查询「在途任务/任务卡」「近 48 小时活跃线程」「查记忆 <关键词>」时，直接由本地脚本秒级出结果，未命中无缝回落 `main_inbox`。
-  - **L1 主控记忆直答（15～35 秒，免新线程冷启动）**：当 `router_state.py pull` 标记事件为 `fast_answer_candidate: true`（无附件、无已绑业务线程、非代码/SSH/部署/写操作）且属于常识问答、历史决策/人脉/偏好查询、近期进展汇总或通用建议时，前台总控直接利用预注入的 `memory_summary` / `memory_hints` / `open_task_cards` / `recent_active_threads` 直接回复飞书，不再冷启动新业务线程。
-  - **L2 专职执行线程（Worker Threads）**：凡涉及读改代码、SSH/部署、媒体下载或复杂排障，前台总控 10～20 秒精准派发至对应真实代码仓的独立执行线程，由其独立查证并直接调用 `feishu_reply.py --execute` 回复原飞书会话/话题（群聊默认全部进话题，不刷主界面），一次性查证线程发完即自动收尾。
-  - **长效防膨胀三件套**：① `pull` 自动注入 48 小时活跃线程雷达（`recent_active_threads`）；② `master_rotation.py` 支持按轮数阈值（默认 90 轮）在空闲时无感轮换新总控并注入 48h 雷达；③ `router_health_report.py` 提供通道与派发健康巡检。
+  - **L0 守护进程本地秒答（`fast_l0_responder.py`，1～8 秒，免唤醒总控）**：主人私聊查询「在途任务/任务卡」「近 48 小时活跃线程」「总控状态」「今日进展」「查记忆 <关键词>」时，直接由本地脚本秒级出结果，未命中无缝回落 `main_inbox`。
+  - **L1 主控记忆直答（15～35 秒，免新线程冷启动）**：`router_state.py` 通过 `classify_intent_tier` 自动将事件划分为 `bound_direct` / `l1_master_direct` / `l2_readonly_light` / `l2_heavy_exec` 并附带 `recommended_thought_level`；命中 `l1_master_direct` 时，前台总控直接利用预注入的 `memory_summary` / `memory_hints` / `open_task_cards` / `recent_active_threads` 回复飞书，不再冷启动新业务线程。
+  - **L2 轻重分流专职执行线程（Worker Threads）**：纯只读外部查询（`l2_readonly_light`）以低思考档位快查快回；凡涉及读改代码、SSH/部署、媒体下载或复杂排障（`l2_heavy_exec`），前台总控 10～20 秒精准派发至对应真实代码仓的独立执行线程，由其独立查证并直接调用 `feishu_reply.py --execute` 回复原飞书会话/话题（支持 `--progress-stage` 进度条、`--actions` / `--decision-id` 交互按钮卡片与 `--update-message-id` 原地刷新）。
+  - **控制面零中转直投（Zero-Hop Direct Dispatch）与卡片回调闭环**：配置 `fast_path.zero_hop_direct_dispatch` 后，已绑定话题/专线事件由守护进程直接调用 `t3 thread send`（<1 秒零 LLM 中转）投送目标线程，遇瞬时异常自动回落 Webhook；搭配 `card_action_handler.py` / `card_callback_daemon.py` 支持主人授权校验后的交互卡片按钮一键审批与原地更新。
+  - **长效防膨胀与 5 阶段耗时雷达**：① `pull` 自动注入 48 小时活跃线程雷达与增强型上下文窗口（默认 16 条 × 400 字）；② 守护进程内置事件驱动零 Token 轮换监控（`auto_rotation`）+ `master_rotation.py` 空闲保护（`min_idle_secs`）按 90 轮阈值无感轮换总控；③ `router_health_report.py` 支持 5 阶段 Span 链路埋点分析（`ingest / wake / startup / routing / execution`）。
   - **群话题自动绑定（`topic:*`），私聊绝不死绑**：群话题通过 `auto-bindings.json` 自动复用原执行线程；P2P 私聊结合 `recent_chat_context` 与 `dispatch-log.jsonl` 动态判断是旧事延续还是开启新话题，避免私聊串味。
 
 ### 2. 双层决策门控（`decision_gate.py`）

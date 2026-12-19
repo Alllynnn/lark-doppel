@@ -155,6 +155,35 @@
     }
   },
   "master_thread_id": "",
+  "fast_path": {
+    "owner_dm_reply_direct": true,
+    "owner_dm_short_confirm_direct": true,
+    "owner_dm_short_confirm_window_secs": 300,
+    "zero_hop_direct_dispatch": {
+      "enabled": false,
+      "lanes": [
+        "topic_direct"
+      ],
+      "t3_bin": "t3",
+      "timeout_secs": 20
+    },
+    "preinject_memory": true,
+    "provider_cache_ttl_secs": 300
+  },
+  "auto_rotation": {
+    "enabled": false,
+    "threshold": 90,
+    "min_idle_secs": 180,
+    "check_interval_secs": 300,
+    "cooldown_secs": 1800,
+    "webhook_kind": "master_auto_rotation",
+    "webhook_config_file": "~/.config/feishu-ai-avatar/webhook-master-rotation.json"
+  },
+  "interactive_cards": {
+    "in_place_patch_enabled": true,
+    "callback_bus_enabled": false,
+    "authorized_open_ids": []
+  },
   "owner_bot_dm": {
     "chat_ids": [],
     "oc_chat_id": "",

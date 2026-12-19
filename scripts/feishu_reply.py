@@ -440,6 +440,129 @@ def _pick_decision_button_type(label: str, idx: int) -> str:
     return "default"
 
 
+DEFAULT_PROGRESS_STEPS = ["接单", "排查中", "验证中", "已交付"]
+
+
+def _build_progress_banner(progress_stage: str, progress_steps_raw: str = "") -> str:
+    stage = str(progress_stage or "").strip()
+    if not stage:
+        return ""
+    if progress_steps_raw.strip():
+        steps = [s.strip() for s in re.split(r"[,，|→>]+", progress_steps_raw) if s.strip()]
+    else:
+        steps = list(DEFAULT_PROGRESS_STEPS)
+    if not steps:
+        return f"进度：**{stage}**"
+    active_idx = -1
+    for i, st in enumerate(steps):
+        if st == stage or stage in st or st in stage:
+            active_idx = i
+            break
+    if active_idx < 0:
+        steps.append(stage)
+        active_idx = len(steps) - 1
+    parts: List[str] = []
+    for i, st in enumerate(steps):
+        if i < active_idx:
+            parts.append(f"✅ {st}")
+        elif i == active_idx:
+            done_last = i == len(steps) - 1 and any(k in st for k in ("完成", "交付", "结束", "关闭", "done"))
+            parts.append(f"{'✅' if done_last else '🔄'} **{st}**")
+        else:
+            parts.append(f"⬜ {st}")
+    return "<font color='grey'>进度：</font>" + " → ".join(parts)
+
+
+def _parse_card_actions(actions_raw: str) -> List[Dict[str, str]]:
+    raw = str(actions_raw or "").strip()
+    if not raw:
+        return []
+    if raw.startswith("["):
+        try:
+            arr = json.loads(raw)
+            out: List[Dict[str, str]] = []
+            if isinstance(arr, list):
+                for item in arr[:5]:
+                    if not isinstance(item, dict):
+                        continue
+                    label = str(item.get("label") or item.get("text") or "").strip()
+                    act = str(item.get("action") or item.get("value") or label).strip()
+                    if not label:
+                        continue
+                    btn_type = str(item.get("type") or "default").strip().lower()
+                    if btn_type not in ("primary", "default", "danger"):
+                        btn_type = "default"
+                    out.append(
+                        {
+                            "label": label,
+                            "action": act,
+                            "type": btn_type,
+                            "prompt": str(item.get("prompt") or label).strip(),
+                        }
+                    )
+            return out
+        except Exception:
+            return []
+    out = []
+    for seg in [s.strip() for s in re.split(r"[,，;；]+", raw) if s.strip()][:5]:
+        btn_type = "default"
+        if "|" in seg:
+            seg, maybe_type = seg.rsplit("|", 1)
+            t = maybe_type.strip().lower()
+            if t in ("primary", "default", "danger"):
+                btn_type = t
+        if "=" in seg:
+            label, act = seg.split("=", 1)
+        else:
+            label, act = seg, seg
+        label = label.strip()
+        act = act.strip() or label
+        if label:
+            out.append({"label": label, "action": act, "type": btn_type, "prompt": label})
+    return out
+
+
+def _build_card_action_row(
+    actions: List[Dict[str, str]],
+    *,
+    source_thread: str = "",
+    chat_id: str = "",
+) -> Optional[Dict[str, Any]]:
+    if not actions:
+        return None
+    cols: List[Dict[str, Any]] = []
+    for item in actions[:5]:
+        val = {
+            "action": item["action"],
+            "label": item["label"],
+            "prompt": item.get("prompt") or item["label"],
+            "source_thread": str(source_thread or "").strip(),
+            "chat_id": str(chat_id or "").strip(),
+        }
+        cols.append(
+            {
+                "tag": "column",
+                "width": "auto",
+                "elements": [
+                    {
+                        "tag": "button",
+                        "text": {"tag": "plain_text", "content": item["label"]},
+                        "type": item.get("type") or "default",
+                        "size": "small",
+                        "behaviors": [{"type": "callback", "value": val}],
+                    }
+                ],
+            }
+        )
+    return {
+        "tag": "column_set",
+        "flex_mode": "none",
+        "horizontal_spacing": "8px",
+        "horizontal_align": "left",
+        "columns": cols,
+    }
+
+
 def _build_bot_card_json(
     text: str,
     title: Optional[str],
@@ -448,14 +571,31 @@ def _build_bot_card_json(
     decision_options: Optional[List[str]] = None,
     allow_custom_reply: bool = True,
     source_thread: str = "",
+    progress_stage: str = "",
+    progress_steps: str = "",
+    actions_raw: str = "",
+    chat_id: str = "",
 ) -> str:
     card_md = richtext_md.normalize_fenced_code_blocks(text or "", _convert_card_mentions)
-    elements: List[Dict[str, Any]] = [
+    elements: List[Dict[str, Any]] = []
+    progress_md = _build_progress_banner(progress_stage, progress_steps)
+    if progress_md:
+        elements.append({"tag": "markdown", "content": progress_md})
+        elements.append({"tag": "hr"})
+    elements.append(
         {
             "tag": "markdown",
             "content": card_md,
         }
-    ]
+    )
+    action_row = _build_card_action_row(
+        _parse_card_actions(actions_raw),
+        source_thread=source_thread,
+        chat_id=chat_id,
+    )
+    if action_row is not None:
+        elements.append({"tag": "hr"})
+        elements.append(action_row)
     opts = list(decision_options or [])
     dec_id = (decision_id or "").strip()
     if dec_id and not opts:
@@ -614,6 +754,8 @@ def _should_use_bot_card(
 ) -> bool:
     if getattr(args, "decision_id", None) or getattr(args, "decision_options", None):
         return True
+    if str(getattr(args, "progress_stage", "") or "").strip() or str(getattr(args, "actions", "") or "").strip():
+        return True
     if args.format == "plain":
         return False
     if args.kind == "instant_ack" and not (title and title.strip()):
@@ -623,6 +765,98 @@ def _should_use_bot_card(
     if is_group and default_group_card:
         return True
     return bool((title and title.strip()) or len(text) > 120 or richtext_md.has_rich_markdown(text, title))
+
+
+def _patch_bot_card(
+    message_id: str,
+    text: str,
+    title: Optional[str],
+    args: argparse.Namespace,
+    cfg_data: Dict[str, Any],
+) -> int:
+    """In-place update an existing Feishu bot interactive card (`im.messages.patch`)."""
+    mid = str(message_id or "").strip()
+    if not mid:
+        print("Error: --update-message-id is empty.", file=sys.stderr)
+        return 1
+    card_json = _build_bot_card_json(
+        text,
+        title,
+        decision_id=getattr(args, "decision_id", None),
+        decision_options=_parse_decision_options(getattr(args, "decision_options", None)),
+        allow_custom_reply=not bool(getattr(args, "no_custom_reply", False)),
+        source_thread=getattr(args, "source_thread", "") or "",
+        progress_stage=getattr(args, "progress_stage", "") or "",
+        progress_steps=getattr(args, "progress_steps", "") or "",
+        actions_raw=getattr(args, "actions", "") or "",
+        chat_id=str(getattr(args, "chat_id", "") or ""),
+    )
+    req_body = json.dumps({"content": card_json}, ensure_ascii=False)
+    lark_cli = _find_lark_cli()
+    cmd = [
+        lark_cli,
+        "im",
+        "messages",
+        "patch",
+        "--as",
+        "bot",
+        "--message-id",
+        mid,
+        "--data",
+        "-",
+        "--format",
+        "json",
+    ]
+    if not args.execute:
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "dry_run": True,
+                    "mode": "bot_card_patch",
+                    "message_id": mid,
+                    "chat_id": str(args.chat_id),
+                    "cmd": cmd,
+                    "preview": card_json[:500],
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 0
+
+    proc = subprocess.run(
+        cmd,
+        input=req_body,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=platform_compat.utf8_env(),
+        timeout=30,
+        **platform_compat.subprocess_hidden_kwargs(),
+    )
+    raw_out = (proc.stdout or "").strip()
+    raw_err = (proc.stderr or "").strip()
+    if proc.returncode != 0:
+        if raw_out:
+            print(raw_out)
+        if raw_err:
+            print(raw_err, file=sys.stderr)
+        return proc.returncode
+    print(
+        json.dumps(
+            {
+                "ok": True,
+                "mode": "bot_card_patch",
+                "message_id": mid,
+                "chat_id": str(args.chat_id),
+                "progress_stage": getattr(args, "progress_stage", ""),
+            },
+            ensure_ascii=False,
+        )
+    )
+    return 0
 
 
 def _send_owner_bot_dm(
@@ -644,6 +878,10 @@ def _send_owner_bot_dm(
             decision_options=_parse_decision_options(getattr(args, "decision_options", None)),
             allow_custom_reply=not bool(getattr(args, "no_custom_reply", False)),
             source_thread=getattr(args, "source_thread", "") or "",
+            progress_stage=getattr(args, "progress_stage", "") or "",
+            progress_steps=getattr(args, "progress_steps", "") or "",
+            actions_raw=getattr(args, "actions", "") or "",
+            chat_id=str(getattr(args, "chat_id", "") or ""),
         )
         fmt_name = "bot_card"
         cmd = [
@@ -1215,6 +1453,10 @@ def _send_group_bot_reply(
             decision_options=_parse_decision_options(getattr(args, "decision_options", None)),
             allow_custom_reply=not bool(getattr(args, "no_custom_reply", False)),
             source_thread=getattr(args, "source_thread", "") or "",
+            progress_stage=getattr(args, "progress_stage", "") or "",
+            progress_steps=getattr(args, "progress_steps", "") or "",
+            actions_raw=getattr(args, "actions", "") or "",
+            chat_id=str(getattr(args, "chat_id", "") or ""),
         )
         fmt_name = "bot_card"
         cmd = [*base_cmd, "--msg-type", "interactive", "--content", "-", "--format", "json"]
@@ -1363,6 +1605,10 @@ def main() -> int:
     parser.add_argument("--decision-id", default=None, help="Enable interactive decision card with this decision ID (bot card mode)")
     parser.add_argument("--decision-options", default=None, help="Comma-separated quick button labels for decision card (default: 批准,暂缓,驳回)")
     parser.add_argument("--no-custom-reply", action="store_true", help="Disable custom-reply form input on decision cards")
+    parser.add_argument("--progress-stage", default="", help="Optional card progress stage pill (e.g. 排查中 / 验证中 / 已交付)")
+    parser.add_argument("--progress-steps", default="", help="Optional comma-separated custom progress stages")
+    parser.add_argument("--actions", default="", help="Optional interactive action buttons (e.g. '批准=approve|primary,取消=cancel|danger')")
+    parser.add_argument("--update-message-id", default="", help="In-place patch an existing bot interactive card message_id (om_*)")
     parser.add_argument("--format", choices=["auto", "rich", "plain"], default="auto")
     parser.add_argument("--text", default=None, help="Inline reply text")
     parser.add_argument("--text-file", default=None, help="Path to UTF-8 file containing reply text")
@@ -1389,6 +1635,9 @@ def main() -> int:
     lcg_policy = _get_live_guard_policy(cfg_data)
     if args.live_guard_secs is None:
         args.live_guard_secs = lcg_policy["window_secs"] if lcg_policy["enabled"] else 0
+
+    if str(getattr(args, "update_message_id", "") or "").strip():
+        return _patch_bot_card(args.update_message_id, text, args.title, args, cfg_data)
 
     # Auto-route owner <-> bot DM through real bot push instead of user-mode self-DM
     if args.as_identity != "user":

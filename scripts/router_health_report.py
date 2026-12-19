@@ -18,10 +18,11 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-STATE_DIR = Path.home() / ".config" / "feishu-inbox-daemon"
-DAEMON_LOG = Path.home() / ".local" / "log" / "feishu-inbox-daemon.log"
 import avatar_paths  # noqa: E402
 
+STATE_DIR = avatar_paths.get_state_dir()
+DAEMON_LOG = STATE_DIR / "daemon.log"
+SPAN_TRACE_LOG = STATE_DIR / "span-trace.jsonl"
 DISPATCH_LOG = avatar_paths.get_dispatch_log_path()
 CONFIG_PATH = avatar_paths.get_config_path()
 OBSERVATION_START_DATE = "2026-12-16"
@@ -47,15 +48,22 @@ def _percentile(sorted_vals: List[float], p: float) -> Optional[float]:
     return round(sorted_vals[idx], 1)
 
 
-def _load_queue_events(since: datetime) -> Dict[str, Dict[str, Any]]:
+def _load_queue_events(since: datetime, cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Dict[str, Any]]:
     events: Dict[str, Dict[str, Any]] = {}
-    queue_files = [
+    queue_files: List[tuple[str, Path]] = [
         ("main_inbox", STATE_DIR / "inbox-queue.jsonl"),
         ("topic_direct", STATE_DIR / "topic-direct-queue.jsonl"),
-        ("mcwork_direct", STATE_DIR / "mcwork-direct-queue.jsonl"),
-        ("zhangde_direct", STATE_DIR / "zhangde-queue.jsonl"),
-        ("mes_direct", STATE_DIR / "mes-direct-queue.jsonl"),
     ]
+    seen_lanes = {"main_inbox", "topic_direct"}
+    if isinstance(cfg, dict):
+        for r in (cfg.get("direct_webhook_routes") or []):
+            if not isinstance(r, dict):
+                continue
+            lane_name = str(r.get("name") or "").strip()
+            q_raw = str(r.get("queue_file") or "").strip()
+            if lane_name and q_raw and lane_name not in seen_lanes:
+                seen_lanes.add(lane_name)
+                queue_files.append((lane_name, Path(q_raw).expanduser()))
     for lane, path in queue_files:
         if not path.is_file():
             continue
@@ -98,6 +106,9 @@ def _scan_daemon_log(since: datetime) -> Dict[str, Any]:
         "wake_failed": 0,
         "wake_coalesced": 0,
         "bound_topic_fasttrack": 0,
+        "zero_hop_dispatched": 0,
+        "zero_hop_fallback": 0,
+        "auto_rotation_triggered": 0,
         "fast_l0_replied": 0,
         "fast_l0_fallback": 0,
         "fast_l0_errors": 0,
@@ -136,6 +147,14 @@ def _scan_daemon_log(since: datetime) -> Dict[str, Any]:
             stats["wake_coalesced"] += 1
         elif "BOUND_TOPIC_FASTTRACK" in body:
             stats["bound_topic_fasttrack"] += 1
+        elif "ZERO_HOP_DISPATCHED" in body:
+            stats["zero_hop_dispatched"] += 1
+        elif "ZERO_HOP_FALLBACK" in body:
+            stats["zero_hop_fallback"] += 1
+            if len(stats["warn_error_samples"]) < 12:
+                stats["warn_error_samples"].append(line[:200])
+        elif "AUTO_ROTATION_TRIGGERED" in body:
+            stats["auto_rotation_triggered"] += 1
         elif "FAST_L0_REPLIED" in body:
             stats["fast_l0_replied"] += 1
         elif "FAST_L0_FALLBACK" in body:
@@ -154,18 +173,74 @@ def _scan_daemon_log(since: datetime) -> Dict[str, Any]:
     return stats
 
 
+def _load_span_traces(since: datetime, span_path: Path = SPAN_TRACE_LOG) -> Dict[str, Dict[str, float]]:
+    """Load per-msg_id stage timestamps (`queued`, `wake_delivered`, `pulled`, `dispatched`, `zero_hop_dispatched`)."""
+    out: Dict[str, Dict[str, float]] = {}
+    if not span_path.is_file():
+        return out
+    since_epoch = (since - timedelta(hours=2)).timestamp()
+    try:
+        lines = span_path.read_text(encoding="utf-8", errors="ignore").splitlines()[-5000:]
+    except Exception:
+        return out
+    for raw in lines:
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            obj = json.loads(raw)
+        except Exception:
+            continue
+        mid = str(obj.get("msg_id") or "").strip()
+        stage = str(obj.get("stage") or "").strip()
+        if not mid or not stage:
+            continue
+        ep = obj.get("epoch")
+        if ep is None:
+            dt = _parse_dt(str(obj.get("ts") or ""))
+            ep = dt.timestamp() if dt else None
+        if ep is None or float(ep) < since_epoch:
+            continue
+        bucket = out.setdefault(mid, {})
+        if stage in ("dispatched", "zero_hop_dispatched"):
+            bucket[stage] = max(float(ep), bucket.get(stage, 0.0))
+        elif stage not in bucket or float(ep) < bucket[stage]:
+            bucket[stage] = float(ep)
+    return out
+
+
+def _summarize_stage_values(vals: List[float]) -> Dict[str, Any]:
+    if not vals:
+        return {"samples": 0, "p50_s": None, "p90_s": None, "max_s": None}
+    sv = sorted(vals)
+    return {
+        "samples": len(sv),
+        "p50_s": _percentile(sv, 0.50),
+        "p90_s": _percentile(sv, 0.90),
+        "max_s": round(sv[-1], 1),
+    }
+
+
 def build_report(hours: float = 24.0) -> Dict[str, Any]:
     now = datetime.now()
     since = now - timedelta(hours=hours)
     cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8")) if CONFIG_PATH.is_file() else {}
     master_tid = str(cfg.get("master_thread_id") or "").strip()
 
-    q_events = _load_queue_events(since)
+    q_events = _load_queue_events(since, cfg=cfg)
     daemon_stats = _scan_daemon_log(since)
+    span_traces = _load_span_traces(since)
 
     samples: List[Dict[str, Any]] = []
     tier_counts = {"l0_fast": 0, "l1_master_direct": 0, "l2_worker_or_lane": 0, "unmatched_proactive": 0}
     lane_latencies: Dict[str, List[float]] = {}
+    stage_buckets: Dict[str, List[float]] = {
+        "ingest_s": [],
+        "wake_s": [],
+        "startup_s": [],
+        "routing_s": [],
+        "execution_s": [],
+    }
 
     if DISPATCH_LOG.is_file():
         for raw in DISPATCH_LOG.read_text(encoding="utf-8", errors="ignore").splitlines()[-1000:]:
@@ -212,6 +287,32 @@ def build_report(hours: float = 24.0) -> Dict[str, Any]:
                                 "summary": str(d.get("summary") or "")[:50],
                             }
                         )
+                        sp = span_traces.get(rto) or {}
+                        msg_ep = msg_dt.timestamp()
+                        rep_ep = rep_dt.timestamp()
+                        q_ep = sp.get("queued")
+                        if q_ep is None and isinstance(ev.get("_daemon_ts"), datetime):
+                            q_ep = ev["_daemon_ts"].timestamp()
+                        if q_ep is not None and 0 <= (q_ep - msg_ep) <= 600:
+                            stage_buckets["ingest_s"].append(q_ep - msg_ep)
+                        zh_ep = sp.get("zero_hop_dispatched")
+                        wk_ep = sp.get("wake_delivered")
+                        pl_ep = sp.get("pulled")
+                        dp_ep = sp.get("dispatched")
+                        if zh_ep is not None and q_ep is not None and 0 <= (zh_ep - q_ep) <= 600:
+                            stage_buckets["wake_s"].append(zh_ep - q_ep)
+                            if 0 <= (rep_ep - zh_ep) <= 3600:
+                                stage_buckets["execution_s"].append(rep_ep - zh_ep)
+                        else:
+                            if wk_ep is not None and q_ep is not None and 0 <= (wk_ep - q_ep) <= 600:
+                                stage_buckets["wake_s"].append(wk_ep - q_ep)
+                            if pl_ep is not None and wk_ep is not None and 0 <= (pl_ep - wk_ep) <= 600:
+                                stage_buckets["startup_s"].append(pl_ep - wk_ep)
+                            if dp_ep is not None and pl_ep is not None and 0 <= (dp_ep - pl_ep) <= 600:
+                                stage_buckets["routing_s"].append(dp_ep - pl_ep)
+                            exec_start = dp_ep or pl_ep or wk_ep or q_ep
+                            if exec_start is not None and 0 <= (rep_ep - exec_start) <= 3600:
+                                stage_buckets["execution_s"].append(rep_ep - exec_start)
 
     all_totals = sorted(s["total_secs"] for s in samples)
     by_lane_summary: Dict[str, Dict[str, Any]] = {}
@@ -248,6 +349,7 @@ def build_report(hours: float = 24.0) -> Dict[str, Any]:
             "max_s": round(all_totals[-1], 1) if all_totals else None,
         },
         "by_lane_latency": by_lane_summary,
+        "stage_latency_breakdown": {k: _summarize_stage_values(v) for k, v in stage_buckets.items()},
         "tier_counts": tier_counts,
         "daemon_signals": daemon_stats,
         "slowest_top5": slowest,
