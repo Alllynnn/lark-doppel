@@ -1625,6 +1625,7 @@ feed_count = max(1, int(req.get("feed_count") or 40))
 max_chats = max(1, int(req.get("max_chats") or 6))
 max_positions = max(1, int(req.get("max_positions_per_chat") or 20))
 max_age_secs = max(0, int(req.get("max_age_secs") or 3600))
+priority_max_age_secs = max(0, int(req.get("priority_max_age_secs") or 0))
 detect_interior_gaps = bool(req.get("detect_interior_gaps", True))
 gap_window_positions = max(2, int(req.get("gap_window_positions") or 10))
 gap_active_window_secs = max(60, int(req.get("gap_active_window_secs") or 1800))
@@ -1705,7 +1706,10 @@ try:
         upd = int(ch.get("updateTime") or card_upd_map.get(cid) or 0)
         if upd > 10_000_000_000:
             upd //= 1000
-        if max_age_secs > 0 and upd > 0 and (now - upd) > max_age_secs:
+        eff_max_age = max_age_secs
+        if cid in priority_set and priority_max_age_secs > eff_max_age:
+            eff_max_age = priority_max_age_secs
+        if eff_max_age > 0 and upd > 0 and (now - upd) > eff_max_age:
             continue
 
         c_row = con.execute("SELECT name, last_position FROM chats WHERE chat_id = ?", (cid,)).fetchone()
@@ -1982,6 +1986,7 @@ def sync_active_chats(
     max_chats: int = 6,
     max_positions_per_chat: int = 20,
     max_age_secs: int = 3600,
+    priority_max_age_secs: int = 0,
     ignore_chat_ids: Optional[List[str]] = None,
     priority_chat_ids: Optional[List[str]] = None,
     detect_interior_gaps: bool = True,
@@ -2002,6 +2007,7 @@ def sync_active_chats(
         "max_chats": int(max_chats),
         "max_positions_per_chat": int(max_positions_per_chat),
         "max_age_secs": int(max_age_secs),
+        "priority_max_age_secs": int(priority_max_age_secs),
         "ignore_chat_ids": list(ignore_chat_ids or []),
         "priority_chat_ids": list(priority_chat_ids or []),
         "detect_interior_gaps": bool(detect_interior_gaps),

@@ -54,7 +54,7 @@ flowchart LR
 
 - **单窗口反模式**：把所有飞书消息都塞进一个 Agent 对话里，10 轮之后上下文就会被无关截图、日志和不同项目的代码彻底污染，响应越来越慢、串台频发。
 - **本框架解法（三级响应）**：
-  - **L0 守护进程本地秒答（`fast_l0_responder.py`，1～8 秒，免唤醒总控）**：主人私聊查询「在途任务/任务卡」「近 48 小时活跃线程」「总控状态」「今日进展」「查记忆 <关键词>」时，直接由本地脚本秒级出结果，未命中无缝回落 `main_inbox`。
+  - **L0 守护进程本地秒答（`fast_l0_responder.py`，1～8 秒，免唤醒总控）**：守护进程内置非阻塞 L0 工作线程与自动回落队列；主人私聊探活（「还在吗 / 在不在 / 正常吗 / ping」，实时探测接收监听心跳与总控负载）或查询「在途任务/任务卡」「近 48 小时活跃线程」「总控状态」「今日进展」「查记忆 <关键词>」时，直接由本地脚本秒级出结果，未命中无缝回落 `main_inbox`。
   - **L1 主控记忆直答（15～35 秒，免新线程冷启动）**：`router_state.py` 通过 `classify_intent_tier` 自动将事件划分为 `bound_direct` / `l1_master_direct` / `l2_readonly_light` / `l2_heavy_exec` 并附带 `recommended_thought_level`；命中 `l1_master_direct` 时，前台总控直接利用预注入的 `memory_summary` / `memory_hints` / `open_task_cards` / `recent_active_threads` 回复飞书，不再冷启动新业务线程。
   - **L2 轻重分流专职执行线程（Worker Threads）**：纯只读外部查询（`l2_readonly_light`）以低思考档位快查快回；凡涉及读改代码、SSH/部署、媒体下载或复杂排障（`l2_heavy_exec`），前台总控 10～20 秒精准派发至对应真实代码仓的独立执行线程，由其独立查证并直接调用 `feishu_reply.py --execute` 回复原飞书会话/话题（支持 `--progress-stage` 进度条、`--actions` / `--decision-id` 交互按钮卡片与 `--update-message-id` 原地刷新）。
   - **控制面零中转直投（Zero-Hop Direct Dispatch）与卡片回调闭环**：配置 `fast_path.zero_hop_direct_dispatch` 后，已绑定话题/专线事件由守护进程直接调用 `t3 thread send`（<1 秒零 LLM 中转）投送目标线程，遇瞬时异常自动回落 Webhook；搭配 `card_action_handler.py` / `card_callback_daemon.py` 支持主人授权校验后的交互卡片按钮一键审批与原地更新。
@@ -64,16 +64,16 @@ flowchart LR
 ### 2. 双层决策门控（`decision_gate.py`）
 
 - **Layer 1（0ms 确定性规则）**：
-  - 历史回填 >1 小时 → `IGNORE`
   - 机器人自身消息 → `IGNORE`（严格防自循环）
   - 系统通知（假勤/审批/账号安全中心/飞书团队等）→ `IGNORE`
+  - 历史回填 >1 小时 → 默认 `IGNORE`；但针对已绑定核心专线（`chat_thread_bindings` / 启用的 `direct_webhook_routes`），在 `listener.offline_direct_catchup` 窗口（默认 1～24 小时）内且后续无我方/机器人回复时自动以 `offline_direct_catchup` 保护放行，并在守护进程刷盘前按会话聚合为单条补录提醒（配套 `incremental_backfill.priority_max_age_secs` 延长优先会话回补窗口）
   - 已绑定 VIP 专线 → `WAKE`
   - 飞书「当前版本不支持查看此消息」降级占位 → 先自动补拉原文，失败仍 `WAKE` 防误杀
   - 纯表情 / 活跃话题内纯致谢（「谢谢」「收到」「OK」）→ `IGNORE`
   - 明确 `@BotName`、`@主人 ai ...`、`ai ...`、AI/机器人活跃话题内追问 → `WAKE`
   - 表情回复（`reaction_watch`）：主人对机器人卡片贴 `OK`/`DONE` → 快捷审批 `WAKE`；同事在私聊或活跃话题对我方消息贴强信号表情 → `WAKE`；弱情绪表情（`LAUGH`/`HEART` 等）静默留库。
 - **Layer 2（可选 LLM / 多模态门控）**：
-  - 支持任意 OpenAI 兼容 `/chat/completions` 接口（如 `gpt-4o-mini`、`gemini-2.5-flash` 等），或支持原生多模态图片/语音/视频的 `/decisions` 端点。
+  - 支持任意 OpenAI 兼容 `/chat/completions` 接口（如 `gpt-4o-mini`、`gemini-2.5-flash` 等），或支持原生多模态图片/语音/视频/PDF 文档的 `/decisions` 端点，并区分需跟进工作请求与单向知会公告（`fyi_notice`）。
   - **严格 Fail-Open**：超时、网络异常、未配 Key、文件超限或低置信度 `IGNORE` 一律安全放行，宁可多唤醒一次，绝不漏掉工作求助。
 
 ### 3. 三道 `live_chat_guard`（真人开口，AI 零秒闭嘴）
@@ -95,8 +95,8 @@ flowchart LR
 - `last_processed_id`：Agent 完成路由调用 `router_state.py ack` 后确认的已处理游标
 
 规则：
-- 新消息先经过短防抖窗口（默认 4 秒）合并落盘到 JSONL；
-- 当且仅当 `latest_queued_id > last_pushed_id` 且（上一批已处理完 `last_processed_id >= last_pushed_id` 或超过冷却兜底 `fallback_cooldown_secs`）时，才触发一次 Webhook 唤醒；
+- 新消息先经过短防抖窗口（默认 4 秒，主人私聊 / 绑定话题可配置极速防抖 `owner_bot_dm.debounce_secs`）合并落盘到 JSONL；
+- 当且仅当 `latest_queued_id > last_pushed_id` 且（上一批已处理完 `last_processed_id >= last_pushed_id` 或超过冷却兜底 `fallback_cooldown_secs`）时，才触发一次 Webhook 唤醒；未拉取重试支持先快重试（`unpulled_fast_retries`）后指数退避（上限 `unpulled_max_backoff_secs`），遇 `409 hook_disabled` 自动延长退避避免刷屏；
 - Agent 处理完调用 `ack` 后，如果队列里又有新尾巴（`remaining_count > 0`），当场尾巡消化，彻底杜绝丢消息与重复唤醒。
 
 ### 5. 双引擎协作：`LarkAgentX` + 官方 `lark-cli`

@@ -47,6 +47,14 @@ _CMD_ROUTER_HEALTH_RE = re.compile(
 _CMD_TODAY_DIGEST_RE = re.compile(
     r"^(?:查一下|看下|看一下|查下)?\s*(?:今天干了啥|今天做了什么|今日进展|今日动态|今天完成了什么|最近完成了什么|今日交付)[？?！!。.\s]*$"
 )
+_CMD_PING_PROBE_RE = re.compile(
+    r"^(?:"
+    r"(?:(?:你|你们|系统|后台|助手|机器人)[,，、\s]*)?"
+    r"(?:还在不在|在不在|还在[吗嘛么呢]?|在[吗嘛么]|活着[吗嘛么]?|醒着[吗嘛么]?|在线[吗嘛么]?|正常[吗嘛么]?|恢复了[吗嘛么]?|能收到[吗嘛么]?|能看到[吗嘛么]?|好着[呢吗嘛么]?)"
+    r"|(?:ping|are\s+you\s+there)"
+    r")[？?！!。.~～\s]*$",
+    re.IGNORECASE,
+)
 _LLM_DISALLOWED_RE = re.compile(
     r"(?:改代码|修\s*bug|修复|合版|合并|发版|上线|部署|重启|关机|清理|删除|删库|防火墙|ssh|服务器|"
     r"打包|构建|建单|提单|plane|写脚本|跑测试|跑一下|查日志|看日志|源码|代码仓|看下截图|看图|"
@@ -93,6 +101,8 @@ def _match_deterministic_command(content: str) -> Tuple[str, str]:
         return "router_health", ""
     if _CMD_TODAY_DIGEST_RE.match(txt):
         return "today_digest", ""
+    if _CMD_PING_PROBE_RE.match(txt):
+        return "ping_probe", ""
     m = _CMD_SEARCH_MEMORY_RE.match(txt)
     if m:
         q = m.group(1).strip()
@@ -269,6 +279,102 @@ def _format_router_health_reply(cfg: Dict[str, Any]) -> Optional[Tuple[str, str]
     return "飞书总控实时状态", "\n".join(lines)
 
 
+def _probe_listener_live_status() -> Dict[str, Any]:
+    """Quick local check (<100ms) of receive-only Feishu listener process & heartbeat."""
+    try:
+        import larkx_watch  # noqa: WPS433
+
+        env_cfg = larkx_watch.load_env() if hasattr(larkx_watch, "load_env") else larkx_watch.EnvConfig()
+        pid_path = getattr(env_cfg, "pid_path", None)
+        procs = larkx_watch.find_listener_procs(pid_path=pid_path)
+        if not procs:
+            return {"ok": False, "label": "离线/拉起中"}
+        running_pids = {int(p["pid"]) for p in procs if p.get("pid")}
+        hpath = getattr(env_cfg, "health_path", None)
+        if hpath is not None and Path(hpath).is_file():
+            try:
+                hdata = json.loads(Path(hpath).read_text(encoding="utf-8", errors="ignore"))
+            except Exception:
+                hdata = None
+            if isinstance(hdata, dict) and int(hdata.get("pid") or 0) in running_pids:
+                now = time.time()
+                state = str(hdata.get("state") or "")
+                updated_at = float(hdata.get("updated_at") or 0.0)
+                last_alive = max(
+                    float(hdata.get("last_heartbeat_ok_ts") or 0.0),
+                    float(hdata.get("last_frame_ts") or 0.0),
+                    float(hdata.get("connected_at") or 0.0),
+                    updated_at,
+                )
+                if state in ("disconnected", "heartbeat_failed", "connecting") and updated_at > 0 and (now - updated_at) >= 180.0:
+                    return {"ok": False, "label": "连接波动中"}
+                if last_alive > 0 and (now - last_alive) >= 180.0:
+                    return {"ok": False, "label": "心跳超时"}
+                return {"ok": True, "label": "在线正常"}
+        return {"ok": True, "label": "运行中"}
+    except Exception:
+        return {"ok": True, "label": "运行中"}
+
+
+def _probe_master_session_status(cfg: Dict[str, Any], timeout: float = 4.0) -> Dict[str, Any]:
+    """Short-timeout probe of whether the master control session is reachable."""
+    master_tid = str(cfg.get("master_thread_id") or "").strip()
+    auto_rot = cfg.get("auto_rotation") if isinstance(cfg.get("auto_rotation"), dict) else {}
+    threshold = int(auto_rot.get("threshold") or 90)
+    if not master_tid or not hasattr(router_state, "t3_cli_thread_show"):
+        return {"ok": False, "run_count": 0, "threshold": threshold}
+    try:
+        ok, data, _ = router_state.t3_cli_thread_show(
+            master_tid,
+            t3_bin=router_state._resolve_t3_bin(cfg),
+            timeout=timeout,
+        )
+        if ok and isinstance(data.get("thread"), dict):
+            rc = int(data["thread"].get("runCount") or 0)
+            return {"ok": True, "run_count": rc, "threshold": threshold}
+        return {"ok": False, "run_count": 0, "threshold": threshold}
+    except Exception:
+        return {"ok": False, "run_count": 0, "threshold": threshold}
+
+
+def _format_ping_probe_reply(
+    cfg: Dict[str, Any],
+    *,
+    listener_status_fn: Optional[Callable[[], Dict[str, Any]]] = None,
+    master_probe_fn: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
+) -> Tuple[str, str]:
+    """Sub-second/low-latency liveness probe reply for owner DM ('还在吗'/'在不在'/'正常吗'/'ping')."""
+    l_st = (listener_status_fn or _probe_listener_live_status)()
+    m_st = (master_probe_fn or _probe_master_session_status)(cfg)
+
+    l_ok = bool(l_st.get("ok", True))
+    m_ok = bool(m_st.get("ok", False))
+    rc = int(m_st.get("run_count") or 0)
+    threshold = int(m_st.get("threshold") or 90)
+
+    if l_ok and m_ok:
+        load_note = f"（当前累计 {rc}/{threshold} 轮）" if rc > 0 else ""
+        body = f"在的！当前消息接收监听和后台总控均运行正常{load_note}，直接发指令即可～"
+    elif l_ok and not m_ok:
+        body = (
+            "在的！本地消息接收正常，但检测到**后台总控会话当前正在恢复或短暂波动中**"
+            "（系统会自动重试恢复，无需手动处理），复杂指令可能需要稍等片刻。"
+        )
+    elif not l_ok and m_ok:
+        load_note = f"（当前累计 {rc}/{threshold} 轮）" if rc > 0 else ""
+        body = (
+            f"在的！后台总控在线{load_note}，但检测到**消息接收监听正在重连/拉起中**"
+            "（状态：" + str(l_st.get("label") or "恢复中") + "），守护进程会自动恢复。"
+        )
+    else:
+        body = (
+            "在的！本地守护进程在线，但检测到**消息接收监听与后台总控会话均在恢复中**，"
+            "系统正在自动重连与补推，稍候片刻即可恢复正常。"
+        )
+    # Empty title -> sends lightweight markdown message in owner DM instead of heavy card
+    return "", body
+
+
 def _format_today_digest_reply(
     cfg: Dict[str, Any],
     dispatch_log_path: Optional[Path] = None,
@@ -372,6 +478,7 @@ def _call_fast_llm_qa(
         "memory_md": mem_md,
         "knowledge_hits": fts_hits,
         "open_task_cards": cards,
+        "recent_active_threads": (router_state.build_recent_active_threads(cfg, hours=24, limit=6).get("threads") or []),
     }
     messages = [
         {"role": "system", "content": system_prompt},
@@ -505,6 +612,8 @@ def try_handle_event(
                 rendered = _format_router_health_reply(cfg)
             elif cmd_kind == "today_digest":
                 rendered = _format_today_digest_reply(cfg)
+            elif cmd_kind == "ping_probe":
+                rendered = _format_ping_probe_reply(cfg)
             elif cmd_kind == "search_memory":
                 rendered = _format_memory_search_reply(
                     arg,

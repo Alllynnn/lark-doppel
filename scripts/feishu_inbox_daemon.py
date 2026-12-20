@@ -27,6 +27,7 @@ import hashlib
 import hmac
 import json
 import os
+import queue
 import re
 import sqlite3
 import subprocess
@@ -50,6 +51,11 @@ import decision_gate  # noqa: E402
 import larkx_watch  # noqa: E402
 import platform_compat  # noqa: E402
 import router_state  # noqa: E402
+
+try:
+    import fast_l0_responder  # noqa: E402
+except Exception:
+    fast_l0_responder = None  # type: ignore[assignment]
 
 DEFAULT_STATE_DIR = avatar_paths.get_state_dir()
 DEFAULT_WEBHOOK_CONFIG = DEFAULT_STATE_DIR / "webhook.json"
@@ -76,6 +82,7 @@ DEFAULT_BACKFILL_CFG: Dict[str, Any] = {
     "max_chats_per_run": 6,
     "max_positions_per_chat": 20,
     "max_age_secs": 3600,
+    "priority_max_age_secs": 86400,
     "detect_interior_gaps": True,
     "gap_window_positions": 10,
     "gap_active_window_secs": 1800,
@@ -732,6 +739,7 @@ class IncrementalBackfillRunner:
                     max_chats=int(bcfg.get("max_chats_per_run") or 6),
                     max_positions_per_chat=int(bcfg.get("max_positions_per_chat") or 20),
                     max_age_secs=int(bcfg.get("max_age_secs") or 3600),
+                    priority_max_age_secs=int(bcfg.get("priority_max_age_secs") or 86400),
                     ignore_chat_ids=ignore_ids,
                     priority_chat_ids=priority_ids,
                     detect_interior_gaps=bool(bcfg.get("detect_interior_gaps", True)),
@@ -1358,6 +1366,10 @@ def _build_lanes(
 ) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, str], List[str]]:
     """Build lane definitions, chat_id -> direct lane index, and active auto-shard pool names."""
     base_state = state_dir if state_dir is not None else DEFAULT_STATE_DIR
+    main_ack = gate_cfg.get("main_inbox_instant_ack")
+    if not isinstance(main_ack, dict):
+        dm_cfg = gate_cfg.get("owner_bot_dm") if isinstance(gate_cfg.get("owner_bot_dm"), dict) else {}
+        main_ack = dm_cfg.get("instant_ack") if isinstance(dm_cfg.get("instant_ack"), dict) else {"enabled": False}
     lanes: Dict[str, Dict[str, Any]] = {
         "main_inbox": {
             "name": "main_inbox",
@@ -1366,8 +1378,11 @@ def _build_lanes(
             "queue_file": base_state / "inbox-queue.jsonl",
             "processed_cursor_file": base_state / "processed_cursor.json",
             "topic_sessions_file": None,
-            "fallback_cooldown_secs": 120.0,
-            "instant_ack": {"enabled": False},
+            "fallback_cooldown_secs": float(gate_cfg.get("main_inbox_fallback_cooldown_secs") or 90.0),
+            "unpulled_retry_secs": float(gate_cfg.get("main_inbox_unpulled_retry_secs") or 25.0),
+            "unpulled_fast_retries": int(gate_cfg.get("main_inbox_unpulled_fast_retries") or 3),
+            "unpulled_max_backoff_secs": float(gate_cfg.get("main_inbox_unpulled_max_backoff_secs") or 300.0),
+            "instant_ack": main_ack,
         }
     }
     chat_to_lane: Dict[str, str] = {}
@@ -1389,6 +1404,14 @@ def _build_lanes(
             if not wh_path.is_file():
                 _log(f"WARN direct_webhook_route({name}) webhook file missing ({wh_path}); falling back")
                 continue
+            route_cooldown = float(r.get("fallback_cooldown_secs") or 90.0)
+            route_unpulled = float(r.get("unpulled_retry_secs") or min(25.0, route_cooldown))
+            route_fast_retries = int(
+                r.get("unpulled_fast_retries") or gate_cfg.get("main_inbox_unpulled_fast_retries") or 3
+            )
+            route_max_backoff = float(
+                r.get("unpulled_max_backoff_secs") or gate_cfg.get("main_inbox_unpulled_max_backoff_secs") or 300.0
+            )
             lanes[name] = {
                 "name": name,
                 "webhook_kind": str(r.get("webhook_kind") or f"{name}_events"),
@@ -1396,7 +1419,10 @@ def _build_lanes(
                 "queue_file": q_path,
                 "processed_cursor_file": pc_path,
                 "topic_sessions_file": ts_path,
-                "fallback_cooldown_secs": float(r.get("fallback_cooldown_secs") or 120.0),
+                "fallback_cooldown_secs": route_cooldown,
+                "unpulled_retry_secs": route_unpulled,
+                "unpulled_fast_retries": route_fast_retries,
+                "unpulled_max_backoff_secs": route_max_backoff,
                 "instant_ack": r.get("instant_ack") if isinstance(r.get("instant_ack"), dict) else {"enabled": False},
             }
             for cid in (r.get("chat_ids") or []):
@@ -1437,10 +1463,22 @@ def _select_lane_for_event(
     lanes: Dict[str, Dict[str, Any]],
     chat_to_lane: Dict[str, str],
     shard_names: List[str],
+    gate_cfg: Optional[Dict[str, Any]] = None,
+    bindings_path: Optional[Path] = None,
+    db_path: Optional[Path] = None,
 ) -> str:
     cid = str(ev.get("chat_id") or "")
     if cid in chat_to_lane and chat_to_lane[cid] in lanes:
         return chat_to_lane[cid]
+    if (
+        "topic_direct" in lanes
+        and gate_cfg is not None
+        and hasattr(router_state, "resolve_bound_topic_target")
+    ):
+        bp = bindings_path or router_state.BINDINGS_FILE
+        bound = router_state.resolve_bound_topic_target(ev, gate_cfg, bindings_path=bp, db_path=db_path)
+        if bound and bound.get("thread_id"):
+            return "topic_direct"
     if shard_names:
         ctype = str(ev.get("chat_type") or "").upper()
         topic_key = str(ev.get("root_id") or ev.get("anchor") or ev.get("msg_id") or "")
@@ -1450,17 +1488,26 @@ def _select_lane_for_event(
     return "main_inbox"
 
 
+_INSTANT_ACK_LAST_TS: Dict[Tuple[str, str], float] = {}
+_INSTANT_ACK_LOCK = threading.Lock()
+
+
 def _maybe_dispatch_instant_ack(lane: Dict[str, Any], ev: Dict[str, Any]) -> bool:
-    """Optionally send a non-blocking 1s instant ACK via feishu_reply.py for new inbound questions."""
+    """Optionally send a non-blocking 1s instant ACK via feishu_reply.py for new topic/owner-DM questions."""
     if str(ev.get("event_kind") or "message") == "reaction":
         return False
     ack_cfg = lane.get("instant_ack") or {}
     if not ack_cfg.get("enabled"):
         return False
-    if ev.get("direction") != "in":
-        return False
     gate = ev.get("gate") or {}
-    if gate.get("category") in ("owner_ai_summon", "owner_ai_topic_followup", "system_alert"):
+    gate_cat = str(gate.get("category") or "")
+    is_owner_summon = gate_cat == "owner_ai_summon"
+    if gate_cat in ("owner_ai_topic_followup", "system_alert", "fyi_notice"):
+        return False
+    if is_owner_summon:
+        if not ack_cfg.get("include_owner_summon", False):
+            return False
+    elif ev.get("direction") != "in":
         return False
     msg_id = str(ev.get("msg_id") or "").strip()
     chat_id = str(ev.get("chat_id") or "").strip()
@@ -1485,27 +1532,44 @@ def _maybe_dispatch_instant_ack(lane: Dict[str, Any], ev: Dict[str, Any]) -> boo
                 if msg_id in topics or f"topic:{chat_id}:{msg_id}" in topics or (root_id and (root_id in topics or f"topic:{chat_id}:{root_id}" in topics)):
                     return False
 
+    cooldown_secs = max(0.0, float(ack_cfg.get("cooldown_secs") or 0.0))
+    if cooldown_secs > 0.0:
+        ck = (str(lane.get("name") or ""), chat_id)
+        now_ts = time.time()
+        with _INSTANT_ACK_LOCK:
+            last_ts = _INSTANT_ACK_LAST_TS.get(ck, 0.0)
+            if now_ts - last_ts < cooldown_secs:
+                _log(
+                    f"INSTANT_ACK_COOLDOWN lane={lane.get('name')} chat={chat_id} id={ev.get('id')} "
+                    f"since_last={now_ts - last_ts:.1f}s<{cooldown_secs:.0f}s"
+                )
+                return False
+            _INSTANT_ACK_LAST_TS[ck] = now_ts
+
     ack_text = str(ack_cfg.get("text") or "收到，我马上看下，稍后在这个话题里同步~")
 
     def _worker() -> None:
         t0 = time.time()
         try:
+            cmd = [
+                sys.executable,
+                str(FEISHU_REPLY_PY),
+                "--chat-id",
+                chat_id,
+                "--reply-to",
+                msg_id,
+                "--kind",
+                "instant_ack",
+                "--source-thread",
+                f"daemon:{lane['name']}",
+                "--text",
+                ack_text,
+            ]
+            if is_owner_summon:
+                cmd.append("--force-after-owner")
+            cmd.append("--execute")
             proc = subprocess.run(
-                [
-                    sys.executable,
-                    str(FEISHU_REPLY_PY),
-                    "--chat-id",
-                    chat_id,
-                    "--reply-to",
-                    msg_id,
-                    "--kind",
-                    "instant_ack",
-                    "--source-thread",
-                    f"daemon:{lane['name']}",
-                    "--text",
-                    ack_text,
-                    "--execute",
-                ],
+                cmd,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -1527,6 +1591,58 @@ def _maybe_dispatch_instant_ack(lane: Dict[str, Any], ev: Dict[str, Any]) -> boo
 
     threading.Thread(target=_worker, name=f"ack-{lane['name']}-{ev.get('id')}", daemon=True).start()
     return True
+
+
+def _coalesce_offline_catchup_events(events: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Aggregate offline-recovered direct-lane unread messages per chat into one concise catch-up reminder."""
+    if not events:
+        return events
+
+    def _is_catchup(ev: Dict[str, Any]) -> bool:
+        gate = ev.get("gate") if isinstance(ev.get("gate"), dict) else {}
+        return str(gate.get("category") or "") == "offline_direct_catchup"
+
+    if not any(_is_catchup(e) for e in events):
+        return events
+
+    grouped: Dict[str, List[Dict[str, Any]]] = {}
+    out: List[Dict[str, Any]] = []
+    insert_pos: Dict[str, int] = {}
+
+    for ev in events:
+        if not _is_catchup(ev):
+            out.append(ev)
+            continue
+        cid = str(ev.get("chat_id") or "").strip() or "_unknown"
+        if cid not in grouped:
+            grouped[cid] = []
+            insert_pos[cid] = len(out)
+            out.append({})  # placeholder replaced below
+        grouped[cid].append(ev)
+
+    for cid, items in grouped.items():
+        items_sorted = sorted(items, key=lambda x: (int(x.get("id") or 0), str(x.get("time") or "")))
+        latest = dict(items_sorted[-1])
+        bullet_lines: List[str] = []
+        catchup_mids: List[str] = []
+        for it in items_sorted:
+            t_raw = str(it.get("time") or "").strip()
+            t_short = t_raw[5:16] if len(t_raw) >= 16 else (t_raw or "离线时段")
+            sender = str(it.get("sender_name") or it.get("chat_name") or "对方").strip()
+            body = " ".join(str(it.get("content") or "").strip().splitlines())[:240]
+            bullet_lines.append(f"- [{t_short}] {sender}：{body}")
+            mid = str(it.get("msg_id") or "").strip()
+            if mid:
+                catchup_mids.append(mid)
+        header = f"【离线期间未读补录提醒（共 {len(items_sorted)} 条）】"
+        footer = "（以上为本机离线期间该专线漏收并刚补录的未读消息，请结合当前进度核实是否需立即补处理并向对方说明）"
+        latest["content"] = "\n".join([header] + bullet_lines + ["", footer])
+        latest["offline_catchup_summary"] = True
+        latest["offline_catchup_count"] = len(items_sorted)
+        latest["offline_catchup_msg_ids"] = catchup_mids
+        out[insert_pos[cid]] = latest
+
+    return out
 
 
 def _flush_lane_wakeups(
@@ -1565,6 +1681,13 @@ def _flush_lane_wakeups(
             if int(st.get("last_pushed_reaction_id") or 0) < processed_react_id:
                 st["last_pushed_reaction_id"] = processed_react_id
                 dirty = True
+            if int(st.get("unpulled_retry_count") or 0) != 0:
+                st["unpulled_retry_count"] = 0
+                dirty = True
+            if int(st.get("fail_count") or 0) != 0 or float(st.get("next_retry_ts") or 0.0) != 0.0:
+                st["fail_count"] = 0
+                st["next_retry_ts"] = 0.0
+                dirty = True
             continue
 
         last_pushed_id = int(st.get("last_pushed_id") or 0)
@@ -1573,13 +1696,27 @@ def _flush_lane_wakeups(
         next_retry_ts = float(st.get("next_retry_ts") or 0.0)
         in_flight_cooldown = float(lane.get("fallback_cooldown_secs") or 90.0)
         unpulled_retry = float(lane.get("unpulled_retry_secs") or min(25.0, in_flight_cooldown))
+        unpulled_fast_retries = max(1, int(lane.get("unpulled_fast_retries") or 3))
+        unpulled_max_backoff = max(unpulled_retry, float(lane.get("unpulled_max_backoff_secs") or 300.0))
+        unpulled_retry_count = int(st.get("unpulled_retry_count") or 0)
 
         if now < next_retry_ts:
             continue
 
         ready_for_next = (processed_id >= last_pushed_id) and (processed_react_id >= last_pushed_react_id)
         agent_pulled = (pulled_id >= last_pushed_id) and (pulled_react_id >= last_pushed_react_id)
-        effective_cooldown = in_flight_cooldown if agent_pulled else unpulled_retry
+        if agent_pulled:
+            effective_cooldown = in_flight_cooldown
+            if unpulled_retry_count != 0:
+                st["unpulled_retry_count"] = 0
+                unpulled_retry_count = 0
+                dirty = True
+        elif unpulled_retry_count < unpulled_fast_retries:
+            effective_cooldown = unpulled_retry
+        else:
+            step = unpulled_retry_count - unpulled_fast_retries
+            base_slow = max(60.0, unpulled_retry * 2.0)
+            effective_cooldown = min(unpulled_max_backoff, base_slow * (2 ** min(step, 4)))
         cooldown_expired = (now - last_push_ts) >= effective_cooldown
 
         if not ready_for_next and not cooldown_expired:
@@ -1617,6 +1754,7 @@ def _flush_lane_wakeups(
                 st["last_push_ts"] = now
                 st["fail_count"] = 0
                 st["next_retry_ts"] = 0.0
+                st["unpulled_retry_count"] = 0
                 st["last_coalesced_logged_id"] = latest_queued_id
                 st["last_coalesced_logged_reaction_id"] = latest_queued_react_id
                 st.pop("pending_msg_ids", None)
@@ -1674,21 +1812,31 @@ def _flush_lane_wakeups(
             st["last_push_ts"] = now
             st["fail_count"] = 0
             st["next_retry_ts"] = 0.0
+            if reason == "unpulled_retry":
+                st["unpulled_retry_count"] = unpulled_retry_count + 1
+            else:
+                st["unpulled_retry_count"] = 0
             st["last_coalesced_logged_id"] = latest_queued_id
             st["last_coalesced_logged_reaction_id"] = latest_queued_react_id
-            pending_mids = st.pop("pending_msg_ids", None)
-            if isinstance(pending_mids, list) and pending_mids:
+            pending_mids = st.get("pending_msg_ids")
+            if isinstance(pending_mids, list) and pending_mids and reason == "ready":
                 router_state.record_span_events("wake_delivered", lane_name, [str(x) for x in pending_mids], ts=now)
+                st.pop("pending_msg_ids", None)
             dirty = True
+            retry_note = f" retry_n={st['unpulled_retry_count']}" if reason == "unpulled_retry" else ""
             _log(
-                f"WAKE_DELIVERED lane={lane_name} reason={reason} "
+                f"WAKE_DELIVERED lane={lane_name} reason={reason}{retry_note} "
                 f"range=m:{processed_id + 1 if msg_pending else processed_id}..{latest_queued_id},"
                 f"r:{processed_react_id + 1 if react_pending else processed_react_id}..{latest_queued_react_id} "
                 f"status={status} resp={resp_text}"
             )
         else:
             fails = int(st.get("fail_count") or 0) + 1
-            backoff = min(30.0, 2.0 * (2 ** min(fails - 1, 4)))
+            is_hook_disabled = (status == 409) or ("hook_disabled" in resp_text)
+            if is_hook_disabled:
+                backoff = min(300.0, 15.0 * (2 ** min(fails - 1, 5)))
+            else:
+                backoff = min(120.0, 2.0 * (2 ** min(fails - 1, 6)))
             st["fail_count"] = fails
             st["next_retry_ts"] = now + backoff
             dirty = True
@@ -2035,9 +2183,12 @@ def _run_daemon_loop(args: argparse.Namespace, paths: Optional[Dict[str, Path]] 
     auto_rotation_state: Dict[str, Any] = {}
     # Per-lane short debounce buffers: lane_name -> {"events": [...], "first_ts": float, "last_ts": float}
     pending_by_lane: Dict[str, Dict[str, Any]] = {}
+    l0_fallback_queue: "queue.Queue[Dict[str, Any]]" = queue.Queue()
+    l0_state_lock = threading.Lock()
+    l0_in_flight = {"count": 0}
 
-    debounce_secs = max(0.0, float(args.debounce_secs))
-    max_batch_wait_secs = max(debounce_secs, float(args.max_batch_wait_secs))
+    cli_debounce_secs = max(0.0, float(args.debounce_secs))
+    max_batch_wait_secs = max(cli_debounce_secs, float(args.max_batch_wait_secs))
     backfill_runner = IncrementalBackfillRunner(state_file=backfill_state_path, log_fn=_log)
     backfill_runner.schedule_soon(delay_secs=15.0)
     reaction_backfill_runner = ReactionBackfillRunner(log_fn=_log)
@@ -2050,7 +2201,8 @@ def _run_daemon_loop(args: argparse.Namespace, paths: Optional[Dict[str, Path]] 
     rw_init = decision_gate.get_reaction_watch_config(gate_cfg_init)
     _log(
         f"Daemon v4 active from cursor last_id={last_id} reaction_cursor={last_reaction_id} shards={shard_names_init} "
-        f"direct_chats={chat_to_lane_init} debounce={debounce_secs}s max_batch_wait={max_batch_wait_secs}s "
+        f"direct_chats={chat_to_lane_init} debounce={cli_debounce_secs}s max_batch_wait={max_batch_wait_secs}s "
+        f"fast_l0={'enabled' if (fast_l0_responder is not None and (gate_cfg_init.get('fast_l0') or {}).get('enabled')) else 'disabled'} "
         f"incremental_backfill={'enabled' if bf_init.get('enabled') else 'disabled'}({bf_init.get('interval_secs')}s) "
         f"reaction_watch={'enabled' if rw_init.get('enabled') else 'disabled'}"
         f"(fallback={'on' if (rw_init.get('fallback_poll') or {}).get('enabled') else 'off'}:{(rw_init.get('fallback_poll') or {}).get('interval_secs')}s)"
@@ -2139,8 +2291,61 @@ def _run_daemon_loop(args: argparse.Namespace, paths: Optional[Dict[str, Path]] 
         if max_seen_reaction_id > reaction_scan_cursor:
             reaction_scan_cursor = max_seen_reaction_id
 
-        def _enqueue_event(ev: Dict[str, Any]) -> None:
-            lane_name = _select_lane_for_event(ev, lanes, chat_to_lane, shard_names)
+        def _enqueue_event(ev: Dict[str, Any], skip_l0: bool = False) -> None:
+            lane_name = _select_lane_for_event(
+                ev,
+                lanes,
+                chat_to_lane,
+                shard_names,
+                gate_cfg=gate_cfg_live,
+                db_path=cfg.db_path,
+            )
+            if (
+                not skip_l0
+                and lane_name == "main_inbox"
+                and fast_l0_responder is not None
+                and fast_l0_responder.is_l0_candidate(ev, gate_cfg_live)
+            ):
+                ev_copy = dict(ev)
+                cfg_snap = dict(gate_cfg_live) if isinstance(gate_cfg_live, dict) else {}
+                with l0_state_lock:
+                    l0_in_flight["count"] += 1
+
+                def _l0_worker() -> None:
+                    try:
+                        res = fast_l0_responder.try_handle_event(ev_copy, cfg_snap, db_path=cfg.db_path)
+                        if res.get("handled"):
+                            _log(
+                                f"FAST_L0_REPLIED id={ev_copy.get('id')} chat={ev_copy.get('chat_id')}({ev_copy.get('chat_name')}) "
+                                f"mode={res.get('mode', '')} elapsed_ms={res.get('elapsed_ms', 0)}"
+                            )
+                        else:
+                            ev_copy["_skip_l0"] = True
+                            l0_fallback_queue.put(ev_copy)
+                            _log(
+                                f"FAST_L0_FALLBACK id={ev_copy.get('id')} chat={ev_copy.get('chat_id')}({ev_copy.get('chat_name')}) "
+                                f"reason={res.get('reason', '')} elapsed_ms={res.get('elapsed_ms', 0)}"
+                            )
+                    except Exception as exc:
+                        ev_copy["_skip_l0"] = True
+                        l0_fallback_queue.put(ev_copy)
+                        _log(f"WARN FAST_L0_ERR id={ev_copy.get('id')} err={exc}")
+                    finally:
+                        with l0_state_lock:
+                            l0_in_flight["count"] = max(0, l0_in_flight["count"] - 1)
+
+                threading.Thread(
+                    target=_l0_worker,
+                    name=f"fast-l0-{ev_copy.get('id')}",
+                    daemon=True,
+                ).start()
+                return
+
+            if lane_name == "topic_direct":
+                _log(
+                    f"BOUND_TOPIC_FASTTRACK lane=topic_direct id={ev.get('id') or ev.get('reaction_id')} "
+                    f"chat={ev.get('chat_id')}({ev.get('chat_name')}) root={ev.get('root_id') or ev.get('parent_id') or ev.get('msg_id')}"
+                )
             lane = lanes[lane_name]
             if _maybe_dispatch_instant_ack(lane, ev):
                 ev["instant_ack_dispatched"] = True
@@ -2151,6 +2356,14 @@ def _run_daemon_loop(args: argparse.Namespace, paths: Optional[Dict[str, Path]] 
             else:
                 buf["events"].append(ev)
                 buf["last_ts"] = ts_now
+
+        # Drain any events that fell back from L0 fast-responder into normal main_inbox routing
+        while True:
+            try:
+                fb_ev = l0_fallback_queue.get_nowait()
+            except queue.Empty:
+                break
+            _enqueue_event(fb_ev, skip_l0=True)
 
         if out_summons:
             for r, out_cat, out_reason in out_summons:
@@ -2273,12 +2486,28 @@ def _run_daemon_loop(args: argparse.Namespace, paths: Optional[Dict[str, Path]] 
 
         # Flush any lane whose short debounce window has elapsed into its durable JSONL queue
         now = time.time()
+        try:
+            debounce_secs = max(0.0, float(listener_live.get("debounce_secs", cli_debounce_secs))) if isinstance(listener_live, dict) else cli_debounce_secs
+        except Exception:
+            debounce_secs = cli_debounce_secs
+        dm_cfg_live = gate_cfg_live.get("owner_bot_dm") if isinstance(gate_cfg_live.get("owner_bot_dm"), dict) else {}
+        owner_dm_chat_ids = set(owner_cmd_chats_live)
+        try:
+            owner_dm_debounce = max(0.0, float(dm_cfg_live.get("debounce_secs", 1.0)))
+        except Exception:
+            owner_dm_debounce = 1.0
         flushed_any_lane = False
         for lane_name in list(pending_by_lane.keys()):
             buf = pending_by_lane[lane_name]
             quiet_elapsed = now - float(buf["last_ts"])
             total_elapsed = now - float(buf["first_ts"])
-            if quiet_elapsed < debounce_secs and total_elapsed < max_batch_wait_secs:
+            has_owner_dm = any(str(e.get("chat_id") or "") in owner_dm_chat_ids for e in (buf.get("events") or []))
+            lane_debounce = (
+                min(debounce_secs, owner_dm_debounce)
+                if (has_owner_dm or lane_name == "topic_direct")
+                else debounce_secs
+            )
+            if quiet_elapsed < lane_debounce and total_elapsed < max_batch_wait_secs:
                 continue
 
             raw_evs = buf["events"]
@@ -2301,6 +2530,14 @@ def _run_daemon_loop(args: argparse.Namespace, paths: Optional[Dict[str, Path]] 
 
             if not evs:
                 continue
+
+            evs = _coalesce_offline_catchup_events(evs)
+            for ev_c in evs:
+                if ev_c.get("offline_catchup_summary"):
+                    _log(
+                        f"OFFLINE_DIRECT_CATCHUP lane={lane_name} chat={ev_c.get('chat_id')}({ev_c.get('chat_name')}) "
+                        f"count={ev_c.get('offline_catchup_count', 1)} latest_id={ev_c.get('id')}"
+                    )
 
             lane = lanes.get(lane_name) or lanes["main_inbox"]
             msg_ids = [int(e["id"]) for e in evs if str(e.get("event_kind") or "message") != "reaction" and int(e.get("id") or 0) > 0]
@@ -2347,8 +2584,10 @@ def _run_daemon_loop(args: argparse.Namespace, paths: Optional[Dict[str, Path]] 
         if flushed_any_lane:
             _save_json_atomic(push_state_path, push_state)
 
-        # Advance global messages.db scan cursors whenever no events are still sitting in RAM buffers
-        if not pending_by_lane:
+        # Advance global messages.db scan cursors whenever no events are sitting in RAM buffers or L0 workers
+        with l0_state_lock:
+            active_l0 = l0_in_flight["count"]
+        if not pending_by_lane and active_l0 == 0 and l0_fallback_queue.empty():
             if scan_cursor > last_id:
                 last_id = scan_cursor
                 _save_cursor(cursor_path, last_id, mirror_path=DEFAULT_LEGACY_CURSOR)
@@ -2361,7 +2600,11 @@ def _run_daemon_loop(args: argparse.Namespace, paths: Optional[Dict[str, Path]] 
         # Event-driven zero-LLM auto-rotation monitor
         _check_and_trigger_auto_rotation(gate_cfg_live, time.time(), auto_rotation_state)
 
-        sleep_secs = min(1.0, max(0.5, float(args.interval))) if pending_by_lane else max(0.5, float(args.interval))
+        sleep_secs = (
+            min(0.5, max(0.3, float(args.interval)))
+            if (pending_by_lane or active_l0 > 0)
+            else max(0.5, float(args.interval))
+        )
         time.sleep(sleep_secs)
 
     _log("feishu_inbox_daemon v2 stopped cleanly.")

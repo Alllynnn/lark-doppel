@@ -72,7 +72,7 @@ PDF_FILE_EXTS = {".pdf"}
 
 DEFAULT_MULTIMODAL_CFG: Dict[str, Any] = {
     "enabled": False,
-    "modalities": ["audio", "image", "video"],
+    "modalities": ["audio", "image", "video", "pdf"],
     "max_files": 2,
     "download_timeout_secs": 8.0,
     "transcode_timeout_secs": 8.0,
@@ -628,7 +628,7 @@ def _get_multimodal_cfg(gate_cfg: Optional[Dict[str, Any]]) -> Dict[str, Any]:
 
 
 def _classify_multimodal_target(row: Dict[str, Any], mm_cfg: Dict[str, Any]) -> str:
-    """Return 'audio' | 'image' | 'video' | '' if row can be evaluated via multimodal Decisions API."""
+    """Return 'audio' | 'image' | 'video' | 'pdf' | '' if row can be evaluated via multimodal Decisions API."""
     if not mm_cfg.get("enabled"):
         return ""
     allowed = set(mm_cfg.get("modalities") or [])
@@ -650,6 +650,20 @@ def _classify_multimodal_target(row: Dict[str, Any], mm_cfg: Dict[str, Any]) -> 
     if mtype_name == "FILE" or mtype_raw == "3":
         m = _CONTENT_FILENAME_RE.match(content.strip())
         fname = m.group(1) if m else ""
+        raw_cd = row.get("content_data")
+        cdata: Dict[str, Any] = {}
+        if isinstance(raw_cd, dict):
+            cdata = raw_cd
+        elif isinstance(raw_cd, str) and raw_cd.strip():
+            try:
+                parsed = json.loads(raw_cd)
+                if isinstance(parsed, dict):
+                    cdata = parsed
+            except Exception:
+                pass
+        if not fname and cdata.get("name"):
+            fname = str(cdata.get("name") or "")
+        mime = str(cdata.get("mime") or "").split(";")[0].strip().lower()
         ext = Path(fname).suffix.lower() if fname else ""
         if ext in AUDIO_FILE_EXTS and "audio" in allowed:
             return "audio"
@@ -1158,10 +1172,13 @@ def _prepare_multimodal_parts(
             return [], meta
     elif target_modality == "pdf":
         max_raw = int(mm_cfg.get("pdf_max_raw_bytes") or (2 * 1024 * 1024))
-        if size_b > max_raw:
-            meta["reason"] = f"pdf_size_over_limit({size_b}>{max_raw})"
+        max_payload_pre = int(mm_cfg.get("max_inline_payload_bytes") or (2 * 1024 * 1024))
+        eff_pdf_limit = min(max_raw, max_payload_pre)
+        if size_b > eff_pdf_limit:
+            meta["reason"] = f"pdf_size_over_limit({size_b}>{eff_pdf_limit})"
             meta["prep_ms"] = int((time.monotonic() - t0) * 1000)
             return [], meta
+        max_raw = eff_pdf_limit
     else:
         meta["reason"] = f"unsupported_modality({target_modality})"
         meta["prep_ms"] = int((time.monotonic() - t0) * 1000)
@@ -1241,22 +1258,24 @@ def _call_decisions_api(
     if has_media_parts:
         input_payload: Any = [{"type": "text", "text": user_prompt}, *list(media_parts or [])]
         action_instructions = (
-            "你是飞书消息总控的前置多模态门控决策器。请综合文本上下文与附带的真实图片/语音/视频内容，"
+            "你是飞书消息总控的前置多模态门控决策器。请综合文本上下文与附带的真实图片/语音/视频/PDF文档内容，"
             "判断这条飞书消息是否需要唤醒主AI助手处理工作任务。"
-            "区分真正的公司业务/技术工作（WAKE）与私人闲聊/日常生活分享/表情娱乐/工具好奇（IGNORE）。"
+            "区分需要我方回复/排查/执行的真实公司业务或技术请求（WAKE）与单向通知/知会/公告或私人闲聊/日常生活分享/表情娱乐/工具好奇（IGNORE）。"
         )
         wake_criteria = (
             "明确的公司工作问题、技术报错、线上系统/平台故障；"
-            "图片/录屏中出现软件界面、代码、终端报错、弹窗异常、工单/表格/文档/设计稿或工作演示；"
-            "语音/视频口述中汇报故障、安排任务、请教技术方案、同步项目进度、提需求或催办工作；"
-            "群聊中明确@我提问或催办工作、明确的项目排期/验收反馈/代码修复/生产部署/服务器运维或正式权限申请；"
+            "图片/录屏中出现软件界面、代码、终端报错、弹窗异常、工单/表格/文档/设计稿或需要处理的工作截图；"
+            "PDF文档中涉及公司业务方案、技术文档、接口规范、故障报告、合同/报价/招标、数据报表或需审核跟进的工作材料；"
+            "语音/视频口述中汇报故障、安排任务、请教技术方案、提需求或催办工作；"
+            "群聊中明确@我提问、求助或催办工作、需要我方答复或执行的排期确认提问/验收反馈/代码修复/生产部署/服务器运维或正式权限申请；"
             "同事认真请教技术方案、系统架构、开发工具/自动化配置、飞书/AI工程实践或工作流实现方法；"
             "明确催促或要求 AI 回复/跟进的消息"
         )
         ignore_criteria = (
             "纯表情、纯致谢或结单确认（如谢谢/好了/收到/OK/可以了）；"
+            "单向通知、知会、公告、排期公示、上线通告、功能演示播报或纯进度同步（即使@了多人或提及排期/项目名，只要正文没有提问、没有报错求助、也没有明确要求我方立刻排查、回复或执行具体任务）；"
             "纯私人闲聊、开玩笑、情绪感叹、玩笑式试探是不是机器人（如卧槽/牛逼/你给我设自动回复了吗/9.11和9.8哪个大）；"
-            "与公司工作无关的生活照、美食/风景/宠物/自拍/搞笑梗图/娱乐短视频，或语音里纯聊吃饭聚会/生活琐事；"
+            "与公司工作无关的生活照、美食/风景/宠物/自拍/搞笑梗图/娱乐短视频、个人消费账单/行程单/广告宣传PDF，或语音里纯聊吃饭聚会/生活琐事；"
             "个人信用卡付款、转账、充会员、生活琐事等纯非工作交流；"
             "官方系统通知/打卡/审批/安全提醒/机器人卡片；"
             "纯线下当面事务或上下文显示主人本人刚在3分钟内亲自实时私聊且当前并无明确业务故障、技术请教或工作任务"
@@ -1265,16 +1284,17 @@ def _call_decisions_api(
         input_payload = user_prompt
         action_instructions = (
             "你是飞书消息总控的前置门控决策器。判断这条飞书消息是否需要唤醒主AI助手处理工作任务。"
-            "区分真正的公司业务/技术工作（WAKE）与私人闲聊/日常聊天/工具好奇（IGNORE）。"
+            "区分需要我方回复/排查/执行的真实公司业务或技术请求（WAKE）与单向通知/知会/公告或私人闲聊/日常聊天/工具好奇（IGNORE）。"
         )
         wake_criteria = (
             "明确的公司工作问题、技术报错、线上系统/平台故障、含报错截图/日志的工作求助、"
-            "群聊中明确@我提问或催办工作、明确的项目排期/验收反馈/代码修复/生产部署/服务器运维或正式权限申请；"
+            "群聊中明确@我提问、求助或催办工作、需要我方答复或执行的排期确认提问/验收反馈/代码修复/生产部署/服务器运维或正式权限申请；"
             "同事认真请教技术方案、系统架构、开发工具/自动化配置、飞书/AI工程实践或工作流实现方法；"
             "明确催促或要求 AI 回复/跟进的消息"
         )
         ignore_criteria = (
             "纯表情、纯致谢或结单确认（如谢谢/好了/收到/OK/可以了）；"
+            "单向通知、知会、公告、排期公示、上线通告或纯进度同步（即使@了多人或提及排期/项目名，只要正文没有提问、没有报错求助、也没有明确要求我方立刻排查、回复或执行具体任务）；"
             "纯私人闲聊、开玩笑、情绪感叹、玩笑式试探是不是机器人（如卧槽/牛逼/你给我设自动回复了吗/9.11和9.8哪个大）；"
             "个人信用卡付款、转账、充会员、生活琐事等纯非工作交流；"
             "官方系统通知/打卡/审批/安全提醒/机器人卡片；"
@@ -1491,14 +1511,15 @@ def _call_decision_model(
     system_prompt = (
         "你是飞书消息总控的前置门控决策器。任务：判断一条新收到的飞书消息是否需要唤醒主 AI 助手处理。\n"
         "严格输出一行 JSON，不要任何额外解释：\n"
-        '{"action":"WAKE"|"IGNORE","category":"work_issue|work_request|banter|ack_or_thanks|offline_personal|system_noise","route_hint":"项目名或空","reason":"15字内中文理由"}\n\n'
+        '{"action":"WAKE"|"IGNORE","category":"work_issue|work_request|fyi_notice|banter|ack_or_thanks|offline_personal|system_noise","route_hint":"项目名或空","reason":"15字内中文理由"}\n\n'
         "判定标准：\n"
         "1. 选 WAKE 的情况（宁可误放行，绝不漏掉工作）：\n"
         "   - 任何技术报错、软件/平台故障、线上异常、需要排查或协助解决的工作问题；\n"
         "   - 任何包含报错截图/文件/日志附件的工作求助（IMAGE/FILE/POST 且非纯表情）；\n"
         "   - 群聊中明确 @我 提问、催办、要方案或请求排查；\n"
-        "   - 明确的工作任务、排期、权限/账号/部署/API/模型咨询，以及同事认真请教技术架构/工具配置/工程方案或催办 AI 跟进。\n"
+        "   - 需要我方回复或执行的明确工作任务、排期确认提问、权限/账号/部署/API/模型咨询，以及同事认真请教技术架构/工具配置/工程方案或催办 AI 跟进。\n"
         "2. 选 IGNORE 的情况：\n"
+        "   - 纯通知、知会、公告、排期公示、上线通告或单向进度同步（如「当前排期预计为：1. XX 2. YY」「已上线，各位知悉」），即使@了多人，只要正文没有提问、没有报错求助、也没有要求我方立刻排查/回复/执行任务；\n"
         "   - 纯表情、纯致谢/结单确认（如「谢谢」「谢谢啦」「得行啦」「好了」「收到」「OK」「现在好了哈哈哈哈」）；\n"
         "   - 明显闲聊、开玩笑、测试是不是机器人（如「9.11和9.8哪个大」「你用的什么模型」「哈哈哈哈哈」「牛逼」）；\n"
         "   - 官方系统通知/打卡/安全提醒卡片；\n"
@@ -1562,6 +1583,74 @@ def _call_decision_model(
     }
 
 
+def _collect_offline_direct_catchup_chats(cfg: Dict[str, Any]) -> Dict[str, str]:
+    """Return {chat_id: label} for bound core direct-lane chats eligible for offline catch-up."""
+    out: Dict[str, str] = {}
+    bindings = cfg.get("chat_thread_bindings")
+    if isinstance(bindings, dict):
+        for cid, meta in bindings.items():
+            cs = str(cid or "").strip()
+            if cs:
+                label = str((meta or {}).get("chat_name") or (meta or {}).get("thread_id") or cs) if isinstance(meta, dict) else cs
+                out[cs] = label
+    routes = cfg.get("direct_webhook_routes")
+    if isinstance(routes, list):
+        for rt in routes:
+            if not isinstance(rt, dict) or not rt.get("enabled", True):
+                continue
+            rname = str(rt.get("chat_name") or rt.get("name") or "").strip()
+            for cid in (rt.get("chat_ids") or []):
+                cs = str(cid or "").strip()
+                if cs and cs not in out:
+                    out[cs] = rname or cs
+    return out
+
+
+def _has_subsequent_outgoing_reply(
+    db_path: Path,
+    chat_id: str,
+    create_time_sec: int,
+    *,
+    root_id: str = "",
+    chat_type: Any = None,
+    bot_numeric_ids: Optional[Set[str]] = None,
+) -> bool:
+    """Return True if our account or bot already sent a newer message in the same chat/topic."""
+    if not db_path or not Path(db_path).is_file() or not chat_id or create_time_sec <= 0:
+        return False
+    con = None
+    try:
+        con = sqlite3.connect(platform_compat.sqlite_ro_uri(Path(db_path)), uri=True, timeout=2.0)
+        is_group = str(chat_type or "").upper() in ("2", "GROUP")
+        ct_ms = create_time_sec * 1000
+        bot_ids = [str(x).strip() for x in (bot_numeric_ids or set()) if str(x).strip()]
+        sender_clause = "direction = 'out'"
+        params: List[Any] = [chat_id]
+        if bot_ids:
+            placeholders = ",".join("?" for _ in bot_ids)
+            sender_clause = f"(direction = 'out' OR sender_id IN ({placeholders}))"
+            params.extend(bot_ids)
+        time_clause = (
+            "((create_time < 10000000000 AND create_time > ?) OR (create_time >= 10000000000 AND create_time > ?))"
+        )
+        params.extend([create_time_sec, ct_ms])
+        sql = f"SELECT 1 FROM messages WHERE chat_id = ? AND {sender_clause} AND {time_clause}"
+        if is_group and root_id:
+            sql += " AND (root_id = ? OR msg_id = ?)"
+            params.extend([root_id, root_id])
+        sql += " LIMIT 1"
+        row = con.execute(sql, params).fetchone()
+        return row is not None
+    except Exception:
+        return False
+    finally:
+        if con is not None:
+            try:
+                con.close()
+            except Exception:
+                pass
+
+
 def evaluate_row(
     row: Any,
     db_path: Path,
@@ -1582,24 +1671,6 @@ def evaluate_row(
     msg_type_name = str(r.get("msg_type_name") or "").upper()
     content = str(r.get("content") or "").strip()
     bot_info = get_bot_identity(cfg)
-
-    # Layer 1A-0: Ignore old backfilled history rows inserted by `recent --sync` (>1h old)
-    try:
-        ct = int(r.get("create_time") or 0)
-        if ct > 10_000_000_000:
-            ct //= 1000
-        if ct > 0 and (time.time() - ct) > 3600:
-            dec = {
-                "action": "IGNORE",
-                "layer": "rule",
-                "category": "history_backfill",
-                "route_hint": "",
-                "reason": "历史回填消息静默跳过",
-            }
-            _log_decision(log_path, r, dec)
-            return dec
-    except Exception:
-        pass
 
     # Layer 1A-1: Strict anti-loop for bot's own messages
     if (sender_id and sender_id in bot_info["bot_numeric_ids"]) or (
@@ -1628,6 +1699,71 @@ def evaluate_row(
         }
         _log_decision(log_path, r, dec)
         return dec
+
+    # Layer 1A-0: Ignore old backfilled history rows (>1h old), EXCEPT bound core direct-lane chats
+    # within the offline recovery catch-up window (default <=24h) when no subsequent reply exists.
+    try:
+        ct = int(r.get("create_time") or 0)
+        if ct > 10_000_000_000:
+            ct //= 1000
+        listener_cfg = cfg.get("listener") if isinstance(cfg.get("listener"), dict) else {}
+        catchup_cfg = (
+            listener_cfg.get("offline_direct_catchup")
+            if isinstance(listener_cfg.get("offline_direct_catchup"), dict)
+            else {}
+        )
+        min_age_secs = max(60, int(catchup_cfg.get("min_age_secs") or 3600))
+        age_secs = (time.time() - ct) if ct > 0 else 0.0
+        if ct > 0 and age_secs > min_age_secs:
+            catchup_enabled = bool(catchup_cfg.get("enabled", True))
+            catchup_max_age = max(min_age_secs, int(catchup_cfg.get("max_age_secs") or 86400))
+            direct_catchup_chats = _collect_offline_direct_catchup_chats(cfg) if catchup_enabled else {}
+            if catchup_enabled and chat_id in direct_catchup_chats and age_secs <= catchup_max_age:
+                skip_replied = bool(catchup_cfg.get("skip_if_already_replied", True))
+                already_replied = (
+                    _has_subsequent_outgoing_reply(
+                        db_path,
+                        chat_id,
+                        ct,
+                        root_id=str(r.get("root_id") or "").strip(),
+                        chat_type=r.get("chat_type"),
+                        bot_numeric_ids=bot_info["bot_numeric_ids"],
+                    )
+                    if skip_replied
+                    else False
+                )
+                if not already_replied:
+                    dec = {
+                        "action": "WAKE",
+                        "layer": "rule",
+                        "category": "offline_direct_catchup",
+                        "route_hint": direct_catchup_chats[chat_id],
+                        "reason": "核心专线离线期间补录未读消息保护放行",
+                        "offline_catchup": True,
+                        "offline_age_secs": int(age_secs),
+                    }
+                    _log_decision(log_path, r, dec)
+                    return dec
+                dec = {
+                    "action": "IGNORE",
+                    "layer": "rule",
+                    "category": "history_backfill",
+                    "route_hint": "",
+                    "reason": "历史回填消息静默跳过(后续已有回复)",
+                }
+                _log_decision(log_path, r, dec)
+                return dec
+            dec = {
+                "action": "IGNORE",
+                "layer": "rule",
+                "category": "history_backfill",
+                "route_hint": "",
+                "reason": "历史回填消息静默跳过",
+            }
+            _log_decision(log_path, r, dec)
+            return dec
+    except Exception:
+        pass
 
     # Layer 1B: Bound VIP threads always bypass LLM gate for 0ms latency
     bindings = cfg.get("chat_thread_bindings") or {}
@@ -1753,8 +1889,10 @@ def evaluate_row(
     p2p_handled_by_multimodal = bool(
         mm_cfg.get("enabled")
         and mm_cfg.get("gate_p2p_media_with_multimodal")
-        and not is_file_msg
-        and mm_target in ("image", "video", "audio")
+        and (
+            (not is_file_msg and mm_target in ("image", "video", "audio"))
+            or (is_file_msg and mm_target == "pdf")
+        )
     )
     if is_p2p_chat and is_audio_msg and not p2p_handled_by_multimodal:
         dec = {
@@ -1783,8 +1921,10 @@ def evaluate_row(
     group_handled_by_multimodal = bool(
         mm_cfg.get("enabled")
         and mm_cfg.get("gate_group_mention_media_with_multimodal")
-        and not is_file_msg
-        and mm_target in ("image", "video", "audio")
+        and (
+            (not is_file_msg and mm_target in ("image", "video", "audio"))
+            or (is_file_msg and mm_target == "pdf")
+        )
     )
     if (
         is_group_chat

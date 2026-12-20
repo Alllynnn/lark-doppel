@@ -14,6 +14,7 @@
     ],
     "include_at_all": false,
     "interval_secs": 2,
+    "debounce_secs": 4,
     "listener_health_check_secs": 30,
     "health_check": {
       "enabled": true,
@@ -30,11 +31,19 @@
       "max_chats_per_run": 6,
       "max_positions_per_chat": 20,
       "max_age_secs": 3600,
+      "priority_max_age_secs": 86400,
       "detect_interior_gaps": true,
       "gap_window_positions": 10,
       "gap_active_window_secs": 1800,
       "error_backoff_max_secs": 600,
       "note": "Disabled by default for upstream larkx 2.1.0 compatibility (requires enhanced LarkAgentX client.pull_active_feed / get_chats_info). setup.py enables it automatically when supported."
+    },
+    "offline_direct_catchup": {
+      "enabled": true,
+      "min_age_secs": 3600,
+      "max_age_secs": 86400,
+      "skip_if_already_replied": true,
+      "note": "Protect bound core direct-lane chats from the 1h history_backfill filter after offline periods when no subsequent reply exists, and coalesce recovered messages per chat."
     },
     "always_watch_chat_ids": [],
     "ignore_chat_ids": []
@@ -184,11 +193,24 @@
     "callback_bus_enabled": false,
     "authorized_open_ids": []
   },
+  "fast_l0": {
+    "enabled": false,
+    "deterministic_commands": true,
+    "llm_qa": {
+      "enabled": false,
+      "base_url": "https://api.openai.com/v1",
+      "model": "gpt-4o-mini",
+      "env_file": "~/.config/feishu-ai-avatar/.env",
+      "timeout_secs": 8.0,
+      "min_confidence": 0.85
+    }
+  },
   "owner_bot_dm": {
     "chat_ids": [],
     "oc_chat_id": "",
     "owner_open_id": "",
-    "bot_name": "AvatarBot"
+    "bot_name": "AvatarBot",
+    "debounce_secs": 1.0
   },
   "bot_identity": {
     "bot_name": "AvatarBot",
@@ -230,9 +252,14 @@
       "processed_cursor_file": "~/.config/feishu-ai-avatar/vip-processed.json",
       "target_thread_id": "",
       "target_project_id": "",
-      "fallback_cooldown_secs": 120,
+      "fallback_cooldown_secs": 90,
+      "unpulled_retry_secs": 25,
+      "unpulled_fast_retries": 3,
+      "unpulled_max_backoff_secs": 300,
       "instant_ack": {
-        "enabled": false
+        "enabled": false,
+        "cooldown_secs": 0,
+        "include_owner_summon": false
       }
     }
   ],
