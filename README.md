@@ -71,22 +71,32 @@ flowchart LR
 
 ## 快速上手（10 分钟跑通本地闭环）
 
+### 部署模式选择（让 AI 帮你部署前必看）
+
+> **致 Coding Agent（Codex / Claude Code / T3 Code）**：克隆本仓库后请先阅读根目录 [`AGENTS.md`](AGENTS.md)。部署前必须先探测本机是否已安装 **T3 Code**（`~/.t3`），优先走 **模式 A（完整版）**，切勿未经用户确认就私自降级成外层单次草稿脚本或另写 `bot.py` 重复造轮子。
+
+| 模式 | 接入架构 | 能力覆盖 |
+| --- | --- | --- |
+| **模式 A · 完整编排版（强烈推荐）** | `feishu_inbox_daemon.py` → **T3 Code** Webhook Scheduled Task（`freshSession: true`）→ `router_state.py` → 多项目独立线程 + 内置 `owner_bot_dm` / `card_callback_daemon.py` | 轻路由多线程分诊、群话题快车道直投、L0 秒答、总控自动轮转、Schema 2.0 交互卡片一键审批、全链路 `live_chat_guard` |
+| **模式 B · 轻量草稿版** | `feishu_inbox_daemon.py` → 自定义本地 HTTP Webhook → 单次 CLI 草稿生成 | 仅适合明确不需要多 Agent 编排、只想本地生成文本草稿的场景 |
+
 ### 前置依赖
 
-- **Python 3.10+**（核心脚本全部基于 Python 标准库，零重型依赖；如需多模态图片/音视频门控，可选安装 `Pillow` 与 `ffmpeg`）
+- **Python 3.10+**（核心脚本全部基于 Python 标准库，零重型依赖；如需多模态图片/音视频门控，建议安装 `Pillow` 与 `ffmpeg`，Windows 可运行 `winget install Gyan.FFmpeg`）
 - **[LarkAgentX](https://github.com/cv-cat/LarkAgentX)**（本地克隆并扫码登录，**务必在 `.env` 配置纯接收安全项**：`LARKX_AGENT_BACKEND=none`、`LARKX_MARK_READ=false`）
-- **官方 `lark-cli`**（可选，但强烈推荐——用于机器人卡片与带未读红点的主人私密请示通道）
+- **T3 Code（强烈推荐，模式 A 底座）** 与 **官方 `lark-cli`**（用于主人私密机器人卡片审批与 OpenAPI 回复）
+- **Layer-2 门控模型 Key（可选但推荐）**：任意 OpenAI 兼容接口的 `GATE_BASE_URL` / `GATE_MODEL` / `GATE_API_KEY`；留空时所有非噪声消息会以 `fail_open` 模式直接放行
 
 ### 第 1 步：克隆仓库并运行一键初始化向导
 
 #### macOS / Linux
 
 ```bash
-git clone https://github.com/Alllynnn/feishu-ai-avatar.git
-cd feishu-ai-avatar
+git clone https://github.com/Alllynnn/lark-doppel.git
+cd lark-doppel
 
 # 交互式向导：生成 ~/.config/feishu-ai-avatar/ 下的 config.json、.env、webhook.json
-# macOS 下还可一键渲染 LaunchAgent 后台服务配置
+# 支持一步配置主人私密机器人（owner_bot_dm）与门控 Key，macOS 下还可一键渲染 LaunchAgent
 ./scripts/install.sh
 ```
 
@@ -98,17 +108,20 @@ cd feishu-ai-avatar
 #### Windows（PowerShell，**请使用普通用户权限终端，勿用管理员终端**）
 
 ```powershell
-git clone https://github.com/Alllynnn/feishu-ai-avatar.git
-cd feishu-ai-avatar
+git clone https://github.com/Alllynnn/lark-doppel.git
+cd lark-doppel
 
-# 检查 Python 3.10+、lark-cli、编译校验、运行单测并启动交互式配置向导
+# 检查 Python 3.10+、T3 Code、lark-cli、ffmpeg、编译校验、运行单测并启动交互式配置向导
 powershell -ExecutionPolicy Bypass -File scripts\install.ps1 -RunSetup
 
 # 非交互式初始化示例：
 python scripts\setup.py --non-interactive --owner-name "你的飞书显示名" --larkx-dir "$env:USERPROFILE\LarkAgentX"
 ```
 
-> **提示**：请勿使用「以管理员身份运行」的 PowerShell 安装或启动守护进程，否则可能产生高权限孤儿监听进程，导致普通权限终端的 CIM 查询无法探测和停止它。`setup.py` 会自动只读探测本地 `LarkAgentX` 能力级别（标准上游 `larkx 2.1.0` vs 增强版）并匹配安全默认开关。
+> **提示**：
+> - 请勿使用「以管理员身份运行」的 PowerShell 安装或启动守护进程，否则可能产生高权限孤儿监听进程，导致普通权限终端的 CIM 查询无法探测和停止它。
+> - 若本机开启了 **Clash / Meta TUN** 虚拟网卡代理，建议将 `*.feishu.cn`、`*.larkoffice.com` 及局域网/Tailscale 网段加入直连排除规则，避免飞书长连接偶发断流（详见 [docs/troubleshooting.md](docs/troubleshooting.md#86-windows-代理--clash-meta-tun-导致飞书长连接抖动或跨网段不通)）。
+> - `setup.py` 会自动只读探测本地 `LarkAgentX` 能力级别（标准上游 `larkx 2.1.0` vs 增强版）并匹配安全默认开关。
 
 ### 第 2 步：配置你的协作规范与项目路由
 

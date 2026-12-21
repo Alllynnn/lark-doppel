@@ -183,6 +183,28 @@ def detect_larkx_capabilities(larkx_dir: Union[Path, str]) -> Dict[str, Any]:
     }
 
 
+def detect_agent_runtimes(home_dir: Optional[Path] = None) -> Dict[str, Any]:
+    """Read-only probe of installed coding agent runtimes (T3 Code / Claude Code / Codex).
+
+    Helps setup and `--doctor` recommend Mode A (T3 Code full orchestration) instead of
+    silently falling back to ad-hoc stateless draft scripts.
+    """
+    home = Path(home_dir).expanduser() if home_dir is not None else Path.home()
+    t3_dir = home / ".t3"
+    t3_bin = shutil.which("t3") or ""
+    claude_bin = shutil.which("claude") or ""
+    codex_bin = shutil.which("codex") or ""
+    has_t3 = t3_dir.is_dir() or bool(t3_bin)
+    return {
+        "t3_detected": has_t3,
+        "t3_dir": str(t3_dir) if t3_dir.is_dir() else "",
+        "t3_bin": t3_bin,
+        "claude_bin": claude_bin,
+        "codex_bin": codex_bin,
+        "recommended_mode": "mode_a_t3_orchestration" if has_t3 else "mode_a_install_t3_or_custom_webhook",
+    }
+
+
 def detect_conflicting_automations(home_dir: Optional[Path] = None) -> List[Dict[str, Any]]:
     """Scan `~/.codex/automations` strictly for `automation.toml` files without reading secrets.
 
@@ -438,11 +460,31 @@ def run_doctor(state_dir: Path, config_path: Path, env_path: Path) -> int:
     wh_path = Path(str(wh_raw)).expanduser()
     check("Webhook config", wh_path.is_file(), str(wh_path) if wh_path.is_file() else f"Missing {wh_path}", warn_only=True)
 
+    runtimes = detect_agent_runtimes()
+    if runtimes["t3_detected"]:
+        t3_loc = runtimes["t3_bin"] or runtimes["t3_dir"]
+        check(
+            "Agent runtime (T3 Code recommended)",
+            True,
+            f"T3 Code detected ({t3_loc}) — recommended Mode A (Webhook Scheduled Task with freshSession: true)",
+            warn_only=True,
+        )
+    else:
+        found_alts = [n for n, p in (("claude", runtimes["claude_bin"]), ("codex", runtimes["codex_bin"])) if p]
+        alt_note = f"Found {', '.join(found_alts)}" if found_alts else "None detected in PATH"
+        check(
+            "Agent runtime (T3 Code recommended)",
+            False,
+            f"T3 Code not detected ({alt_note}) — install T3 Code for full multi-thread orchestration (Mode A), or wire webhook.json to your custom agent",
+            warn_only=True,
+        )
+
     lark_cli = platform_compat.find_lark_cli()
-    check("Official lark-cli (optional bot/API engine)", bool(lark_cli), lark_cli or "Not in PATH (optional)", warn_only=True)
+    check("Official lark-cli (optional bot/API engine)", bool(lark_cli), lark_cli or "Not in PATH (optional; needed for built-in owner_bot_dm cards)", warn_only=True)
 
     ffmpeg = shutil.which("ffmpeg")
-    check("ffmpeg (optional multimodal audio/video gate)", bool(ffmpeg), ffmpeg or "Not in PATH (optional)", warn_only=True)
+    ffmpeg_hint = "Not in PATH (install via `winget install Gyan.FFmpeg` for multimodal audio/video gating)" if platform_compat.IS_WINDOWS else "Not in PATH (optional; needed for multimodal audio/video gating)"
+    check("ffmpeg (optional multimodal audio/video gate)", bool(ffmpeg), ffmpeg or ffmpeg_hint, warn_only=True)
 
     try:
         import PIL  # noqa: F401
@@ -452,11 +494,35 @@ def run_doctor(state_dir: Path, config_path: Path, env_path: Path) -> int:
         pil_ok = False
     check("Pillow (optional multimodal image gate)", pil_ok, "Installed" if pil_ok else "Not installed (optional)", warn_only=True)
 
+    gate_enabled = bool((cfg_data.get("decision_gate") or {}).get("enabled", True)) if cfg_exists else True
     gate_key = os.environ.get("GATE_API_KEY") or env_vals.get("GATE_API_KEY") or os.environ.get("OPENAI_API_KEY") or ""
+    if gate_key:
+        gate_detail = "Configured"
+        gate_ok = True
+    elif not gate_enabled:
+        gate_detail = "Disabled in config.json (decision_gate.enabled=false; Layer-1 deterministic rules only)"
+        gate_ok = True
+    else:
+        gate_detail = (
+            f"EMPTY while decision_gate.enabled=true — ALL non-noise messages will bypass LLM gating via fail-open! "
+            f"Set GATE_API_KEY in {env_path} or explicitly set decision_gate.enabled=false"
+        )
+        gate_ok = False
     check(
         "Layer-2 LLM Gate API Key",
-        bool(gate_key),
-        "Configured" if gate_key else "Not set (will run Layer-1 deterministic rules + fail-open)",
+        gate_ok,
+        gate_detail,
+        warn_only=True,
+    )
+
+    owner_bot = cfg_data.get("owner_bot_dm") or {} if cfg_exists else {}
+    has_owner_bot = bool(owner_bot.get("chat_id") and owner_bot.get("owner_open_id"))
+    check(
+        "Built-in Owner Bot DM approval channel",
+        has_owner_bot,
+        f"Configured (chat_id={owner_bot.get('chat_id')}, bot={owner_bot.get('bot_name', '')})"
+        if has_owner_bot
+        else "Not configured (optional; configure owner_bot_dm via setup.py instead of writing a custom bot.py)",
         warn_only=True,
     )
 
@@ -498,10 +564,13 @@ def main() -> int:
     parser.add_argument("--non-interactive", action="store_true", help="Use defaults/flags without interactive prompts")
     parser.add_argument("--owner-name", default="", help="Your Feishu display name for @mention detection")
     parser.add_argument("--bot-name", default="AvatarBot", help="Optional Feishu bot display name")
+    parser.add_argument("--owner-bot-chat-id", default="", help="Optional Feishu P2P chat_id with your self-built bot (for built-in card approvals)")
+    parser.add_argument("--owner-open-id", default="", help="Optional owner Feishu open_id (ou_...) for built-in owner_bot_dm cards")
     parser.add_argument("--larkx-dir", default="", help="Path to local LarkAgentX checkout")
     parser.add_argument("--webhook-url", default="http://127.0.0.1:8787/webhook/feishu-inbox", help="Agent webhook URL")
     parser.add_argument("--gate-base-url", default="https://api.openai.com/v1", help="Layer-2 LLM gate base URL")
     parser.add_argument("--gate-model", default="gpt-4o-mini", help="Layer-2 LLM gate model")
+    parser.add_argument("--gate-api-key", default="", help="Optional Layer-2 LLM gate API key (prefer env GATE_API_KEY in scripts)")
     parser.add_argument("--install-launchagent", action="store_true", help="Render macOS LaunchAgent plist")
     parser.add_argument("--force", action="store_true", help="Overwrite existing config.json / webhook.json / .env")
     parser.add_argument("--doctor", action="store_true", help="Run environment diagnostics only")
@@ -526,14 +595,19 @@ def main() -> int:
         owner_name = default_owner
         mention_names = [owner_name]
         bot_name = default_bot
+        owner_bot_chat_id = args.owner_bot_chat_id.strip()
+        owner_open_id = args.owner_open_id.strip()
         larkx_dir = Path(default_larkx).expanduser()
         webhook_url = args.webhook_url
         webhook_secret = secrets.token_hex(24)
         gate_base_url = args.gate_base_url
         gate_model = args.gate_model
-        gate_api_key = ""
+        gate_api_key = args.gate_api_key or os.environ.get("GATE_API_KEY", "")
         install_la = args.install_launchagent and (not platform_compat.IS_WINDOWS) and platform.system() == "Darwin"
     else:
+        runtimes = detect_agent_runtimes()
+        if runtimes["t3_detected"]:
+            print(f"[INFO] Detected T3 Code ({runtimes['t3_bin'] or runtimes['t3_dir']}). Recommended: Mode A (T3 Code Webhook Scheduled Task with freshSession: true).\n")
         owner_name = _prompt("1. Your Feishu display name (for group @mention matching)", default_owner)
         extra_mentions = _prompt("   Additional @mention aliases (comma-separated, optional)", "")
         mention_names: List[str] = [owner_name]
@@ -542,16 +616,18 @@ def main() -> int:
             if s and s not in mention_names:
                 mention_names.append(s)
 
-        bot_name = _prompt("2. Feishu Bot display name (optional, for dual-identity replies)", default_bot)
+        bot_name = _prompt("2. Feishu Bot display name (optional, for built-in dual-identity & approval cards)", default_bot)
+        owner_bot_chat_id = _prompt("   Owner <-> Bot P2P chat_id (optional, enables built-in owner_bot_dm approval cards)", args.owner_bot_chat_id)
+        owner_open_id = _prompt("   Owner Feishu open_id (ou_..., optional, required for bot DM cards)", args.owner_open_id)
         larkx_dir = Path(_prompt("3. Local LarkAgentX directory", default_larkx)).expanduser()
         webhook_url = _prompt(
-            "4. Agent wakeup Webhook URL (T3 Code / local bridge / custom HTTP)",
+            "4. Agent wakeup Webhook URL (T3 Code Scheduled Task / local bridge / custom HTTP)",
             args.webhook_url,
         )
         webhook_secret = _prompt("   Webhook HMAC-SHA256 secret (Enter to auto-generate)", "") or secrets.token_hex(24)
-        gate_base_url = _prompt("5. Optional Layer-2 LLM Gate Base URL", args.gate_base_url)
-        gate_model = _prompt("   Optional Layer-2 LLM Gate Model", args.gate_model)
-        gate_api_key = _prompt("   Optional Layer-2 LLM Gate API Key (leave empty to skip)", "", secret=True)
+        gate_base_url = _prompt("5. Layer-2 LLM Gate Base URL (any OpenAI-compatible /v1 endpoint)", args.gate_base_url)
+        gate_model = _prompt("   Layer-2 LLM Gate Model", args.gate_model)
+        gate_api_key = _prompt("   Layer-2 LLM Gate API Key (leave empty ONLY if you accept fail-open mode)", "", secret=True)
         install_la = (
             _prompt_bool("6. Generate macOS LaunchAgent plist for background daemon?", default=False)
             if (not platform_compat.IS_WINDOWS and platform.system() == "Darwin")
@@ -585,6 +661,10 @@ def main() -> int:
         cfg["decision_gate"]["env_file"] = str(env_path)
         cfg["decision_gate"]["log_file"] = str(state_dir / "gate-decisions.log")
         cfg["owner_bot_dm"]["bot_name"] = bot_name
+        if owner_bot_chat_id:
+            cfg["owner_bot_dm"]["chat_id"] = owner_bot_chat_id
+        if owner_open_id:
+            cfg["owner_bot_dm"]["owner_open_id"] = owner_open_id
         cfg["bot_identity"]["bot_name"] = bot_name
         cfg["bot_identity"]["mention_names"] = [bot_name]
         cfg["auto_shard_pool"]["auto_bindings_file"] = str(state_dir / "auto-bindings.json")
@@ -612,6 +692,12 @@ def main() -> int:
         ]
         _write_secure(env_path, "\n".join(env_lines) + "\n", mode=0o600)
         print(f"[OK]   Wrote {env_path} (mode 600)")
+        if not gate_api_key:
+            print(
+                f"[WARN] GATE_API_KEY is empty in {env_path}! "
+                "With decision_gate.enabled=true, all non-noise messages will bypass Layer-2 LLM gating via fail-open. "
+                "Add GATE_API_KEY later or set decision_gate.enabled=false in config.json."
+            )
 
     # 3. Generate webhook.json (chmod 600)
     if webhook_path.is_file() and not args.force:

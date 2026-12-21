@@ -152,7 +152,16 @@ $ffmpeg = Get-Command ffmpeg -ErrorAction SilentlyContinue
 if ($ffmpeg) {
     Write-Host "[INFO] ffmpeg found: $($ffmpeg.Source)"
 } else {
-    Write-Host "[WARN] ffmpeg not found (optional; needed only if multimodal audio/video gating is enabled)."
+    Write-Host "[WARN] ffmpeg not found (needed for multimodal audio/video gating). Install via: winget install Gyan.FFmpeg"
+}
+
+$t3Dir = Join-Path $env:USERPROFILE ".t3"
+$t3Bin = Get-Command t3 -ErrorAction SilentlyContinue
+if ((Test-Path $t3Dir) -or $t3Bin) {
+    $t3Loc = if ($t3Bin) { $t3Bin.Source } else { $t3Dir }
+    Write-Host "[INFO] T3 Code detected ($t3Loc) — recommended Mode A (connect webhook.json to a T3 Code Scheduled Task with freshSession: true)."
+} else {
+    Write-Host "[INFO] T3 Code not detected — see AGENTS.md / README.md to choose Mode A (install T3 Code for full orchestration) or Mode B (custom webhook)."
 }
 
 if ($DoctorOnly) {
@@ -236,4 +245,5 @@ Write-Host "  1. Initialize config (if not done): powershell -ExecutionPolicy By
 Write-Host "  2. Verify environment            : python scripts\setup.py --doctor"
 Write-Host "  3. Foreground dry-run            : python scripts\feishu_inbox_daemon.py"
 Write-Host "  4. Windowless auto-start daemon  : powershell -ExecutionPolicy Bypass -File deploy\register-windows-task.ps1 -Install"
+Write-Host "  Note: If using Clash/Meta TUN proxy, exclude *.feishu.cn, *.larkoffice.com, 192.168.0.0/16, and 100.64.0.0/10 to avoid WebSocket warnings."
 exit 0

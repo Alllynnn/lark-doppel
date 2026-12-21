@@ -165,6 +165,16 @@ powershell -ExecutionPolicy Bypass -File deploy\register-windows-task.ps1 -Unins
    python scripts\setup.py --doctor
    ```
 
+### 8.6 Windows 代理 / Clash Meta TUN 导致飞书长连接抖动或跨网段不通
+
+**症状**：日志频繁出现飞书连接 warning / 重连，或者开启 Tailscale / 局域网 SSH 时回包被虚拟网卡吃掉（`Connection timed out`）。
+
+**原因**：Clash / Mihomo 的 **Meta TUN** 模式默认接管 `0.0.0.0/0` 路由，可能劫持飞书长连接 WebSocket 或内网/Tailscale 回包。
+
+**解决**：
+- 在代理配置的 `tun.route-exclude-address` 中排除内网与 Tailscale 网段（如 `192.168.0.0/16`、`100.64.0.0/10`），并将 `*.feishu.cn`、`*.larkoffice.com` 加入 `DIRECT` 直连规则。
+- 若使用 Windows 防火墙配合 Tailscale 远程排查，记得在入站规则中放行 `100.64.0.0/10`。
+
 ---
 
 ## 9. 上游标准 `larkx 2.1.0` 与增强版能力差异说明
