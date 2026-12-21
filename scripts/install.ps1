@@ -245,5 +245,5 @@ Write-Host "  1. Initialize config (if not done): powershell -ExecutionPolicy By
 Write-Host "  2. Verify environment            : python scripts\setup.py --doctor"
 Write-Host "  3. Foreground dry-run            : python scripts\feishu_inbox_daemon.py"
 Write-Host "  4. Windowless auto-start daemon  : powershell -ExecutionPolicy Bypass -File deploy\register-windows-task.ps1 -Install"
-Write-Host "  Note: If using Clash/Meta TUN proxy, exclude *.feishu.cn, *.larkoffice.com, 192.168.0.0/16, and 100.64.0.0/10 to avoid WebSocket warnings."
+Write-Host "  Note: If using Clash/Meta TUN proxy, exclude *.feishu.cn, *.larkoffice.com, RFC 1918 LAN CIDRs, and 100.64.0.0/10 to avoid WebSocket warnings."
 exit 0

@@ -35,4 +35,4 @@ Always present the two supported modes clearly so the user knows what they are c
 4. **Windows background execution & proxy hygiene:**
    - Use `powershell -ExecutionPolicy Bypass -File deploy\register-windows-task.ps1 -Install` (windowless `pythonw.exe` Task Scheduler job) instead of ad-hoc foreground `.cmd` windows.
    - Always run in a **standard (non-admin)** PowerShell window.
-   - If the user runs Clash / Meta TUN proxy on Windows, remind them to exclude Feishu domains (`*.feishu.cn`, `*.larkoffice.com`) and private/Tailscale CIDRs (`192.168.0.0/16`, `100.64.0.0/10`) from TUN hijacking if WebSocket disconnects or local/LAN connections time out.
+   - If the user runs Clash / Meta TUN proxy on Windows, remind them to exclude Feishu domains (`*.feishu.cn`, `*.larkoffice.com`) and private/Tailscale CIDRs (RFC 1918 LAN ranges, `100.64.0.0/10`) from TUN hijacking if WebSocket disconnects or local/LAN connections time out.

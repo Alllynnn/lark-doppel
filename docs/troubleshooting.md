@@ -172,7 +172,7 @@ powershell -ExecutionPolicy Bypass -File deploy\register-windows-task.ps1 -Unins
 **原因**：Clash / Mihomo 的 **Meta TUN** 模式默认接管 `0.0.0.0/0` 路由，可能劫持飞书长连接 WebSocket 或内网/Tailscale 回包。
 
 **解决**：
-- 在代理配置的 `tun.route-exclude-address` 中排除内网与 Tailscale 网段（如 `192.168.0.0/16`、`100.64.0.0/10`），并将 `*.feishu.cn`、`*.larkoffice.com` 加入 `DIRECT` 直连规则。
+- 在代理配置的 `tun.route-exclude-address` 中排除内网与 Tailscale 网段（如 RFC 1918 私有局域网段、`100.64.0.0/10`），并将 `*.feishu.cn`、`*.larkoffice.com` 加入 `DIRECT` 直连规则。
 - 若使用 Windows 防火墙配合 Tailscale 远程排查，记得在入站规则中放行 `100.64.0.0/10`。
 
 ---
