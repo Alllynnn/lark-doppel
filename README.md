@@ -212,7 +212,7 @@ feishu-ai-avatar/
 │   ├── platform_compat.py                     # 跨平台基础模块（文件锁 / 原子写重试 / 无窗子进程 / 进程管理）
 │   ├── avatar_paths.py                        # 统一配置/路径/环境变量解析模块
 │   ├── feishu_inbox_daemon.py                 # 常驻多通道守护进程（3-Cursor / 零中转直投 / 零LLM轮换监控 / 断点补齐）
-│   ├── router_state.py                        # 并发安全路由状态 CLI（pull / bind / launch / dispatch-bound / 语义分流 / ack）
+│   ├── router_state.py                        # 并发安全路由状态 CLI（pull / bind / launch / radar / dispatch-bound / 语义分流 / 故障转移池感知 / ack）
 │   ├── feishu_reply.py                        # 受保护回复封装（话题防502 / Schema2.0交互卡片与进度条 / 原地patch / live_chat_guard）
 │   ├── card_action_handler.py                 # 飞书交互卡片按钮回调处理器（授权校验 + 零中转直投 + 防连点刷新）
 │   ├── card_callback_daemon.py                # 飞书长连接卡片回调守护（零公网域名接收审批按钮与自定义回复）

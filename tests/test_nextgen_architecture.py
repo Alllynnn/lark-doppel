@@ -285,6 +285,321 @@ class TestNextGenArchitecture(unittest.TestCase):
         self.assertIn("m100", loaded)
         self.assertAlmostEqual(loaded["m100"]["dispatched"] - loaded["m100"]["pulled"], 14.0, places=1)
 
+    def test_failover_pool_health_aware_provider_resolution_and_pi_launch(self) -> None:
+        pool_file = self.root / "active-pool.json"
+        cache_file = self.root / "provider-cache.json"
+        now_ts = time.time()
+
+        # 1) Fresh active-pool.json selects healthy failover provider for gemini & claude_3p families
+        pool_file.write_text(
+            json.dumps(
+                {
+                    "updated_ts": now_ts,
+                    "families": {
+                        "gemini": {
+                            "active": "antigravity_3",
+                            "exhausted": [{"instance_id": "antigravity_1"}],
+                        },
+                        "claude_3p": {
+                            "active": "claude_backup",
+                            "exhausted": [{"instance_id": "claude_primary"}],
+                        },
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        active_g, exh_g = router_state._load_failover_pool_health("gemini-4-neon", pool_file=pool_file)
+        self.assertEqual(active_g, "antigravity_3")
+        self.assertEqual(exh_g, {"antigravity_1"})
+        active_c, exh_c = router_state._load_failover_pool_health("claude-sonnet-4-5", pool_file=pool_file)
+        self.assertEqual(active_c, "claude_backup")
+        self.assertEqual(exh_c, {"claude_primary"})
+
+        # Exhausted preferred provider automatically yields to healthy failover active provider
+        self.assertEqual(
+            router_state.resolve_active_provider(
+                "auto",
+                model="gemini-4-neon",
+                preferred_provider="antigravity_1",
+                acp_call=lambda *_a, **_k: (False, {}, "should not be called"),
+                pool_file=pool_file,
+            ),
+            "antigravity_3",
+        )
+        # Explicit non-auto provider is respected verbatim
+        self.assertEqual(
+            router_state.resolve_active_provider("custom_provider", model="gemini-4-neon", pool_file=pool_file),
+            "custom_provider",
+        )
+
+        # 2) Stale pool snapshot (>10 min) is ignored and falls back to orchestrator_capabilities
+        pool_file.write_text(
+            json.dumps(
+                {
+                    "updated_ts": now_ts - 900,
+                    "families": {"gemini": {"active": "stale_provider", "exhausted": []}},
+                }
+            ),
+            encoding="utf-8",
+        )
+        fake_caps = (
+            True,
+            {
+                "inheritedProviderInstanceId": "antigravity_2",
+                "providers": [
+                    {"providerInstanceId": "antigravity_2", "canRunChildTask": True, "models": [{"id": "gemini-4-neon"}]}
+                ],
+            },
+            "",
+        )
+        self.assertEqual(
+            router_state.resolve_active_provider(
+                "auto",
+                model="gemini-4-neon",
+                acp_call=lambda *_a, **_k: fake_caps,
+                pool_file=pool_file,
+            ),
+            "antigravity_2",
+        )
+
+        # 3) Exhausted cached provider is skipped in favor of fresh capabilities lookup
+        pool_file.write_text(
+            json.dumps(
+                {
+                    "updated_ts": now_ts,
+                    "families": {"gemini": {"active": "", "exhausted": [{"instance_id": "antigravity_1"}]}},
+                }
+            ),
+            encoding="utf-8",
+        )
+        cache_file.write_text(
+            json.dumps({"gemini-4-neon|": {"provider": "antigravity_1", "ts": now_ts}}),
+            encoding="utf-8",
+        )
+        with (
+            mock.patch.object(router_state, "FAILOVER_ACTIVE_POOL_FILE", pool_file),
+            mock.patch.object(router_state, "PROVIDER_CACHE_FILE", cache_file),
+            mock.patch.object(router_state, "_acp_mcp_call", return_value=fake_caps),
+        ):
+            self.assertEqual(
+                router_state.resolve_active_provider("auto", model="gemini-4-neon", acp_call=router_state._acp_mcp_call),
+                "antigravity_2",
+            )
+
+        # 4) cmd_launch normalizes `pi` provider model & thinking option and outputs resolved provider
+        captured_cmds: list = []
+
+        def _fake_subproc(cmd, **_kwargs):
+            captured_cmds.append(cmd)
+            res = mock.MagicMock()
+            res.returncode = 0
+            res.stdout = json.dumps(
+                {"structuredContent": {"thread": {"threadId": "mcp:worker-pi", "projectId": "proj-1", "link": "t3://t"}}}
+            )
+            res.stderr = ""
+            return res
+
+        args = mock.MagicMock(
+            project_id="proj-1",
+            title="Pi Launch Test",
+            prompt="hello",
+            prompt_file=None,
+            prompt_stdin=False,
+            provider="auto",
+            model="gemini-4-neon",
+            thought_level="low",
+            runtime_mode="full-access",
+            interaction_mode="default",
+            bind_key="",
+            chat_id="",
+            client_request_id="",
+        )
+        with (
+            mock.patch.dict("os.environ", {"T3_ACP_MCP_NODE": "/usr/bin/node", "T3_ACP_MCP_ENTRYPOINT": ""}),
+            mock.patch.object(router_state, "resolve_active_provider", return_value="pi"),
+            mock.patch.object(router_state.subprocess, "run", side_effect=_fake_subproc),
+        ):
+            rc = router_state.cmd_launch(args)
+            self.assertEqual(rc, 0)
+            payload = json.loads(captured_cmds[0][-1])
+            self.assertEqual(payload["modelSelection"]["instanceId"], "pi")
+            self.assertEqual(payload["modelSelection"]["model"], "google-ai-ultra/gemini-4-neon")
+            self.assertEqual(payload["modelSelection"]["options"], {"thinking": "low"})
+
+    def test_owner_dm_reply_chain_and_short_confirm_and_alert_cursor(self) -> None:
+        import sqlite3
+
+        chat_id = "1000000000000000001"
+        cfg = {
+            "master_thread_id": "mcp:master",
+            "owner_bot_dm": {"chat_ids": [chat_id]},
+            "bot_identity": {"mention_names": ["AvatarBot"]},
+            "fast_path": {
+                "owner_dm_reply_direct": True,
+                "owner_dm_short_confirm_direct": True,
+                "owner_dm_short_confirm_window_secs": 300,
+            },
+        }
+        now_dt = datetime.now().replace(microsecond=0)
+        dlog = self.root / "dispatch.jsonl"
+        om_cache = self.root / "om-id-cache.json"
+        db_path = self.root / "messages.db"
+
+        con = sqlite3.connect(db_path)
+        con.execute(
+            "CREATE TABLE messages (id INTEGER PRIMARY KEY, msg_id TEXT, chat_id TEXT, sender_id TEXT, sender_name TEXT, direction TEXT, create_time INTEGER, content TEXT)"
+        )
+        con.execute(
+            "INSERT INTO messages VALUES (1, '70001', ?, 'bot', 'AvatarBot', 'in', ?, '[卡片] 发布草稿已就绪 {\"body\":{}}')",
+            (chat_id, int((now_dt - timedelta(seconds=30)).timestamp())),
+        )
+        con.commit()
+        con.close()
+
+        dlog.write_text(
+            "\n".join(
+                [
+                    json.dumps(
+                        {
+                            "ts": (now_dt - timedelta(seconds=28)).isoformat(),
+                            "chat_id": chat_id,
+                            "sent_msg_id": "om_card_100",
+                            "source_thread": "mcp:worker-release",
+                            "summary": "发布草稿已就绪",
+                        },
+                        ensure_ascii=False,
+                    )
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        om_cache.write_text(json.dumps({"map": {"70002": "om_card_100"}}), encoding="utf-8")
+
+        # Layer 1: Direct sent_msg_id match
+        hit1 = router_state.resolve_reply_chain_target(
+            {"chat_id": chat_id, "msg_id": "70010", "parent_id": "om_card_100", "content": "可以发"},
+            cfg,
+            db_path=db_path,
+            dispatch_log_path=dlog,
+            om_cache_path=om_cache,
+        )
+        self.assertIsNotNone(hit1)
+        self.assertEqual(hit1["thread_id"], "mcp:worker-release")
+        self.assertEqual(hit1["matched_via"], "direct_id")
+
+        # Layer 2: om-id-cache match
+        hit2 = router_state.resolve_reply_chain_target(
+            {"chat_id": chat_id, "msg_id": "70011", "parent_id": "70002", "content": "发吧"},
+            cfg,
+            db_path=db_path,
+            dispatch_log_path=dlog,
+            om_cache_path=om_cache,
+        )
+        self.assertIsNotNone(hit2)
+        self.assertEqual(hit2["matched_via"], "om_cache")
+
+        # Layer 3: messages.db ±20s time window match
+        hit3 = router_state.resolve_reply_chain_target(
+            {"chat_id": chat_id, "msg_id": "70012", "parent_id": "70001", "content": "确认发布"},
+            cfg,
+            db_path=db_path,
+            dispatch_log_path=dlog,
+            om_cache_path=om_cache,
+        )
+        self.assertIsNotNone(hit3)
+        self.assertEqual(hit3["matched_via"], "db_time_unique")
+
+        # Reroute intent bypasses reply-chain fast-track
+        self.assertIsNone(
+            router_state.resolve_reply_chain_target(
+                {"chat_id": chat_id, "msg_id": "70013", "parent_id": "om_card_100", "content": "换个线程处理"},
+                cfg,
+                db_path=db_path,
+                dispatch_log_path=dlog,
+                om_cache_path=om_cache,
+            )
+        )
+
+        # Short confirmation matches latest unique worker thread; negation is rejected
+        hit_sc = router_state.resolve_short_confirm_target(
+            {"chat_id": chat_id, "msg_id": "70014", "content": "@AvatarBot 发吧！", "time": now_dt.isoformat()},
+            cfg,
+            db_path=db_path,
+            dispatch_log_path=dlog,
+        )
+        self.assertIsNotNone(hit_sc)
+        self.assertEqual(hit_sc["thread_id"], "mcp:worker-release")
+
+        self.assertIsNone(
+            router_state.resolve_short_confirm_target(
+                {"chat_id": chat_id, "msg_id": "70015", "content": "先别发", "time": now_dt.isoformat()},
+                cfg,
+                db_path=db_path,
+                dispatch_log_path=dlog,
+            )
+        )
+
+        # Conflict window guard: second distinct thread card fails-open to None
+        with open(dlog, "a", encoding="utf-8") as fh:
+            fh.write(
+                json.dumps(
+                    {
+                        "ts": (now_dt - timedelta(seconds=10)).isoformat(),
+                        "chat_id": chat_id,
+                        "sent_msg_id": "om_card_101",
+                        "source_thread": "mcp:worker-other",
+                        "summary": "另一条卡片",
+                    },
+                    ensure_ascii=False,
+                )
+                + "\n"
+            )
+        self.assertIsNone(
+            router_state.resolve_short_confirm_target(
+                {"chat_id": chat_id, "msg_id": "70016", "content": "好的", "time": now_dt.isoformat()},
+                cfg,
+                db_path=db_path,
+                dispatch_log_path=dlog,
+            )
+        )
+
+        # System alert cursor deduplication & stale alert pruning
+        q_file = self.root / "inbox-queue.jsonl"
+        stale_ts = (now_dt - timedelta(hours=2)).isoformat()
+        fresh_ts = now_dt.isoformat()
+        q_file.write_text(
+            "\n".join(
+                [
+                    json.dumps({"system_alert": True, "daemon_ts": stale_ts, "events": [{"id": 0, "content": "old alert"}]}),
+                    json.dumps({"system_alert": True, "daemon_ts": fresh_ts, "events": [{"id": 0, "content": "new alert"}]}),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        unprocessed = router_state._read_unprocessed_events(q_file, last_processed_id=0, last_processed_alert_ts="")
+        self.assertEqual(len(unprocessed), 1)
+        self.assertEqual(unprocessed[0]["content"], "new alert")
+        self.assertEqual(unprocessed[0]["_alert_ts"], fresh_ts)
+        # Once acknowledged up to fresh_ts, alert is no longer re-emitted
+        self.assertEqual(
+            router_state._read_unprocessed_events(q_file, last_processed_id=0, last_processed_alert_ts=fresh_ts),
+            [],
+        )
+
+        # _remove_auto_topic_binding uses cross-platform file_lock cleanly on an open file descriptor
+        bp = self.root / "auto-bindings.json"
+        lock_file = self.root / "auto-bindings.lock"
+        bp.write_text(json.dumps({"bindings": {"topic:c1:r1": {"thread_id": "mcp:w1"}}}), encoding="utf-8")
+        with (
+            mock.patch.object(router_state, "STATE_DIR", self.root),
+            mock.patch.object(router_state, "BINDINGS_LOCK", lock_file),
+        ):
+            self.assertTrue(router_state._remove_auto_topic_binding("topic:c1:r1", bindings_path=bp))
+            self.assertEqual(json.loads(bp.read_text(encoding="utf-8"))["bindings"], {})
+
 
 if __name__ == "__main__":
     unittest.main()

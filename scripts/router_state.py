@@ -14,6 +14,7 @@ sharded pools, and dedicated VIP direct routes):
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -45,11 +46,42 @@ LEGACY_MASTER_THREAD_ID = ""
 LEGACY_MASTER_THREAD_IDS: Set[str] = set()
 PROVIDER_CACHE_FILE = STATE_DIR / "provider-cache.json"
 PROVIDER_CACHE_TTL_SECS = 300
+OM_ID_CACHE_FILE = STATE_DIR / "om-id-cache.json"
 SPAN_TRACE_FILE = STATE_DIR / "span-trace.jsonl"
 DEFAULT_T3_BIN = os.environ.get("T3_BIN", "t3")
+FAILOVER_ACTIVE_POOL_FILE = Path(
+    os.environ.get(
+        "T3_FAILOVER_ACTIVE_POOL_FILE",
+        str(Path.home() / ".config" / "t3-account-failover" / "active-pool.json"),
+    )
+).expanduser()
 MEMORY_MD_FILE = Path(os.environ.get("FEISHU_AVATAR_MEMORY_MD", str(STATE_DIR / "MEMORY.md"))).expanduser()
 TASK_CARDS_FILE = Path(os.environ.get("FEISHU_AVATAR_TASK_CARDS", str(STATE_DIR / "task-cards.md"))).expanduser()
 AI_MEMORY_DATA_DIR = Path(os.environ.get("AI_MEMORY_DATA_DIR", str(Path.home() / ".ai-memory" / "data"))).expanduser()
+
+_REROUTE_INTENT_RE = re.compile(
+    r"(?:转给|交给|换个线程|新开一个|新开线程|转交\s*pmo|给\s*pmo|reassign|收归我自己)",
+    re.IGNORECASE,
+)
+_SHORT_CONFIRM_NEGATION_RE = re.compile(
+    r"(?:[?？]|^不|别|不要|先别|暂停|取消|算了|但是|不过|等等|稍等|慢|换个|换一|改一下|改下|重来|重新)",
+    re.IGNORECASE,
+)
+_SHORT_CONFIRM_RE = re.compile(
+    r"^(?:"
+    r"好|好的|好哒|好呀|好啊|好嘞|好滴|"
+    r"可以|可以的|可以呀|可以啊|"
+    r"行|行的|行呀|行啊|"
+    r"没问题|同意|批准|通过|确认|收到|准了|"
+    r"继续|继续吧|继续做|继续跑|继续执行|"
+    r"发|发吧|发呀|直接发|直接发吧|发出去|发出去吧|"
+    r"就这么办|就这么做|就这么发|就这么定|就这样|就这样吧|"
+    r"开始|开始吧|开始做|开始执行|执行|执行吧|干吧|做吧|上吧|走吧|"
+    r"按(?:照)?(?:你的|你这个|这个|该)?(?:方案|计划|建议|思路)?(?:来|做|执行|办|走)(?:吧|呀|啊)?|"
+    r"ok|okay|yes|yep|yeah|go|go ahead|lgtm|approve|approved|confirm|confirmed|do it|ship it"
+    r")$",
+    re.IGNORECASE,
+)
 
 _HEAVY_EXEC_INTENT_RE = re.compile(
     r"(?:改代码|修\s*bug|修复|合版|合并|发版|上线|部署|重启|关机|清理|删除|删库|防火墙|ssh|服务器|打包|构建|"
@@ -139,10 +171,40 @@ def _read_processed_id(proc_path: Path) -> int:
     return msg_id
 
 
+def _read_processed_alert_ts(proc_path: Path) -> Tuple[str, str]:
+    """Return (last_processed_alert_ts, last_pulled_alert_ts) as normalized ISO strings."""
+    data = _load_json(proc_path, {})
+    if not isinstance(data, dict):
+        return "", ""
+    proc_ts = str(data.get("last_processed_alert_ts") or "").strip().replace(" ", "T")
+    pulled_ts = str(data.get("last_pulled_alert_ts") or "").strip().replace(" ", "T")
+    return proc_ts, max(proc_ts, pulled_ts)
+
+
+def _normalize_alert_ts(obj: Dict[str, Any], ev: Dict[str, Any]) -> str:
+    return str(obj.get("daemon_ts") or ev.get("time") or "").strip().replace(" ", "T")
+
+
+def _is_stale_alert(alert_ts: str, last_processed_alert_ts: str, alert_max_age_secs: float = 3600.0) -> bool:
+    if last_processed_alert_ts and alert_ts and alert_ts <= last_processed_alert_ts:
+        return True
+    if not last_processed_alert_ts and alert_max_age_secs > 0 and alert_ts:
+        try:
+            dt = datetime.fromisoformat(alert_ts)
+            age = (datetime.now() - dt).total_seconds()
+            if age > alert_max_age_secs:
+                return True
+        except Exception:
+            pass
+    return False
+
+
 def _read_unprocessed_events(
     queue_path: Path,
     last_processed_id: int,
     last_processed_reaction_id: int = 0,
+    last_processed_alert_ts: str = "",
+    alert_max_age_secs: float = 3600.0,
 ) -> List[Dict[str, Any]]:
     if not queue_path.is_file():
         return []
@@ -173,7 +235,19 @@ def _read_unprocessed_events(
                 continue
             eid = int(ev.get("id") or 0)
             is_alert = bool(obj.get("system_alert")) or (ev.get("gate") or {}).get("category") == "system_alert"
-            if is_alert or eid > last_processed_id:
+            if is_alert:
+                alert_ts = _normalize_alert_ts(obj, ev)
+                if _is_stale_alert(alert_ts, last_processed_alert_ts, alert_max_age_secs=alert_max_age_secs):
+                    continue
+                key = ("alert", alert_ts, str(ev.get("content") or "")[:64])
+                if key not in seen_keys:
+                    seen_keys.add(key)
+                    ev_copy = dict(ev)
+                    if alert_ts and not ev_copy.get("_alert_ts"):
+                        ev_copy["_alert_ts"] = alert_ts
+                    out.append(ev_copy)
+                continue
+            if eid > last_processed_id:
                 key = ("message", eid, str(ev.get("msg_id") or ""))
                 if key not in seen_keys:
                     seen_keys.add(key)
@@ -549,6 +623,439 @@ def _is_non_worker_source_thread(tid: str, excluded: Set[str]) -> bool:
     return False
 
 
+def _lookup_quoted_db_row(db_path: Optional[Path], msg_id: str) -> Optional[Dict[str, Any]]:
+    if not msg_id or not db_path or not db_path.is_file():
+        return None
+    con = sqlite3.connect(platform_compat.sqlite_ro_uri(db_path), uri=True, timeout=2.0)
+    con.row_factory = sqlite3.Row
+    try:
+        row = con.execute(
+            """
+            SELECT msg_id, chat_id, sender_id, sender_name, direction, create_time, content
+            FROM messages
+            WHERE msg_id = ?
+            LIMIT 1
+            """,
+            (str(msg_id),),
+        ).fetchone()
+        return dict(row) if row is not None else None
+    except Exception:
+        return None
+    finally:
+        con.close()
+
+
+def _clean_quoted_card_text(raw: str) -> str:
+    txt = str(raw or "").strip()
+    txt = re.sub(r"^\[卡片\]\s*", "", txt)
+    idx = txt.find('{"body":')
+    if idx > 0:
+        txt = txt[:idx].strip()
+    return txt[:300]
+
+
+def resolve_reply_chain_target(
+    ev: Dict[str, Any],
+    cfg: Dict[str, Any],
+    db_path: Optional[Path] = None,
+    dispatch_log_path: Optional[Path] = None,
+    om_cache_path: Optional[Path] = None,
+    allow_reroute_bypass: bool = False,
+) -> Optional[Dict[str, Any]]:
+    """Deterministically resolve the execution thread behind a quoted bot reply in Owner DM.
+
+    Supports 3 layers so both personal replies (numeric sent_msg_id) and bot replies (`om_*`) resolve:
+    1. Direct `sent_msg_id == parent_id` match in the dispatch log JSONL
+    2. `om-id-cache.json` lookup (`parent_id` -> `om_*`) matched against `sent_msg_id`
+    3. `messages.db` lookup of `parent_id` + same `chat_id` + `|dispatch_ts - create_time| <= 20s`
+       (with summary prefix disambiguation when multiple replies fall in the same window)
+    """
+    fp_cfg = cfg.get("fast_path") if isinstance(cfg.get("fast_path"), dict) else {}
+    if not bool(fp_cfg.get("owner_dm_reply_direct", True)):
+        return None
+
+    chat_id = str(ev.get("chat_id") or "").strip()
+    if not chat_id or chat_id not in _owner_command_chat_ids(cfg):
+        return None
+
+    parent_id = str(ev.get("parent_id") or ev.get("root_id") or "").strip()
+    msg_id = str(ev.get("msg_id") or "").strip()
+    if not parent_id or parent_id == msg_id:
+        return None
+
+    content = str(ev.get("content") or "")
+    if not allow_reroute_bypass and _REROUTE_INTENT_RE.search(content):
+        return None
+
+    pmo_cfg = cfg.get("pmo_collaboration") or {}
+    dlog = dispatch_log_path or Path(str(pmo_cfg.get("dispatch_log_file") or DISPATCH_LOG_FILE)).expanduser()
+    if not dlog.is_file():
+        return None
+
+    excluded = _excluded_master_threads(cfg)
+    try:
+        lines = dlog.read_text(encoding="utf-8", errors="ignore").splitlines()
+    except Exception:
+        return None
+
+    recent_rows: List[Dict[str, Any]] = []
+    for line in reversed(lines[-400:]):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except Exception:
+            continue
+        if isinstance(obj, dict):
+            recent_rows.append(obj)
+
+    def _build_hit(obj: Dict[str, Any], matched_via: str) -> Optional[Dict[str, Any]]:
+        tid = str(obj.get("source_thread") or "").strip()
+        if _is_non_worker_source_thread(tid, excluded):
+            return None
+        return {
+            "source": "owner_dm_reply_chain",
+            "binding_key": f"reply:{chat_id}:{parent_id}",
+            "topic_key": "",
+            "thread_id": tid,
+            "project_id": str(obj.get("project_id") or ""),
+            "chat_id": chat_id,
+            "parent_id": parent_id,
+            "title": str(obj.get("summary") or obj.get("title") or "")[:80],
+            "updated_at": str(obj.get("ts") or ""),
+            "matched_via": matched_via,
+        }
+
+    # Layer 1: Direct sent_msg_id == parent_id
+    for obj in recent_rows:
+        if str(obj.get("chat_id") or "").strip() != chat_id:
+            continue
+        if str(obj.get("sent_msg_id") or "").strip() == parent_id:
+            return _build_hit(obj, "direct_id")
+
+    # Layer 2: om-id-cache.json mapping parent_id -> om_*
+    om_file = om_cache_path or OM_ID_CACHE_FILE
+    om_data = _load_json(om_file, {})
+    om_map = om_data.get("map") if isinstance(om_data, dict) else {}
+    om_id = str(om_map.get(parent_id) or "").strip() if isinstance(om_map, dict) else ""
+    if om_id:
+        for obj in recent_rows:
+            if str(obj.get("chat_id") or "").strip() != chat_id:
+                continue
+            if str(obj.get("sent_msg_id") or "").strip() == om_id:
+                return _build_hit(obj, "om_cache")
+
+    # Layer 3: messages.db quoted bot row (chat_id + create_time ±20s + summary match)
+    eff_db = db_path
+    if eff_db is None:
+        try:
+            eff_db = larkx_watch.EnvConfig().db_path
+        except Exception:
+            eff_db = None
+    quoted_row = _lookup_quoted_db_row(eff_db, parent_id)
+    if not quoted_row:
+        return None
+    if str(quoted_row.get("chat_id") or "").strip() != chat_id:
+        return None
+
+    ct_raw = int(quoted_row.get("create_time") or 0)
+    if ct_raw > 10_000_000_000:
+        ct_raw //= 1000
+    if ct_raw <= 0:
+        return None
+
+    quoted_clean = _clean_quoted_card_text(str(quoted_row.get("content") or ""))
+    candidates: List[Tuple[float, Dict[str, Any]]] = []
+    for obj in recent_rows:
+        if str(obj.get("chat_id") or "").strip() != chat_id:
+            continue
+        tid = str(obj.get("source_thread") or "").strip()
+        if _is_non_worker_source_thread(tid, excluded):
+            continue
+        dt = _parse_iso_dt(str(obj.get("ts") or ""))
+        if dt is None:
+            continue
+        diff = abs(dt.timestamp() - float(ct_raw))
+        if diff <= 20.0:
+            candidates.append((diff, obj))
+
+    if not candidates:
+        return None
+    if len(candidates) == 1:
+        return _build_hit(candidates[0][1], "db_time_unique")
+
+    summary_hits: List[Tuple[float, Dict[str, Any]]] = []
+    for diff, obj in candidates:
+        summ = str(obj.get("summary") or obj.get("title") or "").strip()
+        probe = summ[:24].strip()
+        if probe and len(probe) >= 6 and quoted_clean and probe in quoted_clean:
+            summary_hits.append((diff, obj))
+    if len(summary_hits) == 1:
+        return _build_hit(summary_hits[0][1], "db_time_summary")
+    if summary_hits:
+        summary_hits.sort(key=lambda x: x[0])
+        return _build_hit(summary_hits[0][1], "db_time_summary_closest")
+    return None
+
+
+def _normalize_short_confirm_text(raw: str, cfg: Dict[str, Any]) -> str:
+    txt = str(raw or "").strip()
+    if not txt:
+        return ""
+    bot_cfg = cfg.get("bot_identity") if isinstance(cfg.get("bot_identity"), dict) else {}
+    bot_names = [str(x).strip() for x in (bot_cfg.get("mention_names") or []) if str(x).strip()]
+    for nm in bot_names:
+        txt = re.sub(rf"^\s*@{re.escape(nm)}[\s,，:：]*", "", txt)
+    txt = re.sub(r"[\s。！!，,、.~～]+$", "", txt).strip()
+    return txt
+
+
+def _has_intervening_owner_dm_message(
+    db_path: Optional[Path],
+    chat_id: str,
+    after_ts: float,
+    before_ts: float,
+    current_msg_id: str,
+) -> bool:
+    if not db_path or not db_path.is_file() or not chat_id:
+        return False
+    low_ts = int(after_ts) + 2
+    high_ts = int(before_ts)
+    if high_ts <= low_ts:
+        return False
+    con = sqlite3.connect(platform_compat.sqlite_ro_uri(db_path), uri=True, timeout=2.0)
+    try:
+        row = con.execute(
+            """
+            SELECT msg_id
+            FROM messages
+            WHERE chat_id = ?
+              AND direction = 'out'
+              AND msg_id != ?
+              AND (
+                (create_time > ? AND create_time < ?)
+                OR (create_time > ? AND create_time < ?)
+              )
+            LIMIT 1
+            """,
+            (
+                str(chat_id),
+                str(current_msg_id or ""),
+                low_ts,
+                high_ts,
+                low_ts * 1000,
+                high_ts * 1000,
+            ),
+        ).fetchone()
+        return row is not None
+    except Exception:
+        return False
+    finally:
+        con.close()
+
+
+def resolve_short_confirm_target(
+    ev: Dict[str, Any],
+    cfg: Dict[str, Any],
+    db_path: Optional[Path] = None,
+    dispatch_log_path: Optional[Path] = None,
+) -> Optional[Dict[str, Any]]:
+    """Deterministically route unambiguous short owner-DM confirmations to the latest unique worker thread.
+
+    Safety guards (fail-open to main_inbox whenever uncertain):
+    1. Only active in configured Owner Bot DM chats (`owner_bot_dm.chat_ids`), plain text without media or quote.
+    2. Strict whitelist of short affirmative / go-ahead phrases (<= 16 chars, no negation/question/reroute intent).
+    3. Latest dispatch-log card in this chat must fall within `owner_dm_short_confirm_window_secs` (default 300s)
+       and belong to a valid worker thread (never master / L0 / empty source_thread).
+    4. No second distinct source_thread sent a card to this chat within the conflict window (`min(window, 120s)`).
+    5. No intervening owner message (`direction='out'`) in `messages.db` between the worker card and this confirmation.
+    """
+    fp_cfg = cfg.get("fast_path") if isinstance(cfg.get("fast_path"), dict) else {}
+    if not bool(fp_cfg.get("owner_dm_short_confirm_direct", True)):
+        return None
+
+    if str(ev.get("event_kind") or "message") != "message":
+        return None
+    if bool(ev.get("has_media")):
+        return None
+
+    chat_id = str(ev.get("chat_id") or "").strip()
+    if not chat_id or chat_id not in _owner_command_chat_ids(cfg):
+        return None
+
+    msg_id = str(ev.get("msg_id") or "").strip()
+    parent_id = str(ev.get("parent_id") or ev.get("root_id") or "").strip()
+    if parent_id and parent_id != msg_id:
+        return None
+
+    raw_content = str(ev.get("content") or "")
+    if _REROUTE_INTENT_RE.search(raw_content) or _SHORT_CONFIRM_NEGATION_RE.search(raw_content):
+        return None
+    norm = _normalize_short_confirm_text(raw_content, cfg)
+    if not norm or len(norm) > 16 or not _SHORT_CONFIRM_RE.match(norm):
+        return None
+
+    try:
+        window_secs = float(fp_cfg.get("owner_dm_short_confirm_window_secs", 300.0))
+    except Exception:
+        window_secs = 300.0
+    window_secs = max(30.0, min(1800.0, window_secs))
+    conflict_window_secs = min(window_secs, 120.0)
+
+    pmo_cfg = cfg.get("pmo_collaboration") or {}
+    dlog = dispatch_log_path or Path(str(pmo_cfg.get("dispatch_log_file") or DISPATCH_LOG_FILE)).expanduser()
+    if not dlog.is_file():
+        return None
+
+    ev_dt = _parse_iso_dt(str(ev.get("time") or "")) or datetime.now()
+    if ev_dt.tzinfo is not None:
+        ev_dt = ev_dt.replace(tzinfo=None)
+
+    try:
+        lines = dlog.read_text(encoding="utf-8", errors="ignore").splitlines()
+    except Exception:
+        return None
+
+    candidates: List[Tuple[float, datetime, Dict[str, Any]]] = []
+    for line in reversed(lines[-200:]):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except Exception:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        if str(obj.get("chat_id") or "").strip() != chat_id:
+            continue
+        row_dt = _parse_iso_dt(str(obj.get("ts") or ""))
+        if row_dt is None:
+            continue
+        if row_dt.tzinfo is not None:
+            row_dt = row_dt.replace(tzinfo=None)
+        delta = (ev_dt - row_dt).total_seconds()
+        if delta < -5.0:
+            continue
+        if delta > window_secs:
+            if delta > window_secs + 600.0:
+                break
+            continue
+        candidates.append((delta, row_dt, obj))
+
+    if not candidates:
+        return None
+
+    candidates.sort(key=lambda item: item[0])
+    latest_delta, latest_dt, latest_row = candidates[0]
+    excluded = _excluded_master_threads(cfg)
+    latest_tid = str(latest_row.get("source_thread") or "").strip()
+    if _is_non_worker_source_thread(latest_tid, excluded):
+        return None
+
+    for _delta, row_dt, obj in candidates[1:]:
+        gap = (latest_dt - row_dt).total_seconds()
+        if gap > conflict_window_secs:
+            break
+        other_tid = str(obj.get("source_thread") or "").strip()
+        if other_tid != latest_tid:
+            return None
+
+    eff_db = db_path
+    if eff_db is None and dispatch_log_path is None:
+        try:
+            eff_db = larkx_watch.EnvConfig().db_path
+        except Exception:
+            eff_db = None
+    if eff_db is not None and _has_intervening_owner_dm_message(
+        eff_db,
+        chat_id=chat_id,
+        after_ts=latest_dt.timestamp(),
+        before_ts=ev_dt.timestamp(),
+        current_msg_id=msg_id,
+    ):
+        return None
+
+    return {
+        "source": "owner_dm_short_confirm",
+        "binding_key": f"short_confirm:{chat_id}:{latest_tid}",
+        "topic_key": "",
+        "thread_id": latest_tid,
+        "project_id": str(latest_row.get("project_id") or ""),
+        "chat_id": chat_id,
+        "parent_id": str(latest_row.get("sent_msg_id") or ""),
+        "title": str(latest_row.get("summary") or latest_row.get("title") or "")[:80],
+        "updated_at": str(latest_row.get("ts") or ""),
+        "matched_via": "recent_unique_worker_card",
+        "delta_secs": round(max(0.0, latest_delta), 1),
+    }
+
+
+def resolve_bound_topic_target(
+    ev: Dict[str, Any],
+    cfg: Dict[str, Any],
+    bindings_path: Optional[Path] = None,
+    db_path: Optional[Path] = None,
+    dispatch_log_path: Optional[Path] = None,
+    om_cache_path: Optional[Path] = None,
+) -> Optional[Dict[str, Any]]:
+    """Return target thread metadata if `ev` belongs to an already-bound group topic, owner DM quote-reply,
+    or unambiguous owner DM short confirmation within the active window.
+    """
+    bkey, topic_key = _compute_binding_key(ev)
+    if bkey and bkey.startswith("topic:"):
+        excluded = _excluded_master_threads(cfg)
+        perms = cfg.get("permissions") or {}
+        static_topics = perms.get("topic_thread_bindings") or {}
+        if topic_key and topic_key in static_topics:
+            st = static_topics[topic_key]
+            tid = str(st.get("thread_id") or "").strip()
+            if tid and tid not in excluded:
+                return {
+                    "source": "static_topic",
+                    "binding_key": bkey,
+                    "topic_key": topic_key,
+                    "thread_id": tid,
+                    "project_id": str(st.get("project_id") or ""),
+                    "title": str(st.get("topic_name") or ""),
+                }
+        auto_data = _load_json(bindings_path or BINDINGS_FILE, {"bindings": {}})
+        auto_bindings = auto_data.get("bindings") if isinstance(auto_data, dict) else {}
+        if isinstance(auto_bindings, dict) and bkey in auto_bindings:
+            ab = auto_bindings[bkey]
+            if isinstance(ab, dict):
+                tid = str(ab.get("thread_id") or "").strip()
+                if tid and tid not in excluded:
+                    return {
+                        "source": "auto_topic_binding",
+                        "binding_key": bkey,
+                        "topic_key": topic_key,
+                        "thread_id": tid,
+                        "project_id": str(ab.get("project_id") or ""),
+                        "title": str(ab.get("title") or ""),
+                        "updated_at": str(ab.get("updated_at") or ""),
+                    }
+        return None
+
+    reply_hit = resolve_reply_chain_target(
+        ev,
+        cfg,
+        db_path=db_path,
+        dispatch_log_path=dispatch_log_path,
+        om_cache_path=om_cache_path,
+    )
+    if reply_hit is not None:
+        return reply_hit
+
+    return resolve_short_confirm_target(
+        ev,
+        cfg,
+        db_path=db_path,
+        dispatch_log_path=dispatch_log_path,
+    )
+
+
 def _parse_iso_dt(raw: str) -> Optional[datetime]:
     s = str(raw or "").strip()
     if not s:
@@ -732,16 +1239,48 @@ def _acp_mcp_call(tool_name: str, payload: Dict[str, Any], timeout: int = 45) ->
 DEFAULT_FALLBACK_PROVIDER = "antigravity_2"
 
 
+def _load_failover_pool_health(
+    model: str = "gemini-4-neon",
+    pool_file: Optional[Path] = None,
+) -> Tuple[Optional[str], Set[str]]:
+    """Read healthy active provider and exhausted set from an optional account-failover active-pool.json."""
+    target_path = pool_file or FAILOVER_ACTIVE_POOL_FILE
+    try:
+        if not target_path.exists():
+            return None, set()
+        data = json.loads(target_path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return None, set()
+        # Ignore stale snapshots older than 10 minutes
+        if time.time() - float(data.get("updated_ts") or 0.0) > 600:
+            return None, set()
+        m_low = str(model or "").lower()
+        fam = "claude_3p" if any(k in m_low for k in ("claude", "opus", "sonnet", "haiku", "grok")) else "gemini"
+        finfo = (data.get("families") or {}).get(fam) or {}
+        active = str(finfo.get("active") or "").strip() or None
+        exhausted = {
+            str(e.get("instance_id") or "").strip()
+            for e in (finfo.get("exhausted") or [])
+            if isinstance(e, dict) and e.get("instance_id")
+        }
+        return active, exhausted
+    except Exception:
+        return None, set()
+
+
 def resolve_active_provider(
     requested_provider: str = "auto",
     model: str = "gemini-4-neon",
     preferred_provider: str = "",
     acp_call=_acp_mcp_call,
     cache_ttl_secs: float = 300.0,
+    pool_file: Optional[Path] = None,
 ) -> str:
     """Resolve an enabled T3 provider instanceId dynamically via orchestrator_capabilities.
 
     - Explicit non-"auto" `requested_provider` is respected as-is.
+    - Consults optional account-failover `active-pool.json` (when using default `_acp_mcp_call`
+      or an explicit `pool_file`) so exhausted/cooldown providers are skipped automatically.
     - Uses a lightweight 5-minute file cache (`provider-cache.json`) when using default `_acp_mcp_call`
       so `router_state.py launch` avoids spawning an extra Node process on every dispatch.
     - Otherwise prefers `preferred_provider` (if enabled & supports `model`), then
@@ -755,6 +1294,13 @@ def resolve_active_provider(
     pref = str(preferred_provider or "").strip()
     model_str = str(model or "").strip()
     use_cache = (acp_call is _acp_mcp_call) and cache_ttl_secs > 0
+    failover_active: Optional[str] = None
+    failover_exhausted: Set[str] = set()
+    if acp_call is _acp_mcp_call or pool_file is not None:
+        failover_active, failover_exhausted = _load_failover_pool_health(model_str, pool_file=pool_file)
+        if failover_active and (not pref or pref in failover_exhausted):
+            return failover_active
+
     cache_key = f"{model_str}|{pref}"
     if use_cache:
         cdata = _load_json(PROVIDER_CACHE_FILE, {})
@@ -763,7 +1309,7 @@ def resolve_active_provider(
             if isinstance(entry, dict):
                 ts = float(entry.get("ts") or 0.0)
                 cached_pid = str(entry.get("provider") or "").strip()
-                if cached_pid and (time.time() - ts) < cache_ttl_secs:
+                if cached_pid and cached_pid not in failover_exhausted and (time.time() - ts) < cache_ttl_secs:
                     return cached_pid
 
     ok, caps, _err = acp_call("orchestrator_capabilities", {}, timeout=20)
@@ -982,26 +1528,6 @@ def _enrich_events(events: List[Dict[str, Any]], cfg: Dict[str, Any]) -> List[Di
         str(cfg.get("legacy_master_thread_id") or "").strip(),
         LEGACY_MASTER_THREAD_ID,
     }
-
-def _enrich_events(events: List[Dict[str, Any]], cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
-    auto_data = _load_json(BINDINGS_FILE, {"bindings": {}})
-    auto_bindings = auto_data.get("bindings") if isinstance(auto_data, dict) else {}
-    if not isinstance(auto_bindings, dict):
-        auto_bindings = {}
-
-    perms = cfg.get("permissions") or {}
-    static_topics = perms.get("topic_thread_bindings") or {}
-    static_chats = cfg.get("chat_thread_bindings") or {}
-    pmo_cfg = cfg.get("pmo_collaboration") or {}
-    dispatch_log = Path(str(pmo_cfg.get("dispatch_log_file") or DISPATCH_LOG_FILE)).expanduser()
-    env_cfg = larkx_watch.EnvConfig()
-    db_path = env_cfg.db_path
-    cmd_chats = _owner_command_chat_ids(cfg)
-    exclude_threads = {
-        str(cfg.get("master_thread_id") or "").strip(),
-        str(cfg.get("legacy_master_thread_id") or "").strip(),
-        LEGACY_MASTER_THREAD_ID,
-    }
     live_guard_cfg = perms.get("live_chat_guard") or {}
     live_guard_enabled = bool(live_guard_cfg.get("enabled", True))
     live_guard_secs = int(live_guard_cfg.get("window_secs") or 180)
@@ -1044,10 +1570,39 @@ def _enrich_events(events: List[Dict[str, Any]], cfg: Dict[str, Any]) -> List[Di
                 "updated_at": ab.get("updated_at"),
             }
 
+        reply_chain_hit = None
+        short_confirm_hit = None
+        if bound is None and chat_id in cmd_chats:
+            if ev.get("parent_id") or ev.get("root_id"):
+                reply_chain_hit = resolve_reply_chain_target(
+                    ev,
+                    cfg,
+                    db_path=db_path,
+                    dispatch_log_path=dispatch_log,
+                    allow_reroute_bypass=True,
+                )
+                if reply_chain_hit is not None and not _REROUTE_INTENT_RE.search(str(ev.get("content") or "")):
+                    bound = reply_chain_hit
+            if bound is None:
+                short_confirm_hit = resolve_short_confirm_target(
+                    ev,
+                    cfg,
+                    db_path=db_path,
+                    dispatch_log_path=dispatch_log,
+                )
+                if short_confirm_hit is not None:
+                    bound = short_confirm_hit
+
         item = dict(ev)
-        item["binding_key"] = bkey
+        item["binding_key"] = (
+            bkey
+            or (reply_chain_hit.get("binding_key", "") if reply_chain_hit else "")
+            or (short_confirm_hit.get("binding_key", "") if short_confirm_hit else "")
+        )
         item["topic_key"] = topic_key
         item["bound"] = bound
+        if reply_chain_hit is not None:
+            item["reply_to_source_thread"] = reply_chain_hit
         item["project_hint"] = _match_project_hint(ev, cfg)
         content_str = str(ev.get("content") or "")
         is_bot_mention = any(nm and f"@{nm}" in content_str for nm in bot_mentions)
@@ -1114,24 +1669,46 @@ def cmd_pull(args: argparse.Namespace) -> int:
     cfg = _load_json(Path(args.config).expanduser(), {})
     queue_path, proc_path = _resolve_lane_files(args.lane, cfg)
     last_proc, last_proc_react, last_pulled_react = _read_processed_cursors(proc_path)
-    events = _read_unprocessed_events(queue_path, last_proc, last_proc_react)
+    last_proc_alert_ts, last_pulled_alert_ts = _read_processed_alert_ts(proc_path)
+    events = _read_unprocessed_events(
+        queue_path,
+        last_proc,
+        last_proc_react,
+        last_processed_alert_ts=last_proc_alert_ts,
+    )
     enriched = _enrich_events(events, cfg)
     msg_ids = [int(e.get("id") or 0) for e in enriched if str(e.get("event_kind") or "message") != "reaction"]
     react_ids = [int(e.get("reaction_id") or 0) for e in enriched if str(e.get("event_kind") or "message") == "reaction"]
+    alert_ts_list = [str(e.get("_alert_ts") or "").strip() for e in enriched if e.get("_alert_ts")]
     max_id = max(msg_ids, default=last_proc)
     max_react_id = max(react_ids, default=last_proc_react)
-    if max_react_id > last_pulled_react:
-        prev_data = _load_json(proc_path, {})
-        if not isinstance(prev_data, dict):
-            prev_data = {}
+    max_alert_ts = max(alert_ts_list, default=last_pulled_alert_ts)
+
+    prev_data = _load_json(proc_path, {})
+    if not isinstance(prev_data, dict):
+        prev_data = {}
+    prev_pulled_id = int(prev_data.get("last_pulled_id") or last_proc)
+    if max_id > prev_pulled_id or max_react_id > last_pulled_react or max_alert_ts > last_pulled_alert_ts:
         prev_data["last_processed_id"] = last_proc
+        prev_data["last_pulled_id"] = max(prev_pulled_id, max_id)
+        prev_data["last_pulled_ts"] = time.time()
+        pulled_mids = [str(e.get("msg_id") or "").strip() for e in enriched if str(e.get("msg_id") or "").strip()]
+        if pulled_mids:
+            prev_data["last_pulled_msg_ids"] = pulled_mids[-40:]
+            record_span_events("pulled", args.lane, pulled_mids)
         prev_data["last_processed_reaction_id"] = last_proc_react
-        prev_data["last_pulled_reaction_id"] = max_react_id
+        prev_data["last_pulled_reaction_id"] = max(last_pulled_react, max_react_id)
+        if last_proc_alert_ts:
+            prev_data["last_processed_alert_ts"] = last_proc_alert_ts
+        if max_alert_ts:
+            prev_data["last_pulled_alert_ts"] = max_alert_ts
         prev_data["updated_at"] = datetime.now().isoformat(timespec="seconds")
         _save_json_atomic(proc_path, prev_data)
-    if enriched:
+    elif enriched:
         pulled_mids = [str(e.get("msg_id") or "").strip() for e in enriched if str(e.get("msg_id") or "").strip()]
-        record_span_events("pulled", args.lane, pulled_mids)
+        if pulled_mids:
+            record_span_events("pulled", args.lane, pulled_mids)
+
     guarded_count = sum(1 for e in enriched if (e.get("owner_live_chat") or {}).get("blocked"))
     out_payload: Dict[str, Any] = {
         "lane": args.lane,
@@ -1144,15 +1721,28 @@ def cmd_pull(args: argparse.Namespace) -> int:
         "live_chat_guarded_count": guarded_count,
         "events": enriched,
     }
+    fp_cfg = cfg.get("fast_path") if isinstance(cfg.get("fast_path"), dict) else {}
+    preinject_memory = bool(fp_cfg.get("preinject_memory", True))
     if args.lane == "main_inbox" and enriched:
-        out_payload["recent_active_threads"] = build_recent_active_threads(cfg, hours=48, limit=8)
-        mem_summary = _load_memory_md_summary(MEMORY_MD_FILE, max_chars=1600)
-        if mem_summary:
-            out_payload["memory_summary"] = mem_summary
-        cards_summary = _load_open_task_cards_summary(TASK_CARDS_FILE, limit=10)
-        if cards_summary.get("open_count", 0) > 0:
-            out_payload["open_task_cards"] = cards_summary
+        out_payload["recent_active_threads"] = build_recent_active_threads(cfg, hours=48, limit=10)
+        if preinject_memory and (len(enriched) - guarded_count) > 0:
+            mem_summary = _load_memory_md_summary(MEMORY_MD_FILE, max_chars=1600)
+            if mem_summary:
+                out_payload["memory_summary"] = mem_summary
+            cards_summary = _load_open_task_cards_summary(TASK_CARDS_FILE, limit=10)
+            if cards_summary.get("open_count", 0) > 0:
+                out_payload["open_task_cards"] = cards_summary
     print(json.dumps(out_payload, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_radar(args: argparse.Namespace) -> int:
+    cfg = _load_json(Path(args.config).expanduser(), {})
+    radar = build_recent_active_threads(cfg, hours=args.hours, limit=args.limit)
+    if args.markdown:
+        print(format_recent_active_threads_markdown(radar))
+    else:
+        print(json.dumps(radar, ensure_ascii=False, indent=2))
     return 0
 
 
@@ -1260,13 +1850,26 @@ def cmd_launch(args: argparse.Namespace) -> int:
         )
         return 1
 
+    resolved_provider = resolve_active_provider(
+        requested_provider=args.provider,
+        model=args.model,
+    )
+    launch_model = args.model
+    launch_options: Optional[Dict[str, Any]] = None
+    if resolved_provider == "pi":
+        if launch_model and "/" not in launch_model and launch_model.startswith("gemini"):
+            launch_model = f"google-ai-ultra/{launch_model}"
+        if args.thought_level:
+            launch_options = {"thinking": args.thought_level}
+    elif args.thought_level:
+        launch_options = {"thought_level": args.thought_level}
+
     model_selection: Dict[str, Any] = {
-        "provider": args.provider,
-        "instanceId": args.provider,
-        "model": args.model,
+        "instanceId": resolved_provider,
+        "model": launch_model,
     }
-    if args.thought_level:
-        model_selection["options"] = [{"id": "thought_level", "value": args.thought_level}]
+    if launch_options:
+        model_selection["options"] = launch_options
 
     payload: Dict[str, Any] = {
         "projectId": project_id,
@@ -1362,6 +1965,7 @@ def cmd_launch(args: argparse.Namespace) -> int:
         "project_id": actual_project_id,
         "requested_project_id": project_id,
         "project_matched": (actual_project_id == project_id) if actual_project_id else None,
+        "provider": resolved_provider,
         "title": title,
         "link": link,
         "run_id": run_id,
@@ -1551,17 +2155,18 @@ def _remove_auto_topic_binding(key: str, bindings_path: Optional[Path] = None) -
         return False
     bp = bindings_path or BINDINGS_FILE
     STATE_DIR.mkdir(parents=True, exist_ok=True)
-    with platform_compat.file_lock(BINDINGS_LOCK):
-        data = _load_json(bp, {"bindings": {}})
-        bindings = data.get("bindings") if isinstance(data, dict) else {}
-        if not isinstance(bindings, dict) or key not in bindings:
-            return False
-        del bindings[key]
-        _save_json_atomic(
-            bp,
-            {"updated_at": datetime.now().isoformat(timespec="seconds"), "bindings": bindings},
-        )
-        return True
+    with open(BINDINGS_LOCK, "a+", encoding="utf-8") as lf:
+        with platform_compat.file_lock(lf, exclusive=True):
+            data = _load_json(bp, {"bindings": {}})
+            bindings = data.get("bindings") if isinstance(data, dict) else {}
+            if not isinstance(bindings, dict) or key not in bindings:
+                return False
+            del bindings[key]
+            _save_json_atomic(
+                bp,
+                {"updated_at": datetime.now().isoformat(timespec="seconds"), "bindings": bindings},
+            )
+            return True
 
 
 def _append_fallback_to_main_inbox(evs: List[Dict[str, Any]]) -> None:
@@ -1706,7 +2311,13 @@ def dispatch_bound_lane(
     """Deterministically dispatch bound events in a fast-track lane directly to target threads."""
     queue_path, proc_path = _resolve_lane_files(lane, cfg)
     last_proc, last_proc_react, _ = _read_processed_cursors(proc_path)
-    events = _read_unprocessed_events(queue_path, last_proc, last_proc_react)
+    last_proc_alert_ts, _ = _read_processed_alert_ts(proc_path)
+    events = _read_unprocessed_events(
+        queue_path,
+        last_proc,
+        last_proc_react,
+        last_processed_alert_ts=last_proc_alert_ts,
+    )
     if not events:
         return {
             "ok": True,
@@ -1840,6 +2451,7 @@ def cmd_ack(args: argparse.Namespace) -> int:
     cfg = _load_json(Path(args.config).expanduser(), {})
     queue_path, proc_path = _resolve_lane_files(args.lane, cfg)
     prev_id, prev_react, prev_pulled_react = _read_processed_cursors(proc_path)
+    prev_alert_ts, prev_pulled_alert_ts = _read_processed_alert_ts(proc_path)
     new_id = max(prev_id, int(args.last_id))
     explicit_react = getattr(args, "last_reaction_id", None)
     if explicit_react is not None:
@@ -1848,21 +2460,44 @@ def cmd_ack(args: argparse.Namespace) -> int:
         new_react = prev_pulled_react
     else:
         new_react = prev_react
+    new_alert_ts = max(prev_alert_ts, prev_pulled_alert_ts)
 
-    remaining = _read_unprocessed_events(queue_path, new_id, new_react)
-    enriched = _enrich_events(remaining, cfg) if remaining else []
-    rem_react_ids = [int(e.get("reaction_id") or 0) for e in enriched if str(e.get("event_kind") or "message") == "reaction"]
-    next_pulled_react = max(rem_react_ids, default=new_react)
-
-    _save_json_atomic(
-        proc_path,
-        {
-            "last_processed_id": new_id,
-            "last_processed_reaction_id": new_react,
-            "last_pulled_reaction_id": max(new_react, next_pulled_react),
-            "updated_at": datetime.now().isoformat(timespec="seconds"),
-        },
+    remaining = _read_unprocessed_events(
+        queue_path,
+        new_id,
+        new_react,
+        last_processed_alert_ts=new_alert_ts,
     )
+    enriched = _enrich_events(remaining, cfg) if remaining else []
+    rem_msg_ids = [int(e.get("id") or 0) for e in enriched if str(e.get("event_kind") or "message") != "reaction"]
+    rem_react_ids = [int(e.get("reaction_id") or 0) for e in enriched if str(e.get("event_kind") or "message") == "reaction"]
+    rem_alert_ts = [str(e.get("_alert_ts") or "").strip() for e in enriched if e.get("_alert_ts")]
+    next_pulled_id = max(rem_msg_ids, default=new_id)
+    next_pulled_react = max(rem_react_ids, default=new_react)
+    next_pulled_alert_ts = max(rem_alert_ts, default=new_alert_ts)
+
+    prev_raw_state = _load_json(proc_path, {})
+    pulled_mids_for_span = (
+        prev_raw_state.get("last_pulled_msg_ids")
+        if isinstance(prev_raw_state, dict) and isinstance(prev_raw_state.get("last_pulled_msg_ids"), list)
+        else []
+    )
+    if pulled_mids_for_span and new_id >= prev_id:
+        record_span_events("dispatched", args.lane, [str(x) for x in pulled_mids_for_span])
+
+    state_payload: Dict[str, Any] = {
+        "last_processed_id": new_id,
+        "last_pulled_id": max(new_id, next_pulled_id),
+        "last_processed_reaction_id": new_react,
+        "last_pulled_reaction_id": max(new_react, next_pulled_react),
+        "updated_at": datetime.now().isoformat(timespec="seconds"),
+    }
+    if new_alert_ts:
+        state_payload["last_processed_alert_ts"] = new_alert_ts
+    if next_pulled_alert_ts:
+        state_payload["last_pulled_alert_ts"] = max(new_alert_ts, next_pulled_alert_ts)
+    _save_json_atomic(proc_path, state_payload)
+
     if enriched:
         pulled_mids = [str(e.get("msg_id") or "").strip() for e in enriched if str(e.get("msg_id") or "").strip()]
         record_span_events("pulled", args.lane, pulled_mids)
@@ -1912,10 +2547,10 @@ def main() -> int:
     p_launch.add_argument("--prompt-file", default=None, help="Initial prompt from UTF-8 file")
     p_launch.add_argument("--prompt-stdin", action="store_true", help="Read initial prompt from stdin")
     env_vals = avatar_paths.get_env_values()
-    default_provider = os.environ.get("FEISHU_AVATAR_DEFAULT_PROVIDER") or env_vals.get("FEISHU_AVATAR_DEFAULT_PROVIDER") or "anthropic"
+    default_provider = os.environ.get("FEISHU_AVATAR_DEFAULT_PROVIDER") or env_vals.get("FEISHU_AVATAR_DEFAULT_PROVIDER") or "auto"
     default_model = os.environ.get("FEISHU_AVATAR_DEFAULT_MODEL") or env_vals.get("FEISHU_AVATAR_DEFAULT_MODEL") or "claude-sonnet-4-5"
     default_thought = os.environ.get("FEISHU_AVATAR_DEFAULT_THOUGHT_LEVEL") or env_vals.get("FEISHU_AVATAR_DEFAULT_THOUGHT_LEVEL") or "high"
-    p_launch.add_argument("--provider", default=default_provider)
+    p_launch.add_argument("--provider", default=default_provider, help="Provider instanceId (default: auto-detect healthy enabled provider)")
     p_launch.add_argument("--model", default=default_model)
     p_launch.add_argument("--thought-level", default=default_thought, choices=["low", "medium", "high", "xhigh"])
     p_launch.add_argument("--runtime-mode", default="full-access", choices=["approval-required", "auto-accept-edits", "auto", "full-access"])
@@ -1924,6 +2559,12 @@ def main() -> int:
     p_launch.add_argument("--chat-id", default="", help="Optional chat_id metadata for topic binding")
     p_launch.add_argument("--client-request-id", default="", help="Optional idempotency key")
     p_launch.set_defaults(func=cmd_launch)
+
+    p_radar = sub.add_parser("radar", help="Print 48h cross-session active execution thread radar")
+    p_radar.add_argument("--hours", type=int, default=48)
+    p_radar.add_argument("--limit", type=int, default=10)
+    p_radar.add_argument("--markdown", action="store_true")
+    p_radar.set_defaults(func=cmd_radar)
 
     p_disp = sub.add_parser("dispatch-bound", help="Zero-hop deterministic dispatch for already-bound fast-track lane events")
     p_disp.add_argument("--lane", required=True)
