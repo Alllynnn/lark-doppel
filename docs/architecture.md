@@ -57,7 +57,7 @@ flowchart LR
   - **L0 守护进程本地秒答（`fast_l0_responder.py`，1～8 秒，免唤醒总控）**：守护进程内置非阻塞 L0 工作线程与自动回落队列；主人私聊探活（「还在吗 / 在不在 / 正常吗 / ping」，实时探测接收监听心跳与总控负载）或查询「在途任务/任务卡」「近 48 小时活跃线程」「总控状态」「今日进展」「查记忆 <关键词>」时，直接由本地脚本秒级出结果，未命中无缝回落 `main_inbox`。
   - **L1 主控记忆直答（15～35 秒，免新线程冷启动）**：`router_state.py` 通过 `classify_intent_tier` 自动将事件划分为 `bound_direct` / `l1_master_direct` / `l2_readonly_light` / `l2_heavy_exec` 并附带 `recommended_thought_level`；命中 `l1_master_direct` 时，前台总控直接利用预注入的 `memory_summary` / `memory_hints` / `open_task_cards` / `recent_active_threads` 回复飞书，不再冷启动新业务线程。
   - **L2 轻重分流专职执行线程（Worker Threads）**：纯只读外部查询（`l2_readonly_light`）以低思考档位快查快回；凡涉及读改代码、SSH/部署、媒体下载或复杂排障（`l2_heavy_exec`），前台总控 10～20 秒精准派发至对应真实代码仓的独立执行线程，由其独立查证并直接调用 `feishu_reply.py --execute` 回复原飞书会话/话题（支持 `--progress-stage` 进度条、`--actions` / `--decision-id` 交互按钮卡片与 `--update-message-id` 原地刷新）。
-  - **控制面零中转直投（Zero-Hop Direct Dispatch）与卡片回调闭环**：配置 `fast_path.zero_hop_direct_dispatch` 后，已绑定群话题、主人私聊引用回复（三层回溯 `sent_msg_id` → `om-id-cache.json` → SQLite `±20s`）与唯一活跃卡片短确认词（含冲突窗口与人工插话保护）均由守护进程直接调用 `t3 thread send`（<1 秒零 LLM 中转）投送目标线程，遇瞬时异常自动回落 Webhook；搭配 `card_action_handler.py` / `card_callback_daemon.py` 支持主人授权校验后的交互卡片按钮一键审批与原地更新。
+  - **控制面零中转直投（Zero-Hop Direct Dispatch）与卡片回调闭环**：配置 `fast_path.zero_hop_direct_dispatch` 后，已绑定群话题、主人私聊引用/多轮话题追问（四层回溯 `sent_msg_id` → `om-id-cache.json` → SQLite `±20s` → `topic_root_dispatch`，自动优先查 `parent_id` 再回退 `root_id`）与唯一活跃卡片短确认词（含冲突窗口与人工插话保护）均由守护进程直接调用 `t3 thread send`（<1 秒零 LLM 中转）投送目标线程，遇瞬时异常自动回落 Webhook；搭配 `card_action_handler.py` / `card_callback_daemon.py` 支持 Fail-Closed 授权校验（兼容 `operator_id` 顶层及嵌套结构）、严格 JSON 响应校验的卡片原地更新，以及带 `stderr` 异步排空与先关 `stdin` 再 `SIGTERM` 的优雅退出。
   - **账号故障转移感知与多 Provider 自适应拉起**：`router_state.py launch` 默认 `--provider auto`，动态调用 `resolve_active_provider` 并自动感知可选的 `T3_FAILOVER_ACTIVE_POOL_FILE`（`active-pool.json`）健康快照，自动跳过已耗尽/冷却的 Provider 并兼容不同 Provider 的模型命名与思考档位参数；`pull`/`ack` 同时维护系统告警时间戳游标（`last_processed_alert_ts`）防止陈旧告警重复弹出，并提供 `router_state.py radar` 独立查询 48h 活跃线程雷达。
   - **长效防膨胀与 5 阶段耗时雷达**：① `pull` 自动注入 48 小时活跃线程雷达与增强型上下文窗口（默认 16 条 × 400 字）；② 守护进程内置事件驱动零 Token 轮换监控（`auto_rotation`）+ `master_rotation.py` 空闲保护（`min_idle_secs`）按 90 轮阈值无感轮换总控；③ `router_health_report.py` 支持 5 阶段 Span 链路埋点分析（`ingest / wake / startup / routing / execution`）。
   - **群话题自动绑定（`topic:*`），私聊绝不死绑**：群话题通过 `auto-bindings.json` 自动复用原执行线程；P2P 私聊结合 `recent_chat_context` 与 `dispatch-log.jsonl` 动态判断是旧事延续还是开启新话题，避免私聊串味。
@@ -71,7 +71,7 @@ flowchart LR
   - 已绑定 VIP 专线 → `WAKE`
   - 飞书「当前版本不支持查看此消息」降级占位 → 先自动补拉原文，失败仍 `WAKE` 防误杀
   - 纯表情 / 活跃话题内纯致谢（「谢谢」「收到」「OK」）→ `IGNORE`
-  - 明确 `@BotName`、`@主人 ai ...`、`ai ...`、AI/机器人活跃话题内追问 → `WAKE`
+  - 明确 `@BotName`、配置机器人名句首触发词（如 `AvatarBot，帮我查下`，带标点边界避免正文误触发）、`@主人 ai ...`、`ai ...`、AI/机器人活跃话题内追问 → `WAKE`
   - 表情回复（`reaction_watch`）：主人对机器人卡片贴 `OK`/`DONE` → 快捷审批 `WAKE`；同事在私聊或活跃话题对我方消息贴强信号表情 → `WAKE`；弱情绪表情（`LAUGH`/`HEART` 等）静默留库。
 - **Layer 2（可选 LLM / 多模态门控）**：
   - 支持任意 OpenAI 兼容 `/chat/completions` 接口（如 `gpt-4o-mini`、`gemini-2.5-flash` 等），或支持原生多模态图片/语音/视频/PDF 文档的 `/decisions` 端点，并区分需跟进工作请求与单向知会公告（`fyi_notice`）。
@@ -106,8 +106,8 @@ flowchart LR
 | --- | --- | --- |
 | 实时收消息（全私聊 + 全群 + 话题 + 表情） | ✅ 个人号可见即收，跨租户可用 | ❌ 仅限机器人已入群且需企业审批事件订阅 |
 | 个人号自然回复 + 原生 Markdown 富文本 | ✅ `richtext_md.py` 原生 POST 富文本 | ⚠️ 仅支持机器人身份或受限用户态 |
-| 给主人发带**未读红点**的请示卡片 | ❌ 个人号自发自收无红点提醒 | ✅ `lark-cli --as bot --user-id <owner_open_id>` |
-| 群内 `@Bot` Schema 2.0 彩色交互卡片 | ❌ | ✅ `feishu_reply.py --as auto` 自动切换卡片（失败自动降级 Markdown） |
+| 给主人发带**未读红点**的请示卡片与私聊话题自动跟进 | ❌ 个人号自发自收无红点提醒（普通同事 P2P 话题走 `larkx --root` 自动跟进） | ✅ `lark-cli --as bot`（普通消息 `+messages-send`，P2P 话题内自动解析 `om_*` 走 `+messages-reply --reply-in-thread` 并支持二级降级） |
+| 群内 `@Bot` Schema 2.0 彩色交互卡片 / Digest 分组卡片 | ❌ | ✅ `feishu_reply.py --as auto` 自动切换卡片（支持 `--card-style digest`、失败自动降级 Markdown） |
 
 > **安全铁律**：`LarkAgentX` 必须永远运行在**纯接收模式**（`LARKX_AGENT_BACKEND=none`、`LARKX_MARK_READ=false`，绝不加 `--agent`），只负责把消息同步到本地只读 SQLite `messages.db` 与下载媒体附件；一切决策与发送完全由本框架受控执行。
 

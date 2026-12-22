@@ -2778,9 +2778,10 @@ def _record_ai_sent_id(msg_id: str) -> None:
 
 
 _OWNER_AI_PREFIX_GUARD_RE = re.compile(
-    r"^(?:@(?!ai(?![A-Za-z0-9./_-]))\S+\s+)*@?ai(?![A-Za-z0-9./_-])",
+    r"^(?:\[富文本\]\s*)?(?:@(?!ai(?![A-Za-z0-9./_-]))\S+\s+)*@?ai(?![A-Za-z0-9./_-])",
     re.IGNORECASE,
 )
+_OWNER_BOT_SUMMON_SEP_CLASS = r"[\s，,：:、!！?？~～]"
 DEFAULT_BOT_SENDER_IDS: Set[str] = set()
 DEFAULT_BOT_SENDER_NAMES: Set[str] = set()
 
@@ -2792,7 +2793,16 @@ def _is_owner_summon_for_guard(text: str, bot_names: Optional[Set[str]] = None) 
     if _OWNER_AI_PREFIX_GUARD_RE.search(raw):
         return True
     for nm in (bot_names or set()):
-        if nm and f"@{nm}" in raw:
+        clean_nm = str(nm or "").strip()
+        if not clean_nm:
+            continue
+        if f"@{clean_nm}" in raw:
+            return True
+        if re.search(
+            rf"^(?:\[富文本\]\s*)?(?:@\S+\s+)*{re.escape(clean_nm)}{_OWNER_BOT_SUMMON_SEP_CLASS}+",
+            raw,
+            re.IGNORECASE,
+        ):
             return True
     return False
 

@@ -3,19 +3,27 @@
 
 Programmatically enforces all workspace Feishu reply guardrails so worker threads can reply
 directly without bouncing back through the master inbox thread:
-1. Auto-loads `config.json` (`force_topic_chat_ids`, `dispatch_log_file`).
+1. Auto-loads `config.json` (`default_group_reply_in_thread`, `force_topic_chat_ids`,
+   `no_topic_chat_ids`, `dispatch_log_file`).
 2. Inspects local `messages.db` (read-only) for `--reply-to <msg_id>` to resolve `root_id`,
    `sender_id`, `sender_name`, `chat_type`, `position`, and `scope`:
-   - For `force_topic_chat_ids` or messages already inside a topic:
+   - For ALL group replies by default (`default_group_reply_in_thread=True`, unless explicitly
+     opted out via `no_topic_chat_ids` or `--no-topic`) and for messages already inside a topic:
      * If `root_id` exists and `root_id != reply_to`: sends with `--root <root_id> --at <uid:name>`
        (NEVER passes `--quote <child_msg_id>` which triggers Feishu gateway 502).
-     * If `root_id` is empty: starts a topic on that message via `--root <reply_to> --quote <reply_to>`.
-     * Built-in automatic 502 fallback: retries once with pure `--quote <reply_to>` (no `--root`).
-   - For normal group main-stream messages: passes `--quote <reply_to>` (auto quote + @mention).
-   - For P2P messages: passes `--quote <reply_to>` when `--reply-to` is given.
+     * If `root_id` is empty: starts/replies in a topic on that message via `--root <reply_to> --quote <reply_to>`.
+     * Built-in automatic 502 fallback: retries once in-topic (`--root <root>` without `--quote`)
+       before falling back to pure `--quote <reply_to>`.
+   - For P2P messages:
+     * If the target message is inside a P2P topic (`position == -3` or `scope == 'topic'`, with a
+       non-empty `root_id`/`anchor`, distinct from normal main-stream quote replies whose `position > 0`),
+       and `--no-topic` is NOT set: replies inside the same topic (`--reply-in-thread` via `lark-cli`
+       for Owner Bot DM, or `--root <topic_root>` via `larkx` for personal-account P2P).
+     * For normal non-topic P2P messages (including normal main-stream quote replies) or when `--no-topic`
+       is set: keeps main-stream behavior (`+messages-send` for Owner Bot DM, `--quote` for user P2P).
 3. Auto-enforces rich-text Markdown (`--format rich`) for structured/long messages or when `--title` is set.
 4. Preserves `larkx_watch.py send`'s zero-second `live_chat_guard` (exit code 2 on human live chat).
-5. Atomically appends an audit record to `feishu-dispatch-log.jsonl` (locked via `fcntl.flock`).
+5. Atomically appends an audit record to `dispatch-log.jsonl` (locked via cross-platform `platform_compat.file_lock`).
 """
 
 from __future__ import annotations
@@ -50,6 +58,7 @@ DEFAULT_BOT_CHATS_CACHE = DEFAULT_STATE_DIR / "bot-chats-cache.json"
 DEFAULT_OM_ID_CACHE = DEFAULT_STATE_DIR / "om-id-cache.json"
 BOT_CHATS_CACHE_TTL_SECS = 600
 DEFAULT_OWNER_BOT_DM_CHAT_IDS: Set[str] = set()
+DEFAULT_OWNER_BOT_DM_OC_CHAT_IDS: Dict[str, str] = {}
 DEFAULT_OWNER_OPEN_ID = ""
 DEFAULT_OWNER_BOT_NAME = "AvatarBot"
 
@@ -158,6 +167,28 @@ def _should_force_group_topic(
     return bool(threading_policy.get("default_group_reply_in_thread", True))
 
 
+def _is_p2p_topic_message(msg_meta: Optional[Dict[str, Any]], target_mid: str = "") -> bool:
+    """Return True when a P2P message lives inside a topic/thread rather than the main stream.
+
+    In Feishu's local `messages.db` for P2P chats (`chat_type == 1`):
+    - Normal main-stream message: `position > 0`, `root_id == ''`, `scope == 'chat'`
+    - Normal main-stream quote reply: `position > 0`, `root_id != ''`, `parent_id != ''`, `scope == 'chat'`
+    - Topic/thread reply (started a topic on a message or replied inside a topic):
+      * From Feishu WS push (`LarkAgentX`): `position == -3`, `root_id != ''` (points to the topic root)
+      * From local `larkx_watch.py send --root`: `scope == 'topic'`, `root_id`/`anchor != ''`
+    """
+    if not msg_meta:
+        return False
+    db_root = str(msg_meta.get("root_id") or "").strip()
+    db_anchor = str(msg_meta.get("anchor") or "").strip()
+    db_scope = str(msg_meta.get("scope") or "").strip().lower()
+    db_pos = int(msg_meta.get("position") or 0)
+    topic_root = db_root or db_anchor
+    if not topic_root:
+        return False
+    return bool(db_pos == -3 or db_scope == "topic")
+
+
 def _resolve_threading(
     cfg_data: Dict[str, Any],
     db_path: Path,
@@ -171,6 +202,7 @@ def _resolve_threading(
 ) -> Dict[str, Any]:
     """Compute safe (--root, --quote, --at, chat_name, chat_type, mode_reason)."""
     force_topic_ids = _get_force_topic_chat_ids(cfg_data)
+    bot_info = decision_gate.get_bot_identity(cfg_data)
 
     msg_meta = _lookup_message(db_path, reply_to or explicit_quote or "") if (reply_to or explicit_quote) else None
     chat_type = int((msg_meta or {}).get("chat_type") or 0)
@@ -182,7 +214,11 @@ def _resolve_threading(
         if not chat_name:
             chat_name = cn_db
 
-    is_group = chat_type in (2, 3) or (chat_id in force_topic_ids)
+    is_group = (
+        chat_type in (2, 3)
+        or (chat_id in force_topic_ids)
+        or (chat_id in bot_info["group_oc_chat_ids"])
+    )
     at_list = list(explicit_at or [])
 
     # Respect explicit --root if caller already resolved it, but strip child --quote to prevent 502
@@ -248,7 +284,7 @@ def _resolve_threading(
                 "chat_name": chat_name,
                 "mode": "existing_topic_reply",
             }
-        # Message is in main group stream of a force_topic chat -> create topic on it
+        # Message is in main group stream -> start/reply in a topic on it
         return {
             "root": target_mid,
             "quote": target_mid,
@@ -256,6 +292,20 @@ def _resolve_threading(
             "chat_type": chat_type,
             "chat_name": chat_name,
             "mode": "create_topic_reply",
+        }
+
+    # P2P topic reply: when the user created a topic or replied inside a P2P topic
+    # (`position == -3` or `scope == 'topic'`), reply inside that same topic unless `--no-topic` is set.
+    # Normal P2P quote replies (`position > 0`, `scope == 'chat'`) stay main-stream `--quote` replies.
+    if (not is_group) and (not no_topic) and _is_p2p_topic_message(msg_meta, target_mid):
+        topic_root = db_root or db_anchor
+        return {
+            "root": topic_root,
+            "quote": topic_root if topic_root == target_mid else None,
+            "at": at_list,
+            "chat_type": chat_type,
+            "chat_name": chat_name,
+            "mode": "p2p_topic_reply",
         }
 
     # Normal group main stream or P2P -> pure --quote (larkx_watch auto-adds @mention in groups)
@@ -369,12 +419,21 @@ def _resolve_owner_bot_dm(cfg_data: Dict[str, Any], chat_id: str) -> Optional[Di
     cid = str(chat_id or "").strip()
     dm_cfg = cfg_data.get("owner_bot_dm") if isinstance(cfg_data, dict) else None
     dm_chat_ids: Set[str] = set(DEFAULT_OWNER_BOT_DM_CHAT_IDS)
+    oc_chat_map: Dict[str, str] = dict(DEFAULT_OWNER_BOT_DM_OC_CHAT_IDS)
     owner_open_id = DEFAULT_OWNER_OPEN_ID
     bot_name = DEFAULT_OWNER_BOT_NAME
+    default_oc_chat_id = ""
     if isinstance(dm_cfg, dict):
         for x in (dm_cfg.get("chat_ids") or []):
             if str(x).strip():
                 dm_chat_ids.add(str(x).strip())
+        if str(dm_cfg.get("oc_chat_id") or "").strip():
+            default_oc_chat_id = str(dm_cfg["oc_chat_id"]).strip()
+        if isinstance(dm_cfg.get("oc_chat_ids"), dict):
+            for k, v in dm_cfg["oc_chat_ids"].items():
+                ks, vs = str(k or "").strip(), str(v or "").strip()
+                if ks and vs:
+                    oc_chat_map[ks] = vs
         if str(dm_cfg.get("owner_open_id") or "").strip():
             owner_open_id = str(dm_cfg["owner_open_id"]).strip()
         if str(dm_cfg.get("bot_name") or "").strip():
@@ -385,7 +444,13 @@ def _resolve_owner_bot_dm(cfg_data: Dict[str, Any], chat_id: str) -> Optional[Di
                 owner_open_id = str(br["owner_open_id"]).strip()
                 break
     if cid in dm_chat_ids and owner_open_id:
-        return {"chat_id": cid, "owner_open_id": owner_open_id, "bot_name": bot_name}
+        oc_cid = oc_chat_map.get(cid) or default_oc_chat_id
+        return {
+            "chat_id": cid,
+            "oc_chat_id": oc_cid,
+            "owner_open_id": owner_open_id,
+            "bot_name": bot_name,
+        }
     return None
 
 
@@ -405,6 +470,8 @@ def _convert_card_mentions(prose: str) -> str:
     parts = []
     cursor = 0
     for match in _CARD_BACKTICKS_RE.finditer(prose):
+        if not match.group("ticks"):
+            continue
         parts.append(_CARD_AT_USER_ID_RE.sub(r"<at id=\1></at>", prose[cursor:match.start()]))
         parts.append(match.group(0))
         cursor = match.end()
@@ -563,10 +630,66 @@ def _build_card_action_row(
     }
 
 
+_DIGEST_SECTION_RE = re.compile(r"^\s*#{2,3}\s+(.+?)\s*$")
+
+
+def _split_digest_sections(card_md: str) -> Tuple[str, List[Tuple[str, str]]]:
+    """Split markdown into (intro_text, [(section_heading, section_body), ...])."""
+    intro_lines: List[str] = []
+    sections: List[Tuple[str, List[str]]] = []
+    in_fence = False
+    for line in (card_md or "").splitlines():
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            in_fence = not in_fence
+        if not in_fence:
+            m = _DIGEST_SECTION_RE.match(line)
+            if m:
+                sections.append((m.group(1).strip(), []))
+                continue
+        if sections:
+            sections[-1][1].append(line)
+        else:
+            intro_lines.append(line)
+    intro = "\n".join(intro_lines).strip()
+    cleaned_sections = [
+        (heading, "\n".join(body_lines).strip())
+        for heading, body_lines in sections
+        if "\n".join(body_lines).strip()
+    ]
+    return intro, cleaned_sections
+
+
+def _build_digest_column_block(content: str) -> Dict[str, Any]:
+    return {
+        "tag": "column_set",
+        "background_style": "grey",
+        "horizontal_spacing": "small",
+        "margin": "0px 0px 4px 0px",
+        "columns": [
+            {
+                "tag": "column",
+                "width": "weighted",
+                "weight": 1,
+                "vertical_spacing": "8px",
+                "padding": "12px 14px",
+                "elements": [
+                    {
+                        "tag": "markdown",
+                        "content": content,
+                    }
+                ],
+            }
+        ],
+    }
+
+
 def _build_bot_card_json(
     text: str,
     title: Optional[str],
     *,
+    card_style: str = "default",
+    card_footer: str = "",
     decision_id: Optional[str] = None,
     decision_options: Optional[List[str]] = None,
     allow_custom_reply: bool = True,
@@ -577,21 +700,84 @@ def _build_bot_card_json(
     chat_id: str = "",
 ) -> str:
     card_md = richtext_md.normalize_fenced_code_blocks(text or "", _convert_card_mentions)
-    elements: List[Dict[str, Any]] = []
+    clean_title = (title or "").strip()
     progress_md = _build_progress_banner(progress_stage, progress_steps)
+    action_row = _build_card_action_row(
+        _parse_card_actions(actions_raw),
+        source_thread=source_thread,
+        chat_id=chat_id,
+    )
+
+    if card_style == "digest":
+        digest_elements: List[Dict[str, Any]] = []
+        if clean_title:
+            digest_elements.append(
+                {
+                    "tag": "markdown",
+                    "content": f"<font color='blue'>✦</font> **{clean_title}**",
+                    "text_size": "heading",
+                }
+            )
+        if progress_md:
+            digest_elements.append({"tag": "markdown", "content": progress_md, "text_size": "notation"})
+        intro, sections = _split_digest_sections(card_md)
+        if intro:
+            if sections:
+                digest_elements.append(
+                    {
+                        "tag": "markdown",
+                        "content": intro,
+                        "text_size": "normal",
+                    }
+                )
+            else:
+                digest_elements.append(_build_digest_column_block(intro))
+        for heading, body in sections:
+            digest_elements.append(
+                {
+                    "tag": "markdown",
+                    "content": f"<font color='grey'>{heading}</font>",
+                    "text_size": "notation",
+                    "margin": "6px 0px 0px 0px",
+                }
+            )
+            digest_elements.append(_build_digest_column_block(body))
+        if action_row is not None:
+            digest_elements.append(action_row)
+        clean_footer = (card_footer or "").strip()
+        if clean_footer:
+            digest_elements.append(
+                {
+                    "tag": "markdown",
+                    "content": f"<font color='grey'>{clean_footer}</font>",
+                    "text_size": "notation",
+                    "margin": "4px 0px 0px 0px",
+                }
+            )
+        digest_card: Dict[str, Any] = {
+            "schema": "2.0",
+            "config": {
+                "wide_screen_mode": True,
+                "update_multi": True,
+            },
+            "body": {
+                "direction": "vertical",
+                "vertical_spacing": "10px",
+                "padding": "16px 16px 14px 16px",
+                "elements": digest_elements,
+            },
+        }
+        return json.dumps(digest_card, ensure_ascii=False)
+
+    elements: List[Dict[str, Any]] = []
     if progress_md:
-        elements.append({"tag": "markdown", "content": progress_md})
+        elements.append({"tag": "markdown", "content": progress_md, "text_size": "notation"})
         elements.append({"tag": "hr"})
     elements.append(
         {
             "tag": "markdown",
             "content": card_md,
         }
-    )
-    action_row = _build_card_action_row(
-        _parse_card_actions(actions_raw),
-        source_thread=source_thread,
-        chat_id=chat_id,
     )
     if action_row is not None:
         elements.append({"tag": "hr"})
@@ -722,6 +908,16 @@ def _build_bot_card_json(
                 }
             )
 
+    clean_footer = (card_footer or "").strip()
+    if clean_footer:
+        elements.append(
+            {
+                "tag": "markdown",
+                "content": f"<font color='grey'>{clean_footer}</font>",
+                "text_size": "notation",
+            }
+        )
+
     card: Dict[str, Any] = {
         "schema": "2.0",
         "config": {
@@ -732,7 +928,6 @@ def _build_bot_card_json(
             "elements": elements,
         },
     }
-    clean_title = (title or "").strip()
     if clean_title:
         card["header"] = {
             "title": {
@@ -752,6 +947,8 @@ def _should_use_bot_card(
     is_group: bool = False,
     default_group_card: bool = True,
 ) -> bool:
+    if getattr(args, "card_style", "default") == "digest":
+        return True
     if getattr(args, "decision_id", None) or getattr(args, "decision_options", None):
         return True
     if str(getattr(args, "progress_stage", "") or "").strip() or str(getattr(args, "actions", "") or "").strip():
@@ -782,6 +979,8 @@ def _patch_bot_card(
     card_json = _build_bot_card_json(
         text,
         title,
+        card_style=getattr(args, "card_style", "default"),
+        card_footer=getattr(args, "card_footer", ""),
         decision_id=getattr(args, "decision_id", None),
         decision_options=_parse_decision_options(getattr(args, "decision_options", None)),
         allow_custom_reply=not bool(getattr(args, "no_custom_reply", False)),
@@ -859,21 +1058,119 @@ def _patch_bot_card(
     return 0
 
 
+def _resolve_owner_bot_dm_topic_root(
+    args: argparse.Namespace,
+    db_path: Optional[Path],
+) -> str:
+    """Resolve the topic root message ID for an Owner Bot DM reply, or '' if main-stream."""
+    if bool(getattr(args, "no_topic", False)):
+        return ""
+    explicit_root = str(getattr(args, "root", None) or "").strip()
+    if explicit_root:
+        return explicit_root
+    target_mid = str(getattr(args, "reply_to", None) or getattr(args, "quote", None) or "").strip()
+    if not target_mid or db_path is None:
+        return ""
+    msg_meta = _lookup_message(db_path, target_mid)
+    if _is_p2p_topic_message(msg_meta, target_mid):
+        return str((msg_meta or {}).get("root_id") or (msg_meta or {}).get("anchor") or "").strip()
+    return ""
+
+
 def _send_owner_bot_dm(
     bot_dm: Dict[str, str],
     text: str,
     title: Optional[str],
     args: argparse.Namespace,
     cfg_data: Dict[str, Any],
+    *,
+    db_path: Optional[Path] = None,
+    om_cache_path: Path = DEFAULT_OM_ID_CACHE,
 ) -> int:
-    """Deliver a real Feishu bot DM to the owner via `lark-cli im +messages-send --as bot`."""
+    """Deliver a real Feishu bot DM to the owner via `lark-cli --as bot`.
+
+    When replying to a P2P topic message (`position == -3` or `scope == 'topic'`) or when
+    `--root` is specified (and `--no-topic` is NOT set), automatically resolves the topic root's
+    `om_*` message ID and sends via `lark-cli im +messages-reply --as bot --reply-in-thread`
+    so the reply lands inside the same topic. Normal messages, normal main-stream quote replies,
+    and `--no-topic` sends continue to use `+messages-send --as bot --user-id`.
+    """
     use_card = _should_use_bot_card(text, title, args, is_group=False)
     lark_cli = _find_lark_cli()
+
+    has_thread_hint = bool(
+        not bool(getattr(args, "no_topic", False))
+        and (
+            str(getattr(args, "root", None) or "").strip()
+            or str(getattr(args, "reply_to", None) or "").strip()
+            or str(getattr(args, "quote", None) or "").strip()
+        )
+    )
+    eff_db_path = db_path
+    if has_thread_hint and eff_db_path is None:
+        try:
+            eff_db_path = larkx_watch.EnvConfig().db_path
+        except Exception:
+            eff_db_path = None
+
+    topic_root = _resolve_owner_bot_dm_topic_root(args, eff_db_path) if has_thread_hint else ""
+    oc_chat_id = str(bot_dm.get("oc_chat_id") or "").strip()
+    om_reply_id = ""
+    if topic_root:
+        if topic_root.startswith("om_"):
+            om_reply_id = topic_root
+        elif oc_chat_id and eff_db_path is not None:
+            om_reply_id = _resolve_om_message_id(
+                eff_db_path, oc_chat_id, topic_root, cache_path=om_cache_path
+            )
+        if not om_reply_id:
+            print(
+                f"WARN feishu_reply: could not resolve om_message_id for P2P topic root {topic_root} "
+                f"in owner_bot_dm ({oc_chat_id or bot_dm['chat_id']}); falling back to normal bot DM send",
+                file=sys.stderr,
+            )
+
+    reply_in_thread = bool(om_reply_id)
+    if reply_in_thread:
+        base_cmd = [
+            lark_cli,
+            "im",
+            "+messages-reply",
+            "--as",
+            "bot",
+            "--message-id",
+            om_reply_id,
+            "--reply-in-thread",
+        ]
+        mode_name = "owner_bot_dm_topic_reply"
+    else:
+        base_cmd = [
+            lark_cli,
+            "im",
+            "+messages-send",
+            "--as",
+            "bot",
+            "--user-id",
+            bot_dm["owner_open_id"],
+        ]
+        mode_name = "owner_bot_dm"
+
+    send_base_cmd = [
+        lark_cli,
+        "im",
+        "+messages-send",
+        "--as",
+        "bot",
+        "--user-id",
+        bot_dm["owner_open_id"],
+    ]
 
     if use_card:
         payload = _build_bot_card_json(
             text,
             title,
+            card_style=getattr(args, "card_style", "default"),
+            card_footer=getattr(args, "card_footer", ""),
             decision_id=getattr(args, "decision_id", None),
             decision_options=_parse_decision_options(getattr(args, "decision_options", None)),
             allow_custom_reply=not bool(getattr(args, "no_custom_reply", False)),
@@ -884,58 +1181,33 @@ def _send_owner_bot_dm(
             chat_id=str(getattr(args, "chat_id", "") or ""),
         )
         fmt_name = "bot_card"
-        cmd = [
-            lark_cli,
-            "im",
-            "+messages-send",
-            "--as",
-            "bot",
-            "--user-id",
-            bot_dm["owner_open_id"],
-            "--msg-type",
-            "interactive",
-            "--content",
-            "-",
-            "--format",
-            "json",
-        ]
+        cmd = [*base_cmd, "--msg-type", "interactive", "--content", "-", "--format", "json"]
     else:
-        payload = text
+        payload = text if args.format == "plain" else richtext_md.normalize_fenced_code_blocks(text)
         if title and title.strip() and not payload.lstrip().startswith("#"):
             payload = f"### {title.strip()}\n\n{payload}"
         fmt_name = "bot_markdown"
-        cmd = [
-            lark_cli,
-            "im",
-            "+messages-send",
-            "--as",
-            "bot",
-            "--user-id",
-            bot_dm["owner_open_id"],
-            "--markdown",
-            "-",
-            "--format",
-            "json",
-        ]
+        cmd = [*base_cmd, "--markdown", "-", "--format", "json"]
 
     if not args.execute:
-        print(
-            json.dumps(
-                {
-                    "ok": True,
-                    "dry_run": True,
-                    "mode": "owner_bot_dm",
-                    "format": fmt_name,
-                    "chat_id": bot_dm["chat_id"],
-                    "chat_name": bot_dm["bot_name"],
-                    "owner_open_id": bot_dm["owner_open_id"],
-                    "cmd": cmd,
-                    "preview": payload[:400],
-                },
-                ensure_ascii=False,
-                indent=2,
-            )
-        )
+        dry_out: Dict[str, Any] = {
+            "ok": True,
+            "dry_run": True,
+            "mode": mode_name,
+            "format": fmt_name,
+            "chat_id": bot_dm["chat_id"],
+            "chat_name": bot_dm["bot_name"],
+            "owner_open_id": bot_dm["owner_open_id"],
+            "cmd": cmd,
+            "preview": payload[:400],
+        }
+        if reply_in_thread:
+            dry_out["reply_in_thread"] = True
+            dry_out["root_id"] = topic_root
+            dry_out["om_reply_to"] = om_reply_id
+            if oc_chat_id:
+                dry_out["oc_chat_id"] = oc_chat_id
+        print(json.dumps(dry_out, ensure_ascii=False, indent=2))
         return 0
 
     proc = subprocess.run(
@@ -949,24 +1221,12 @@ def _send_owner_bot_dm(
         timeout=40,
         **platform_compat.subprocess_hidden_kwargs(),
     )
-    # Fallback to --markdown if interactive card fails (e.g. unsupported syntax or size limit)
+    # Fallback 1: if interactive card fails, retry with --markdown (staying inside the topic if applicable)
     if proc.returncode != 0 and use_card:
-        fb_md = text
+        fb_md = richtext_md.normalize_fenced_code_blocks(text)
         if title and title.strip() and not fb_md.lstrip().startswith("#"):
             fb_md = f"### {title.strip()}\n\n{fb_md}"
-        fb_cmd = [
-            lark_cli,
-            "im",
-            "+messages-send",
-            "--as",
-            "bot",
-            "--user-id",
-            bot_dm["owner_open_id"],
-            "--markdown",
-            "-",
-            "--format",
-            "json",
-        ]
+        fb_cmd = [*base_cmd, "--markdown", "-", "--format", "json"]
         proc = subprocess.run(
             fb_cmd,
             input=fb_md,
@@ -979,6 +1239,58 @@ def _send_owner_bot_dm(
             **platform_compat.subprocess_hidden_kwargs(),
         )
         fmt_name = "bot_markdown_fallback"
+
+    # Fallback 2: if in-thread reply itself failed (e.g. deleted root message), fall back to main DM stream
+    if proc.returncode != 0 and reply_in_thread:
+        print(
+            f"WARN feishu_reply: owner_bot_dm in-thread reply to {om_reply_id} failed "
+            f"(rc={proc.returncode}); falling back to main DM stream",
+            file=sys.stderr,
+        )
+        if use_card:
+            fb_send_cmd = [*send_base_cmd, "--msg-type", "interactive", "--content", "-", "--format", "json"]
+            proc = subprocess.run(
+                fb_send_cmd,
+                input=payload,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=platform_compat.utf8_env(),
+                timeout=40,
+                **platform_compat.subprocess_hidden_kwargs(),
+            )
+            fmt_name = "bot_card"
+            if proc.returncode != 0:
+                fb_md = richtext_md.normalize_fenced_code_blocks(text)
+                if title and title.strip() and not fb_md.lstrip().startswith("#"):
+                    fb_md = f"### {title.strip()}\n\n{fb_md}"
+                proc = subprocess.run(
+                    [*send_base_cmd, "--markdown", "-", "--format", "json"],
+                    input=fb_md,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    env=platform_compat.utf8_env(),
+                    timeout=40,
+                    **platform_compat.subprocess_hidden_kwargs(),
+                )
+                fmt_name = "bot_markdown_fallback"
+        else:
+            proc = subprocess.run(
+                [*send_base_cmd, "--markdown", "-", "--format", "json"],
+                input=payload,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=platform_compat.utf8_env(),
+                timeout=40,
+                **platform_compat.subprocess_hidden_kwargs(),
+            )
+        mode_name = "owner_bot_dm+topic_fallback"
+        reply_in_thread = False
 
     raw_out = (proc.stdout or "").strip()
     raw_err = (proc.stderr or "").strip()
@@ -998,40 +1310,44 @@ def _send_owner_bot_dm(
     except Exception:
         pass
 
-    print(
-        json.dumps(
-            {
-                "ok": True,
-                "mode": "owner_bot_dm",
-                "format": fmt_name,
-                "chat_id": bot_dm["chat_id"],
-                "chat_name": bot_dm["bot_name"],
-                "owner_open_id": bot_dm["owner_open_id"],
-                "msg_id": sent_msg_id,
-            },
-            ensure_ascii=False,
-        )
-    )
+    live_out: Dict[str, Any] = {
+        "ok": True,
+        "mode": mode_name,
+        "format": fmt_name,
+        "chat_id": bot_dm["chat_id"],
+        "chat_name": bot_dm["bot_name"],
+        "owner_open_id": bot_dm["owner_open_id"],
+        "msg_id": sent_msg_id,
+    }
+    if reply_in_thread:
+        live_out["reply_in_thread"] = True
+        live_out["root_id"] = topic_root
+        live_out["om_reply_to"] = om_reply_id
+        if oc_chat_id:
+            live_out["oc_chat_id"] = oc_chat_id
+    print(json.dumps(live_out, ensure_ascii=False))
     if not args.no_log:
         pmo_cfg = cfg_data.get("pmo_collaboration") or {}
         log_path = Path(str(pmo_cfg.get("dispatch_log_file") or DEFAULT_DISPATCH_LOG)).expanduser()
         summary = (args.summary or args.title or text.replace("\n", " "))[:120]
-        _append_dispatch_log(
-            log_path,
-            {
-                "ts": datetime.now().isoformat(timespec="seconds"),
-                "action": args.kind,
-                "chat_id": bot_dm["chat_id"],
-                "chat_name": bot_dm["bot_name"],
-                "reply_to": str(args.reply_to or args.quote or ""),
-                "root_id": "",
-                "sent_msg_id": sent_msg_id,
-                "mode": "owner_bot_dm",
-                "format": fmt_name,
-                "source_thread": args.source_thread,
-                "summary": summary,
-            },
-        )
+        log_rec: Dict[str, Any] = {
+            "ts": datetime.now().isoformat(timespec="seconds"),
+            "action": args.kind,
+            "chat_id": bot_dm["chat_id"],
+            "chat_name": bot_dm["bot_name"],
+            "reply_to": str(args.reply_to or args.quote or ""),
+            "root_id": topic_root if reply_in_thread else "",
+            "sent_msg_id": sent_msg_id,
+            "mode": mode_name,
+            "format": fmt_name,
+            "source_thread": args.source_thread,
+            "summary": summary,
+        }
+        if reply_in_thread:
+            log_rec["om_reply_to"] = om_reply_id
+            if oc_chat_id:
+                log_rec["oc_chat_id"] = oc_chat_id
+        _append_dispatch_log(log_path, log_rec)
     return 0
 
 
@@ -1449,6 +1765,8 @@ def _send_group_bot_reply(
         payload = _build_bot_card_json(
             text,
             title,
+            card_style=getattr(args, "card_style", "default"),
+            card_footer=getattr(args, "card_footer", ""),
             decision_id=getattr(args, "decision_id", None),
             decision_options=_parse_decision_options(getattr(args, "decision_options", None)),
             allow_custom_reply=not bool(getattr(args, "no_custom_reply", False)),
@@ -1465,7 +1783,7 @@ def _send_group_bot_reply(
         fmt_name = "bot_text"
         cmd = [*base_cmd, "--text", "-", "--format", "json"]
     else:
-        payload = text
+        payload = richtext_md.normalize_fenced_code_blocks(text)
         if title and title.strip() and not payload.lstrip().startswith("#"):
             payload = f"### {title.strip()}\n\n{payload}"
         fmt_name = "bot_markdown"
@@ -1509,7 +1827,7 @@ def _send_group_bot_reply(
         **platform_compat.subprocess_hidden_kwargs(),
     )
     if proc.returncode != 0 and use_card:
-        fb_md = text
+        fb_md = richtext_md.normalize_fenced_code_blocks(text)
         if title and title.strip() and not fb_md.lstrip().startswith("#"):
             fb_md = f"### {title.strip()}\n\n{fb_md}"
         fb_cmd = [*base_cmd, "--markdown", "-", "--format", "json"]
@@ -1609,6 +1927,8 @@ def main() -> int:
     parser.add_argument("--progress-steps", default="", help="Optional comma-separated custom progress stages")
     parser.add_argument("--actions", default="", help="Optional interactive action buttons (e.g. '批准=approve|primary,取消=cancel|danger')")
     parser.add_argument("--update-message-id", default="", help="In-place patch an existing bot interactive card message_id (om_*)")
+    parser.add_argument("--card-style", choices=["default", "digest"], default="default", help="Bot card layout style: default (colored header) or digest (headerless grouped grey panels)")
+    parser.add_argument("--card-footer", default="", help="Optional grey footer note for bot cards")
     parser.add_argument("--format", choices=["auto", "rich", "plain"], default="auto")
     parser.add_argument("--text", default=None, help="Inline reply text")
     parser.add_argument("--text-file", default=None, help="Path to UTF-8 file containing reply text")
@@ -1620,7 +1940,7 @@ def main() -> int:
     parser.add_argument("--summary", default="", help="Short summary for dispatch log")
     parser.add_argument("--kind", default="direct_reply", help="Audit log action kind (e.g. direct_reply, instant_ack)")
     parser.add_argument("--config", default=str(DEFAULT_CONFIG_PATH))
-    parser.add_argument("--no-topic", action="store_true", help="Disable default group topic threading for this reply")
+    parser.add_argument("--no-topic", action="store_true", help="Opt out of automatic in-topic reply (both group default and P2P topic follow) for this call")
     parser.add_argument("--no-log", action="store_true", help="Skip appending to feishu-dispatch-log.jsonl")
     parser.add_argument("--execute", action="store_true", help="Actually send message (without this, runs dry-run)")
     args = parser.parse_args()
@@ -1713,7 +2033,9 @@ def main() -> int:
     )
     used_fallback = False
 
-    # Automatic 502 fallback when topic --root send fails on Feishu gateway
+    # Automatic 502 fallback when topic --root send fails on Feishu gateway:
+    # First retry in-topic without --quote (prevents leaking to main group chat); only fall back
+    # to pure main-stream --quote if in-topic retry also fails.
     combined_err = f"{proc.stdout}\n{proc.stderr}"
     if (
         args.execute
@@ -1722,34 +2044,71 @@ def main() -> int:
         and resolved["root"]
         and "502" in combined_err
     ):
-        fallback_quote = args.reply_to or args.quote or resolved["root"]
-        fb_cmd = _build_send_cmd(
-            chat_id=str(args.chat_id),
-            root=None,
-            quote=fallback_quote,
-            at_list=resolved["at"],
-            fmt=fmt,
-            title=args.title,
-            force_after_owner=args.force_after_owner,
-            live_guard_secs=int(args.live_guard_secs or 0),
-            execute=True,
-            no_auto_at=args.no_auto_at,
-            guard_reply_to=args.reply_to or fallback_quote,
-            only_block_after_message=lcg_policy["only_block_after_message"],
-            guard_after_ts=args.after_ts,
-        )
-        proc = subprocess.run(
-            fb_cmd,
-            input=text,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            env=platform_compat.utf8_env(),
-            timeout=40,
-            **platform_compat.subprocess_hidden_kwargs(),
-        )
-        used_fallback = True
+        retry_at = list(resolved["at"])
+        if resolved["quote"] and not retry_at:
+            meta_fb = _lookup_message(env_cfg.db_path, str(args.reply_to or resolved["quote"]))
+            if meta_fb:
+                sid_fb = str(meta_fb.get("sender_id") or "").strip()
+                sname_fb = str(meta_fb.get("sender_name") or "").strip()
+                if sid_fb and sid_fb != my_uid:
+                    retry_at.append(f"{sid_fb}:{sname_fb}" if sname_fb else sid_fb)
+        if resolved["quote"]:
+            in_topic_cmd = _build_send_cmd(
+                chat_id=str(args.chat_id),
+                root=resolved["root"],
+                quote=None,
+                at_list=retry_at,
+                fmt=fmt,
+                title=args.title,
+                force_after_owner=args.force_after_owner,
+                live_guard_secs=int(args.live_guard_secs or 0),
+                execute=True,
+                no_auto_at=args.no_auto_at,
+                guard_reply_to=args.reply_to or resolved["quote"],
+                only_block_after_message=lcg_policy["only_block_after_message"],
+                guard_after_ts=args.after_ts,
+            )
+            proc = subprocess.run(
+                in_topic_cmd,
+                input=text,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=platform_compat.utf8_env(),
+                timeout=40,
+                **platform_compat.subprocess_hidden_kwargs(),
+            )
+            used_fallback = True
+        if proc.returncode != 0 and proc.returncode != 2:
+            fallback_quote = args.reply_to or args.quote or resolved["root"]
+            fb_cmd = _build_send_cmd(
+                chat_id=str(args.chat_id),
+                root=None,
+                quote=fallback_quote,
+                at_list=resolved["at"],
+                fmt=fmt,
+                title=args.title,
+                force_after_owner=args.force_after_owner,
+                live_guard_secs=int(args.live_guard_secs or 0),
+                execute=True,
+                no_auto_at=args.no_auto_at,
+                guard_reply_to=args.reply_to or fallback_quote,
+                only_block_after_message=lcg_policy["only_block_after_message"],
+                guard_after_ts=args.after_ts,
+            )
+            proc = subprocess.run(
+                fb_cmd,
+                input=text,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=platform_compat.utf8_env(),
+                timeout=40,
+                **platform_compat.subprocess_hidden_kwargs(),
+            )
+            used_fallback = True
 
     if proc.stdout.strip():
         print(proc.stdout.strip())

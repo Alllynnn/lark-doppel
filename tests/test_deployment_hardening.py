@@ -1240,7 +1240,7 @@ class TestDeploymentHardening(unittest.TestCase):
 
             def fake_subproc_run(cmd, **kwargs):
                 called_cmds.append(list(cmd))
-                if len(called_cmds) == 1:
+                if len(called_cmds) <= 2:
                     return mock.Mock(returncode=1, stdout="", stderr="HTTP 502 Bad Gateway")
                 return mock.Mock(returncode=0, stdout='{"ok": true, "msg_id": "m_sent_fb"}\n', stderr="")
 
@@ -1271,20 +1271,29 @@ class TestDeploymentHardening(unittest.TestCase):
                 rc = feishu_reply.main()
 
             self.assertEqual(rc, 0)
-            self.assertEqual(len(called_cmds), 2)
-            # First call used topic --root and failed with 502
+            self.assertEqual(len(called_cmds), 3)
+            # First call used topic --root + --quote and failed with 502
             self.assertIn("--root", called_cmds[0])
+            self.assertIn("--quote", called_cmds[0])
             self.assertIn("--guard-after-ts", called_cmds[0])
             self.assertEqual(
                 called_cmds[0][called_cmds[0].index("--guard-after-ts") + 1],
                 str(after_ts_float),
             )
-            # Second call is the 502 fallback (no --root, pure --quote) and MUST preserve exact float --guard-after-ts
-            self.assertNotIn("--root", called_cmds[1])
-            self.assertIn("--quote", called_cmds[1])
+            # Second call is the in-topic 502 retry (--root without --quote) and MUST preserve exact float --guard-after-ts
+            self.assertIn("--root", called_cmds[1])
+            self.assertNotIn("--quote", called_cmds[1])
             self.assertIn("--guard-after-ts", called_cmds[1])
             self.assertEqual(
                 called_cmds[1][called_cmds[1].index("--guard-after-ts") + 1],
+                str(after_ts_float),
+            )
+            # Third call is the main-stream 502 fallback (no --root, pure --quote) and MUST preserve exact float --guard-after-ts
+            self.assertNotIn("--root", called_cmds[2])
+            self.assertIn("--quote", called_cmds[2])
+            self.assertIn("--guard-after-ts", called_cmds[2])
+            self.assertEqual(
+                called_cmds[2][called_cmds[2].index("--guard-after-ts") + 1],
                 str(after_ts_float),
             )
 

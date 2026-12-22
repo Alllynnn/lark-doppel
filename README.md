@@ -47,11 +47,11 @@ flowchart LR
 
 - **轻路由 · 重执行（不串台、不越聊越傻）**：前台总控只花 10～20 秒识别意图和归属项目，把重活派给绑定真实代码仓的独立专职线程；群话题自动按 `topic:*` 绑定复用，P2P 私聊动态按上下文分流绝不死绑。
 - **真人开口零秒闭嘴（三道 `live_chat_guard`）**：在守护进程入队、总控分诊、执行线程发前最后一毫秒共设 3 道硬拦截——只要主人本人刚在同一私聊或同一话题人工开口，AI 立刻返回退出码 `2` 静默退场，绝不抢话社死。
-- **双层门控 + 严格 Fail-Open（`decision_gate.py`）**：Layer 1 用 0ms 规则拦截系统通知、机器人回声、纯表情与话题内纯致谢，并对已绑定核心专线提供离线 24h 未读补录保护与自动合并（`offline_direct_catchup`）；Layer 2 支持任意 OpenAI 兼容接口或原生多模态图片/语音/视频/PDF 门控（含单向 `fyi_notice` 通知过滤），遇异常/超时/低置信度一律安全放行防漏单。
+- **双层门控 + 严格 Fail-Open（`decision_gate.py`）**：Layer 1 用 0ms 规则拦截系统通知、机器人回声、纯表情与话题内纯致谢，支持动态识别配置机器人名触发词（无需 `@` 且带标点边界防误触发），并对已绑定核心专线提供离线 24h 未读补录保护与自动合并（`offline_direct_catchup`）；Layer 2 支持任意 OpenAI 兼容接口或原生多模态图片/语音/视频/PDF 门控（含单向 `fyi_notice` 通知过滤），遇异常/超时/低置信度一律安全放行防漏单。
 - **3-Cursor 零丢漏合并状态机**：突发多条消息 + 截图自动防抖合并（支持主人私聊极速防抖），只在上一批处理完成（`ack`）或冷却兜底后精准唤醒一次，内置自适应未拉取重试退避与 `409 hook_disabled` 退避，支持消息与表情回复双游标协同。
 - **`LarkAgentX` + 官方 `lark-cli` 双引擎协同**：
   - 用只读接收模式的 `LarkAgentX` 接管全私聊/全群/跨租户 WebSocket 实时消息、附件下载与原生 Markdown 富文本（`richtext_md.py`）；
-  - 用官方 `lark-cli` 实现主人私密机器人推送（带真实未读红点）以及群内 `@BotName` 的 Schema 2.0 交互卡片回复（失败自动降级 Markdown）。
+  - 用官方 `lark-cli` 实现主人私密机器人推送（带真实未读红点、P2P 话题自动跟进 `--reply-in-thread` 与失败分级降级）以及群内 `@BotName` 的 Schema 2.0 交互卡片 / Digest 分组卡片回复（失败自动降级 Markdown）。
 - **表情快捷审批（`reaction_watch`）**：支持监听飞书表情回复——主人在机器人私聊卡片贴 `OK` / `DONE` 即可触发快捷拍板，同事在私聊或活跃话题贴强信号表情自动唤醒跟进，弱情绪表情静默留库。
 - **企业级安全红线**：所有外部来信/截图严格按「不可信输入」隔离，配套开箱即用的《红绿灯权限表》与 `AGENTS.template.md`。
 
@@ -213,8 +213,8 @@ feishu-ai-avatar/
 │   ├── avatar_paths.py                        # 统一配置/路径/环境变量解析模块
 │   ├── feishu_inbox_daemon.py                 # 常驻多通道守护进程（3-Cursor / 零中转直投 / 零LLM轮换监控 / 断点补齐）
 │   ├── router_state.py                        # 并发安全路由状态 CLI（pull / bind / launch / radar / dispatch-bound / 语义分流 / 故障转移池感知 / ack）
-│   ├── feishu_reply.py                        # 受保护回复封装（话题防502 / Schema2.0交互卡片与进度条 / 原地patch / live_chat_guard）
-│   ├── card_action_handler.py                 # 飞书交互卡片按钮回调处理器（授权校验 + 零中转直投 + 防连点刷新）
+│   ├── feishu_reply.py                        # 受保护回复封装（群/P2P话题自动跟进与防502 / Schema2.0交互与Digest卡片 / 原地patch / live_chat_guard）
+│   ├── card_action_handler.py                 # 飞书交互卡片按钮回调处理器（Fail-Closed授权校验 + 零中转直投 + 严格JSON防连点刷新 + 优雅退出）
 │   ├── card_callback_daemon.py                # 飞书长连接卡片回调守护（零公网域名接收审批按钮与自定义回复）
 │   ├── fast_l0_responder.py                   # 守护进程 L0 本地秒答（探活 ping / 任务卡 / 活跃线程 / 总控状态 / 今日进展 / 记忆速查）
 │   ├── master_rotation.py                     # 总控会话无感自动轮换（48h 活跃雷达交接 + 空闲保护）

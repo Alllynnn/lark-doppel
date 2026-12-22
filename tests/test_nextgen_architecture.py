@@ -8,9 +8,14 @@
 
 from __future__ import annotations
 
+import io
 import json
+import os
+import signal
+import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -599,6 +604,356 @@ class TestNextGenArchitecture(unittest.TestCase):
         ):
             self.assertTrue(router_state._remove_auto_topic_binding("topic:c1:r1", bindings_path=bp))
             self.assertEqual(json.loads(bp.read_text(encoding="utf-8"))["bindings"], {})
+
+    def test_card_action_operator_id_schema_and_fail_closed(self) -> None:
+        cfg = {
+            "master_thread_id": "mcp:master",
+            "owner_bot_dm": {"owner_open_id": "ou_owner_ok"},
+        }
+        sent: list = []
+        updated: list = []
+
+        def _fake_send(tid: str, body: str):
+            sent.append((tid, body))
+            return True, {"runId": "run:schema-1"}, ""
+
+        def _fake_upd(tok: str, mid: str, txt: str, title: str):
+            updated.append((tok, mid, txt, title))
+            return True, "mock_patch"
+
+        # 1) Real `lark-cli event schema card.action.trigger` payload with top-level `operator_id`
+        ev_real_ok = {
+            "type": "card.action.trigger",
+            "event_id": "ev-schema-ok-1",
+            "operator_id": "ou_owner_ok",
+            "message_id": "om_card_schema_1",
+            "chat_id": "1000000000000000001",
+            "token": "tok_schema_1",
+            "action_tag": "button",
+            "action_name": "approve",
+            "action_value": json.dumps(
+                {
+                    "action": "approve",
+                    "label": "批准执行",
+                    "source_thread": "mcp:worker-pin",
+                    "chat_id": "1000000000000000001",
+                }
+            ),
+            "timestamp": "1766376000000",
+        }
+        res_ok = card_action_handler.handle_card_action_event(
+            ev_real_ok, cfg, send_fn=_fake_send, update_card_fn=_fake_upd
+        )
+        self.assertTrue(res_ok["ok"])
+        self.assertEqual(res_ok["action"], "dispatched")
+        self.assertEqual(len(sent), 1)
+
+        # 2) Unauthorized top-level `operator_id` MUST be rejected
+        ev_real_unauth = dict(ev_real_ok, event_id="ev-schema-unauth-1", operator_id="ou_user_intruder")
+        res_unauth = card_action_handler.handle_card_action_event(
+            ev_real_unauth, cfg, send_fn=_fake_send, update_card_fn=_fake_upd
+        )
+        self.assertFalse(res_unauth["ok"])
+        self.assertEqual(res_unauth["action"], "rejected")
+        self.assertEqual(res_unauth["reason"], "unauthorized_operator")
+        self.assertEqual(res_unauth["operator_open_id"], "ou_user_intruder")
+        self.assertEqual(len(sent), 1)
+
+        # 3) Nested `operator.operator_id` and `operator.open_id` remain compatible
+        self.assertEqual(
+            card_action_handler._extract_operator_open_id({"operator": {"operator_id": "ou_user_nested_1"}}),
+            "ou_user_nested_1",
+        )
+        self.assertEqual(
+            card_action_handler._extract_operator_open_id({"operator": {"open_id": "ou_user_nested_2"}}),
+            "ou_user_nested_2",
+        )
+
+        # 4) Empty allowlist / missing config MUST fail-closed (never bypass auth)
+        for bad_cfg in (
+            {},
+            {"owner_bot_dm": {}, "interactive_cards": {"authorized_open_ids": []}},
+            {"owner_bot_dm": {"owner_open_id": "   "}, "interactive_cards": {"authorized_open_ids": [""]}},
+        ):
+            res_fc = card_action_handler.handle_card_action_event(
+                dict(ev_real_ok, event_id="ev-fail-closed"),
+                bad_cfg,
+                send_fn=_fake_send,
+                update_card_fn=_fake_upd,
+            )
+            self.assertFalse(res_fc["ok"], f"expected fail-closed for cfg={bad_cfg}")
+            self.assertEqual(res_fc["action"], "rejected")
+            self.assertEqual(res_fc["reason"], "unauthorized_operator")
+        self.assertEqual(len(sent), 1)
+
+    def test_default_update_card_strict_json_validation_and_fallback(self) -> None:
+        calls: list = []
+
+        # 1) token update rc=0 but JSON code != 0 -> MUST fall back to `im messages patch`
+        def _fake_run_code_err(cmd, **kwargs):
+            calls.append(cmd)
+            if "card/update" in " ".join(cmd):
+                return subprocess.CompletedProcess(cmd, 0, stdout='{"code": 200340, "msg": "token expired"}', stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout='{"code": 0, "msg": "success"}', stderr="")
+
+        with (
+            mock.patch.object(feishu_reply, "_find_lark_cli", return_value="/usr/local/bin/lark-cli"),
+            mock.patch.object(card_action_handler.subprocess, "run", side_effect=_fake_run_code_err),
+        ):
+            ok, via = card_action_handler._default_update_card("tok_expired", "om_msg_1", "已确认")
+            self.assertTrue(ok)
+            self.assertEqual(via, "messages_patch")
+            self.assertEqual(len(calls), 2)
+            self.assertIn("/open-apis/interactive/v1/card/update", calls[0])
+            self.assertEqual(calls[1][1:4], ["im", "messages", "patch"])
+
+        # 2) token update rc=0 but JSON ok=false -> MUST fall back to `im messages patch`
+        calls.clear()
+
+        def _fake_run_ok_false(cmd, **kwargs):
+            calls.append(cmd)
+            if "card/update" in " ".join(cmd):
+                return subprocess.CompletedProcess(cmd, 0, stdout='{"ok": false, "error": "invalid token"}', stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout='{"ok": true}', stderr="")
+
+        with (
+            mock.patch.object(feishu_reply, "_find_lark_cli", return_value="/usr/local/bin/lark-cli"),
+            mock.patch.object(card_action_handler.subprocess, "run", side_effect=_fake_run_ok_false),
+        ):
+            ok, via = card_action_handler._default_update_card("tok_bad", "om_msg_2", "已确认")
+            self.assertTrue(ok)
+            self.assertEqual(via, "messages_patch")
+            self.assertEqual(len(calls), 2)
+
+        # 3) token update rc=0 with non-JSON / empty / boolean code=false -> MUST fall back
+        for bad_stdout in ("not-json", "", '{"code": false}'):
+            calls.clear()
+
+            def _fake_run_bad_payload(cmd, _out=bad_stdout, **kwargs):
+                calls.append(cmd)
+                if "card/update" in " ".join(cmd):
+                    return subprocess.CompletedProcess(cmd, 0, stdout=_out, stderr="")
+                return subprocess.CompletedProcess(cmd, 0, stdout='{"code": 0}', stderr="")
+
+            with (
+                mock.patch.object(feishu_reply, "_find_lark_cli", return_value="/usr/local/bin/lark-cli"),
+                mock.patch.object(card_action_handler.subprocess, "run", side_effect=_fake_run_bad_payload),
+            ):
+                ok, via = card_action_handler._default_update_card("tok_bad", "om_msg_3", "已确认")
+                self.assertTrue(ok, bad_stdout)
+                self.assertEqual(via, "messages_patch", bad_stdout)
+                self.assertEqual(len(calls), 2, bad_stdout)
+
+        # 4) token update rc=0 and valid JSON code=0 -> succeeds without calling patch
+        calls.clear()
+        with (
+            mock.patch.object(feishu_reply, "_find_lark_cli", return_value="/usr/local/bin/lark-cli"),
+            mock.patch.object(
+                card_action_handler.subprocess,
+                "run",
+                side_effect=lambda cmd, **kw: (
+                    calls.append(cmd),
+                    subprocess.CompletedProcess(cmd, 0, stdout='{"code": 0, "msg": "ok"}', stderr=""),
+                )[1],
+            ),
+        ):
+            ok, via = card_action_handler._default_update_card("tok_good", "om_msg_4", "已确认")
+            self.assertTrue(ok)
+            self.assertEqual(via, "card_update_token")
+            self.assertEqual(len(calls), 1)
+
+        # 5) Both token update and patch return rc=0 with error JSON -> returns False
+        with (
+            mock.patch.object(feishu_reply, "_find_lark_cli", return_value="/usr/local/bin/lark-cli"),
+            mock.patch.object(
+                card_action_handler.subprocess,
+                "run",
+                return_value=subprocess.CompletedProcess([], 0, stdout='{"ok": false, "code": 230001}', stderr=""),
+            ),
+        ):
+            ok, note = card_action_handler._default_update_card("tok_bad", "om_msg_5", "已确认")
+            self.assertFalse(ok)
+            self.assertIn("230001", note)
+
+    def test_consume_loop_stdin_pipe_stderr_drain_and_graceful_shutdown(self) -> None:
+        cfg_file = self.root / "cfg.json"
+        cfg_file.write_text(
+            json.dumps({"master_thread_id": "mcp:master", "owner_bot_dm": {"owner_open_id": "ou_owner_ok"}}),
+            encoding="utf-8",
+        )
+
+        # 1) Mock Popen: verifies stdin=PIPE, stderr drained by daemon thread, stdin closed before wait
+        popen_kwargs_seen: dict = {}
+        events_order: list = []
+        stdin_open_during_event: list = []
+        logs: list = []
+
+        class _TrackableStdin:
+            def __init__(self) -> None:
+                self.closed = False
+
+            def close(self) -> None:
+                self.closed = True
+                events_order.append("stdin.close")
+
+        class _FakeProc:
+            def __init__(self, stdout_lines: list, stderr_lines: list, wait_side_effect=None) -> None:
+                self.pid = 42424
+                self.stdin = _TrackableStdin()
+                self.stdout = io.StringIO("".join(stdout_lines))
+                self.stderr = io.StringIO("".join(stderr_lines))
+                self._wait_side_effect = wait_side_effect
+                self.terminated = False
+                self.killed = False
+                self._rc = None
+
+            def wait(self, timeout=None):
+                events_order.append(f"wait({timeout})")
+                if self._wait_side_effect is not None:
+                    res = self._wait_side_effect(timeout)
+                    self._rc = res
+                    return res
+                self._rc = 0
+                return 0
+
+            def terminate(self) -> None:
+                self.terminated = True
+                events_order.append("terminate")
+
+            def kill(self) -> None:
+                self.killed = True
+                events_order.append("kill")
+
+            def poll(self):
+                return self._rc
+
+        ev_line = json.dumps(
+            {
+                "event_id": "ev-loop-1",
+                "operator_id": "ou_owner_ok",
+                "message_id": "om_msg_loop_1",
+                "token": "tok_loop_1",
+                "action_value": json.dumps({"action": "approve", "label": "确认", "source_thread": "mcp:worker-1"}),
+            }
+        ) + "\n"
+        fake_proc = _FakeProc(
+            stdout_lines=[ev_line],
+            stderr_lines=["[event] ready\n", "[event] reconnected\n"],
+        )
+
+        def _fake_popen(cmd, **kwargs):
+            popen_kwargs_seen.update(kwargs)
+            popen_kwargs_seen["cmd"] = cmd
+            return fake_proc
+
+        def _fake_handle(ev, cfg, seen_event_ids=None):
+            stdin_open_during_event.append(not fake_proc.stdin.closed)
+            return {"ok": True, "action": "dispatched", "event_id": ev.get("event_id")}
+
+        with (
+            mock.patch.object(feishu_reply, "_find_lark_cli", return_value="/usr/local/bin/lark-cli"),
+            mock.patch.object(card_action_handler, "handle_card_action_event", side_effect=_fake_handle),
+        ):
+            rc = card_action_handler.consume_loop(cfg_file, popen_fn=_fake_popen, log_fn=logs.append)
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(popen_kwargs_seen.get("stdin"), subprocess.PIPE)
+        self.assertEqual(popen_kwargs_seen.get("stdout"), subprocess.PIPE)
+        self.assertEqual(popen_kwargs_seen.get("stderr"), subprocess.PIPE)
+        self.assertEqual(stdin_open_during_event, [True])
+        self.assertTrue(fake_proc.stdin.closed)
+        self.assertFalse(fake_proc.terminated)
+        self.assertFalse(fake_proc.killed)
+        self.assertEqual(events_order[0], "stdin.close")
+        self.assertTrue(any("[event] ready" in m for m in logs))
+        self.assertTrue(any("[event] reconnected" in m for m in logs))
+
+        # 2) Graceful shutdown timeout -> closes stdin first, waits, then terminate() (never kill -9)
+        events_order.clear()
+        logs.clear()
+        wait_calls = {"n": 0}
+
+        def _timeout_then_term(timeout):
+            wait_calls["n"] += 1
+            if wait_calls["n"] == 1:
+                raise subprocess.TimeoutExpired(cmd="lark-cli", timeout=timeout)
+            return -15
+
+        class _InterruptingStdout:
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                raise KeyboardInterrupt()
+
+            def close(self):
+                pass
+
+        fake_proc_hang = _FakeProc(
+            stdout_lines=[],
+            stderr_lines=["[event] shutting down\n"],
+            wait_side_effect=_timeout_then_term,
+        )
+        fake_proc_hang.stdout = _InterruptingStdout()
+
+        with mock.patch.object(feishu_reply, "_find_lark_cli", return_value="/usr/local/bin/lark-cli"):
+            rc2 = card_action_handler.consume_loop(
+                cfg_file,
+                popen_fn=lambda *a, **kw: fake_proc_hang,
+                log_fn=logs.append,
+                graceful_timeout=0.05,
+                terminate_timeout=0.05,
+            )
+
+        self.assertEqual(rc2, 0)
+        self.assertTrue(fake_proc_hang.stdin.closed)
+        self.assertTrue(fake_proc_hang.terminated)
+        self.assertFalse(fake_proc_hang.killed)
+        self.assertEqual(events_order[:3], ["stdin.close", "wait(0.05)", "terminate"])
+
+        # 3) Real OS pipe integration: >80KB stderr never deadlocks (& POSIX SIGTERM closes stdin cleanly)
+        if os.name != "nt":
+            child_code = (
+                "import json, sys\n"
+                "sys.stderr.write('[event] ready\\n')\n"
+                "for i in range(900):\n"
+                "    sys.stderr.write(f'stderr-line-{i:04d} ' + 'x' * 90 + '\\n')\n"
+                "sys.stderr.flush()\n"
+                "sys.stdout.write(json.dumps({'event_id': 'ev-real-pipe', 'operator_id': 'ou_owner_ok', "
+                "'action_value': json.dumps({'action': 'ok', 'source_thread': 'mcp:worker-1'})}) + '\\n')\n"
+                "sys.stdout.flush()\n"
+                "sys.stdin.read()\n"
+                "sys.stderr.write('[event] stdin_eof_clean_exit\\n')\n"
+                "sys.stderr.flush()\n"
+            )
+            real_logs: list = []
+            handled_real: list = []
+
+            def _handle_and_sigterm(ev, cfg, seen_event_ids=None):
+                handled_real.append(str(ev.get("event_id") or ""))
+                threading.Timer(0.05, lambda: os.kill(os.getpid(), signal.SIGTERM)).start()
+                return {"ok": True, "action": "dispatched", "event_id": ev.get("event_id")}
+
+            def _spawn_real_child(_cmd, **kwargs):
+                return subprocess.Popen([sys.executable, "-c", child_code], **kwargs)
+
+            with (
+                mock.patch.object(feishu_reply, "_find_lark_cli", return_value="/usr/local/bin/lark-cli"),
+                mock.patch.object(card_action_handler, "handle_card_action_event", side_effect=_handle_and_sigterm),
+            ):
+                rc3 = card_action_handler.consume_loop(
+                    cfg_file,
+                    popen_fn=_spawn_real_child,
+                    log_fn=real_logs.append,
+                    graceful_timeout=3.0,
+                    terminate_timeout=1.0,
+                )
+
+            self.assertEqual(rc3, 0)
+            self.assertEqual(handled_real, ["ev-real-pipe"])
+            self.assertTrue(any("[event] ready" in m for m in real_logs))
+            self.assertTrue(any("stderr-line-0899" in m for m in real_logs))
+            self.assertTrue(any("[event] stdin_eof_clean_exit" in m for m in real_logs))
 
 
 if __name__ == "__main__":

@@ -281,8 +281,10 @@
       "rule": "Three-stage live_chat_guard (daemon enqueue/flush + router_state pull + feishu_reply zero-second pre-send): when only_block_after_message is true, blocks only if the human owner manually sent a newer message AFTER the inbound message; falls back to window_secs only when no target message reference is provided."
     },
     "reply_threading_policy": {
+      "default_group_reply_in_thread": true,
       "force_topic_chat_ids": [],
-      "force_topic_rule": "In force_topic_chat_ids, always reply in thread (create a topic on main-stream questions; reply with --root + --at inside existing topics to avoid gateway 502)."
+      "no_topic_chat_ids": [],
+      "force_topic_rule": "By default all group replies land inside a topic thread (unless opted out via no_topic_chat_ids or --no-topic), and P2P replies inside a Feishu topic (position=-3 or scope=topic) automatically follow into that same topic while normal main-stream P2P quotes stay in the main stream."
     },
     "topic_thread_bindings": {},
     "auto_reply_allowlist_chat_ids": []

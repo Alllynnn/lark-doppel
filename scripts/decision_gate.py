@@ -129,14 +129,23 @@ def _collect_system_ignore_names(gate_cfg: Optional[Dict[str, Any]]) -> Set[str]
 EMOJI_ONLY_RE = re.compile(r"^(\s*\[表情\]\s*)+$")
 _POST_TAG_RE = re.compile(r"\[(?:富文本|图片|视频|文件|语音|表情)\]")
 _INBOUND_AI_PREFIX_RE = re.compile(r"^ai[\s，,：:]+", re.IGNORECASE)
+_SUMMON_SEP_CLASS = r"[\s，,：:、!！?？~～]"
 
 
-def _matches_inbound_ai_summon(text: str, owner_mention_names: List[str]) -> bool:
-    """Return True if text explicitly summons AI (`ai ...` or `@OwnerName ai ...`)."""
+def _matches_inbound_ai_summon(
+    text: str,
+    owner_mention_names: List[str],
+    bot_mention_names: Optional[List[str]] = None,
+) -> bool:
+    """Return True if text explicitly summons AI (`ai ...`, `BotName, ...`, or `@OwnerName ai/BotName ...`)."""
     if not text:
         return False
     if _INBOUND_AI_PREFIX_RE.search(text):
         return True
+    clean_bots = [str(bn or "").strip() for bn in (bot_mention_names or []) if str(bn or "").strip()]
+    for bn in clean_bots:
+        if re.search(rf"^{re.escape(bn)}{_SUMMON_SEP_CLASS}+", text, re.IGNORECASE):
+            return True
     for nm in owner_mention_names:
         clean_nm = str(nm or "").strip()
         if not clean_nm:
@@ -144,11 +153,39 @@ def _matches_inbound_ai_summon(text: str, owner_mention_names: List[str]) -> boo
         pat = re.compile(r"@" + re.escape(clean_nm) + r"[\s，,：:]*ai(?![A-Za-z0-9./_-])", re.IGNORECASE)
         if pat.search(text):
             return True
+        for bn in clean_bots:
+            bpat = re.compile(
+                r"@" + re.escape(clean_nm) + rf"[\s，,：:]*{re.escape(bn)}(?=$|{_SUMMON_SEP_CLASS})",
+                re.IGNORECASE,
+            )
+            if bpat.search(text):
+                return True
     return False
+
+
 _OUTGOING_AI_WORD_RE = re.compile(
     r"(?<![A-Za-z0-9./_-])ai(?![A-Za-z0-9./_-])",
     re.IGNORECASE,
 )
+
+
+def _matches_outgoing_ai_word(text: str, bot_mention_names: Optional[List[str]] = None) -> bool:
+    """Return True if an outgoing message invokes AI or starts with a configured bot name trigger word."""
+    if not text:
+        return False
+    if _OUTGOING_AI_WORD_RE.search(text):
+        return True
+    for bn in (bot_mention_names or []):
+        clean_bn = str(bn or "").strip()
+        if not clean_bn:
+            continue
+        if re.search(
+            rf"^(?:\[富文本\]\s*)?(?:@\S+\s+)*{re.escape(clean_bn)}{_SUMMON_SEP_CLASS}+",
+            text,
+            re.IGNORECASE,
+        ):
+            return True
+    return False
 _BOT_PROBE_RE = re.compile(
     r"((?:是不是|开了|设了|设置了|挂了|用了)\s*(?:自动回复|机器人)|什么模型|抓聊天记录|是不是\s*ai|9\.11和9\.8)",
     re.IGNORECASE,
@@ -465,7 +502,7 @@ def is_ai_or_bot_active_topic(
                         or hs_name == "我"
                         or mtype == "POST"
                         or len(text) > 120
-                        or _OUTGOING_AI_WORD_RE.search(text)
+                        or _matches_outgoing_ai_word(text, bot_mentions)
                     ):
                         if not active:
                             active = True
@@ -1832,7 +1869,7 @@ def evaluate_row(
             return dec
 
     if clean_content and not _SHORT_ACK_RE.match(clean_content) and not _BOT_PROBE_RE.search(clean_content):
-        if _matches_inbound_ai_summon(clean_content, listener_mentions):
+        if _matches_inbound_ai_summon(clean_content, listener_mentions, bot_info["bot_mention_names"]):
             dec = {
                 "action": "WAKE",
                 "layer": "rule",

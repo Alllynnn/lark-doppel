@@ -895,6 +895,8 @@ _AI_CASUAL_PREFIX_RE = re.compile(
     r"^(?:@(?!ai(?![A-Za-z0-9./_-]))\S+\s+)*ai\s*(?:写的|回的|刚回|做的|生成的|自动回复|太|好像|可能|是不是|确实|真|有点|挺)",
     re.IGNORECASE,
 )
+_BOT_CASUAL_TAIL_PATTERN = r"\s*(?:写的|回的|刚回|做的|生成的|自动回复|太|好像|可能|是不是|确实|真|有点|挺)"
+_BOT_SUMMON_SEP_CLASS = r"[\s，,：:、!！?？~～]"
 _AI_PROPER_NOUN_RE = re.compile(
     r"\b(?:Vertex|Open|Gemini|Claude|Grok|Mistral|DeepSeek)\s+AI\b",
     re.IGNORECASE,
@@ -907,12 +909,16 @@ _OWNER_COMMAND_CHAT_IDS: set = set()
 
 
 def _is_outgoing_ai_summon(row: Any, bot_mention_names: Optional[List[str]] = None) -> bool:
-    """Detect intentional command-prefix owner AI summons while ignoring casual mentions like '这也太 ai 了'."""
+    """Detect intentional command-prefix owner AI/bot summons while ignoring casual mentions."""
     content = str(row["content"] or "").strip()
     if not content:
         return False
-    b_mentions = bot_mention_names if bot_mention_names is not None else list(decision_gate.DEFAULT_BOT_NAMES)
-    if any(nm and f"@{nm}" in content for nm in b_mentions):
+    b_mentions = [
+        str(nm or "").strip()
+        for nm in (bot_mention_names if bot_mention_names is not None else list(decision_gate.DEFAULT_BOT_NAMES))
+        if str(nm or "").strip()
+    ]
+    if any(f"@{nm}" in content for nm in b_mentions):
         return True
     mtype_name = str(row["msg_type_name"] or "").upper()
     is_post = (mtype_name == "POST" or str(row["msg_type"] or "") == "2")
@@ -926,11 +932,18 @@ def _is_outgoing_ai_summon(row: Any, bot_mention_names: Optional[List[str]] = No
             non_empty_lines = [ln.strip() for ln in content.splitlines() if ln.strip() and ln.strip() != "[富文本]"]
             if len(non_empty_lines) > 2:
                 return False
-    if not _OUTGOING_AI_SUMMON_RE.match(check_text):
-        return False
-    if _AI_CASUAL_PREFIX_RE.match(check_text):
-        return False
-    return True
+    matched_ai = bool(_OUTGOING_AI_SUMMON_RE.match(check_text))
+    if matched_ai:
+        if _AI_CASUAL_PREFIX_RE.match(check_text):
+            return False
+        return True
+    for nm in b_mentions:
+        esc = re.escape(nm)
+        if re.match(rf"^(?:@\S+\s+)*{esc}{_BOT_SUMMON_SEP_CLASS}+", check_text, re.IGNORECASE):
+            if re.match(rf"^(?:@\S+\s+)*{esc}{_BOT_CASUAL_TAIL_PATTERN}", check_text, re.IGNORECASE):
+                return False
+            return True
+    return False
 
 
 def _query_outgoing_ai_summons(
