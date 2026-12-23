@@ -877,7 +877,34 @@ class TestWindowsCompat(unittest.TestCase):
             self.assertEqual(proc_cb.returncode, 0, msg=f"stdout={proc_cb.stdout}\nstderr={proc_cb.stderr}")
             self.assertIn("FeishuAIAvatarTestStub", proc_cb.stdout)
             self.assertIn("FeishuAIAvatarCardCBTestStub", proc_cb.stdout)
-            self.assertIn("--supervise", proc_cb.stdout)
+            self.assertIn("--consume --reconnect", proc_cb.stdout)
+
+            proc_cb_uninst = subprocess.run(
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    str(task_ps1),
+                    "-Uninstall",
+                    "-WithCardCallback",
+                    "-UseSchtasks",
+                    "-TaskName",
+                    "FeishuAIAvatarTestStub",
+                    "-CardCallbackTaskName",
+                    "FeishuAIAvatarCardCBTestStub",
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=env,
+                timeout=30,
+                **platform_compat.subprocess_hidden_kwargs(),
+            )
+            self.assertEqual(proc_cb_uninst.returncode, 0, msg=f"stdout={proc_cb_uninst.stdout}\nstderr={proc_cb_uninst.stderr}")
+            self.assertIn("FeishuAIAvatarCardCBTestStub", proc_cb_uninst.stdout)
 
 
 if __name__ == "__main__":

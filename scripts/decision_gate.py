@@ -1290,6 +1290,7 @@ def _call_decisions_api(
     timeout_secs: float,
     user_prompt: str,
     media_parts: Optional[List[Dict[str, Any]]] = None,
+    is_p2p: bool = False,
 ) -> Dict[str, Any]:
     has_media_parts = bool(media_parts)
     if has_media_parts:
@@ -1305,12 +1306,13 @@ def _call_decisions_api(
             "PDF文档中涉及公司业务方案、技术文档、接口规范、故障报告、合同/报价/招标、数据报表或需审核跟进的工作材料；"
             "语音/视频口述中汇报故障、安排任务、请教技术方案、提需求或催办工作；"
             "群聊中明确@我提问、求助或催办工作、需要我方答复或执行的排期确认提问/验收反馈/代码修复/生产部署/服务器运维或正式权限申请；"
+            "一对一P2P私聊中同事主动同步工作进展、问题反馈、bug排查记录或改进建议；"
             "同事认真请教技术方案、系统架构、开发工具/自动化配置、飞书/AI工程实践或工作流实现方法；"
             "明确催促或要求 AI 回复/跟进的消息"
         )
         ignore_criteria = (
             "纯表情、纯致谢或结单确认（如谢谢/好了/收到/OK/可以了）；"
-            "单向通知、知会、公告、排期公示、上线通告、功能演示播报或纯进度同步（即使@了多人或提及排期/项目名，只要正文没有提问、没有报错求助、也没有明确要求我方立刻排查、回复或执行具体任务）；"
+            "群聊中的单向通知、知会、公告、排期公示、上线通告、功能演示播报或纯进度同步（仅限群聊：即使@了多人或提及排期/项目名，只要正文没有提问、没有报错求助、也没有明确要求我方立刻排查、回复或执行具体任务）；"
             "纯私人闲聊、开玩笑、情绪感叹、玩笑式试探是不是机器人（如卧槽/牛逼/你给我设自动回复了吗/9.11和9.8哪个大）；"
             "与公司工作无关的生活照、美食/风景/宠物/自拍/搞笑梗图/娱乐短视频、个人消费账单/行程单/广告宣传PDF，或语音里纯聊吃饭聚会/生活琐事；"
             "个人信用卡付款、转账、充会员、生活琐事等纯非工作交流；"
@@ -1326,12 +1328,13 @@ def _call_decisions_api(
         wake_criteria = (
             "明确的公司工作问题、技术报错、线上系统/平台故障、含报错截图/日志的工作求助、"
             "群聊中明确@我提问、求助或催办工作、需要我方答复或执行的排期确认提问/验收反馈/代码修复/生产部署/服务器运维或正式权限申请；"
+            "一对一P2P私聊中同事主动同步工作进展、问题反馈、bug排查记录或改进建议；"
             "同事认真请教技术方案、系统架构、开发工具/自动化配置、飞书/AI工程实践或工作流实现方法；"
             "明确催促或要求 AI 回复/跟进的消息"
         )
         ignore_criteria = (
             "纯表情、纯致谢或结单确认（如谢谢/好了/收到/OK/可以了）；"
-            "单向通知、知会、公告、排期公示、上线通告或纯进度同步（即使@了多人或提及排期/项目名，只要正文没有提问、没有报错求助、也没有明确要求我方立刻排查、回复或执行具体任务）；"
+            "群聊中的单向通知、知会、公告、排期公示、上线通告或纯进度同步（仅限群聊：即使@了多人或提及排期/项目名，只要正文没有提问、没有报错求助、也没有明确要求我方立刻排查、回复或执行具体任务）；"
             "纯私人闲聊、开玩笑、情绪感叹、玩笑式试探是不是机器人（如卧槽/牛逼/你给我设自动回复了吗/9.11和9.8哪个大）；"
             "个人信用卡付款、转账、充会员、生活琐事等纯非工作交流；"
             "官方系统通知/打卡/审批/安全提醒/机器人卡片；"
@@ -1357,7 +1360,7 @@ def _call_decisions_api(
                     "criteria": {
                         "work_issue": "公司业务系统或代码的技术报错、故障、线上异常、报错截图/录屏、语音报障或工作求助",
                         "work_request": "需要我方回复、排查或立刻执行的明确工作任务、需求提问、排期确认提问、验收反馈、生产部署、服务器运维、正式权限工单，或同事认真请教技术架构/工程方案/工具配置",
-                        "fyi_notice": "纯通知、知会、公告或单向同步类工作消息（如排期公示/预计顺序、上线通告、功能演示播报、进度知会、会议纪要/文档分享等）：即使@了多人或提及排期，但正文没有提问、没有报错求助、也没有要求我方立刻排查、回复或执行任务",
+                        "fyi_notice": "群聊中的纯通知、知会、公告或单向同步类工作消息（如排期公示/预计顺序、上线通告、功能演示播报、进度知会、会议纪要/文档分享等）：即使@了多人或提及排期，但正文没有提问、没有报错求助、也没有要求我方立刻排查、回复或执行任务",
                         "banter": "闲聊、情绪感叹、开玩笑、娱乐梗图/短视频、玩笑式试探自动回复/机器人",
                         "ack_or_thanks": "纯表情、纯致谢、结单确认（如谢谢/好的/收到/OK/可以了）",
                         "offline_personal": "纯线下当面事务、生活照/聚餐美食/语音聊私事、个人信用卡/付款/转账或私人生活交流",
@@ -1421,9 +1424,13 @@ def _call_decisions_api(
             "elapsed_ms": elapsed_ms,
         }
 
-    # If category is clearly non-work noise/banter/personal and action wasn't high-confidence WAKE, respect IGNORE
-    non_work_cats = {"banter", "ack_or_thanks", "offline_personal", "system_noise", "fyi_notice"}
-    if action == "WAKE" and category == "fyi_notice" and (confidence is None or confidence < 0.85):
+    # If category is clearly non-work noise/banter/personal (or group fyi_notice) and action wasn't high-confidence WAKE, respect IGNORE.
+    # Important: fyi_notice silent suppression applies ONLY to group/topic chats, NEVER to 1-on-1 P2P DMs,
+    # where a colleague proactively syncing a bug/feedback/update should always be acknowledged.
+    non_work_cats = {"banter", "ack_or_thanks", "offline_personal", "system_noise"}
+    if not is_p2p:
+        non_work_cats.add("fyi_notice")
+    if (not is_p2p) and action == "WAKE" and category == "fyi_notice" and (confidence is None or confidence < 0.85):
         conf_str = f"{confidence:.2f}" if confidence is not None else "n/a"
         return {
             "action": "IGNORE",
@@ -1440,6 +1447,18 @@ def _call_decisions_api(
             "route_hint": "",
             "confidence": confidence,
             "reason": f"decisions{mm_tag}_cat_ignore:{category}({confidence:.2f},{elapsed_ms}ms)",
+            "elapsed_ms": elapsed_ms,
+        }
+
+    # Safety guard: 1-on-1 P2P work sync / feedback classified as fyi_notice should never be silently swallowed.
+    if is_p2p and action == "IGNORE" and category == "fyi_notice":
+        conf_str = f"{confidence:.2f}" if confidence is not None else "n/a"
+        return {
+            "action": "WAKE",
+            "category": category,
+            "route_hint": "",
+            "confidence": confidence,
+            "reason": f"decisions{mm_tag}_p2p_fyi_wake:{category}({conf_str},{elapsed_ms}ms)",
             "elapsed_ms": elapsed_ms,
         }
 
@@ -1535,6 +1554,7 @@ def _call_decision_model(
         f"该会话最近上下文（含当前消息）：\n" + "\n".join(ctx_lines)
     )
 
+    is_p2p = str(row.get("chat_type") or "").strip().upper() in ("1", "P2P")
     if "decision" in (model or "").lower():
         return _call_decisions_api(
             base_url=base_url,
@@ -1543,6 +1563,7 @@ def _call_decision_model(
             timeout_secs=timeout_secs,
             user_prompt=user_prompt,
             media_parts=media_parts,
+            is_p2p=is_p2p,
         )
 
     system_prompt = (
@@ -1556,7 +1577,7 @@ def _call_decision_model(
         "   - 群聊中明确 @我 提问、催办、要方案或请求排查；\n"
         "   - 需要我方回复或执行的明确工作任务、排期确认提问、权限/账号/部署/API/模型咨询，以及同事认真请教技术架构/工具配置/工程方案或催办 AI 跟进。\n"
         "2. 选 IGNORE 的情况：\n"
-        "   - 纯通知、知会、公告、排期公示、上线通告或单向进度同步（如「当前排期预计为：1. XX 2. YY」「已上线，各位知悉」），即使@了多人，只要正文没有提问、没有报错求助、也没有要求我方立刻排查/回复/执行任务；\n"
+        "   - 群聊中的纯通知、知会、公告、排期公示、上线通告或单向进度同步（仅限群聊：如「当前排期预计为：1. XX 2. YY」「已上线，各位知悉」，即使@了多人，只要正文没有提问、没有报错求助、也没有要求我方立刻排查/回复/执行任务）；\n"
         "   - 纯表情、纯致谢/结单确认（如「谢谢」「谢谢啦」「得行啦」「好了」「收到」「OK」「现在好了哈哈哈哈」）；\n"
         "   - 明显闲聊、开玩笑、测试是不是机器人（如「9.11和9.8哪个大」「你用的什么模型」「哈哈哈哈哈」「牛逼」）；\n"
         "   - 官方系统通知/打卡/安全提醒卡片；\n"
@@ -1611,6 +1632,9 @@ def _call_decision_model(
     if parsed_action == "IGNORE" and parsed_category in {"work_issue", "work_request"}:
         parsed_action = "WAKE"
         parsed_reason = f"work_cat_wake:{parsed_category}({parsed_reason})"
+    elif is_p2p and parsed_action == "IGNORE" and parsed_category == "fyi_notice":
+        parsed_action = "WAKE"
+        parsed_reason = f"p2p_fyi_wake:{parsed_category}({parsed_reason})"
     return {
         "action": parsed_action,
         "category": parsed_category,
