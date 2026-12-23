@@ -190,6 +190,7 @@
   },
   "interactive_cards": {
     "in_place_patch_enabled": true,
+    "auto_decision_actions_enabled": true,
     "callback_bus_enabled": false,
     "authorized_open_ids": []
   },

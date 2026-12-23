@@ -90,6 +90,38 @@ def _parse_action_value(raw: Any) -> Dict[str, Any]:
         return {"action": s}
 
 
+def _extract_form_opinion(event: Dict[str, Any]) -> str:
+    """Extract custom opinion text from `form_value` (lark-cli top-level or action.form_value) or `input_value`."""
+    raw_action = event.get("action")
+    candidates = [
+        event.get("form_value"),
+        raw_action.get("form_value") if isinstance(raw_action, dict) else None,
+    ]
+    for raw_fv in candidates:
+        if raw_fv is None or raw_fv == "":
+            continue
+        fv: Any = raw_fv
+        if isinstance(raw_fv, str):
+            s = raw_fv.strip()
+            if not s:
+                continue
+            try:
+                fv = json.loads(s)
+            except Exception:
+                return s
+        if isinstance(fv, dict):
+            for key in ("custom_opinion", "custom_reply", "opinion", "comment", "remark", "text", "input"):
+                v = str(fv.get(key) or "").strip()
+                if v:
+                    return v
+            for v in fv.values():
+                s = str(v or "").strip()
+                if s:
+                    return s
+    inp = str(event.get("input_value") or (raw_action.get("input_value") if isinstance(raw_action, dict) else "") or "").strip()
+    return inp
+
+
 def _check_lark_cli_json_response(proc: subprocess.CompletedProcess[str]) -> Tuple[bool, str]:
     """Validate that a `lark-cli` invocation exited 0 AND returned a successful JSON body."""
     if proc.returncode != 0:
@@ -120,11 +152,20 @@ def _default_update_card(
     title: str = "审批操作已确认",
 ) -> Tuple[bool, str]:
     lark_cli = feishu_reply._find_lark_cli()
+    clean_title = str(title or "").strip()
+    if clean_title.startswith("已取消"):
+        progress_stage, progress_steps = "已取消", "待确认,已取消"
+    elif clean_title.startswith("已暂缓"):
+        progress_stage, progress_steps = "已暂缓", "待确认,已暂缓"
+    elif clean_title.startswith("已提交意见"):
+        progress_stage, progress_steps = "已提交意见", "待确认,已提交意见,处理中"
+    else:
+        progress_stage, progress_steps = "已确认", "待确认,已确认,执行中"
     card_json = feishu_reply._build_bot_card_json(
         status_text,
         title,
-        progress_stage="已确认",
-        progress_steps="待确认,已确认,执行中",
+        progress_stage=progress_stage,
+        progress_steps=progress_steps,
     )
     last_err = ""
     if token:
@@ -172,6 +213,101 @@ def _default_update_card(
         except (subprocess.TimeoutExpired, OSError) as exc:
             return False, str(exc)[:200]
     return False, last_err or "no token or message_id"
+
+
+def _lookup_dispatch_card_context(message_id: str, cfg: Dict[str, Any]) -> Tuple[str, str]:
+    """Look up original card title & brief from dispatch log by `sent_msg_id`."""
+    mid = str(message_id or "").strip()
+    if not mid:
+        return "", ""
+    pmo_cfg = cfg.get("pmo_collaboration") if isinstance(cfg.get("pmo_collaboration"), dict) else {}
+    log_path = Path(str(pmo_cfg.get("dispatch_log_file") or router_state.DISPATCH_LOG_FILE)).expanduser()
+    if not log_path.is_file():
+        return "", ""
+    try:
+        size = log_path.stat().st_size
+        with open(log_path, "rb") as f:
+            if size > 131072:
+                f.seek(size - 131072)
+                f.readline()
+            chunk = f.read().decode("utf-8", errors="ignore")
+        for line in reversed(chunk.splitlines()):
+            s = line.strip()
+            if not s or mid not in s:
+                continue
+            try:
+                rec = json.loads(s)
+            except Exception:
+                continue
+            if not isinstance(rec, dict) or str(rec.get("sent_msg_id") or "").strip() != mid:
+                continue
+            ct = str(rec.get("card_title") or "").strip()
+            cb = str(rec.get("card_brief") or "").strip()
+            summary = str(rec.get("summary") or "").strip()
+            if not ct and summary:
+                ct = summary
+            return ct, cb
+    except Exception:
+        return "", ""
+    return "", ""
+
+
+def _build_confirmed_card_content(
+    *,
+    card_title: str,
+    card_summary: str,
+    label: str,
+    action_code: str,
+    prompt_text: str,
+    now_str: str,
+    custom_opinion: str = "",
+) -> Tuple[str, str]:
+    """Compose post-click card `(title, markdown_body)` retaining original approval context for review."""
+    clean_title = str(card_title or "").strip()
+    clean_summary = str(card_summary or "").strip()
+    clean_label = str(label or "确认").strip()
+    clean_action = str(action_code or "").strip().lower()
+    clean_prompt = str(prompt_text or "").strip()
+    clean_opinion = str(custom_opinion or "").strip()
+
+    is_custom = bool(clean_opinion) or clean_action in ("custom_opinion", "custom_reply", "avatar_decision_custom")
+    if is_custom:
+        status_verb = "已提交意见"
+        action_tail = "自定义意见已秒级直投原任务处理。"
+    elif clean_action in ("reject", "cancel", "deny") or any(k in clean_label for k in ("拒绝", "驳回", "取消")):
+        status_verb = "已取消"
+        action_tail = "操作已按您的选择取消/拒绝，并已同步原任务。"
+    elif clean_action in ("defer", "hold", "postpone") or "暂缓" in clean_label:
+        status_verb = "已暂缓"
+        action_tail = "已按您的选择暂缓处理，指令已同步原任务。"
+    else:
+        status_verb = "已确认"
+        action_tail = "指令已秒级直投原任务执行。"
+
+    if clean_title:
+        short_title = clean_title if len(clean_title) <= 36 else clean_title[:35].rstrip() + "…"
+        if is_custom:
+            updated_title = f"{status_verb} · {short_title}"
+        else:
+            updated_title = f"{status_verb}（{clean_label}）· {short_title}"
+    else:
+        updated_title = status_verb if is_custom else f"{status_verb} · {clean_label}"
+
+    parts: list[str] = []
+    if clean_title:
+        parts.append(f"**原请示事项**：{clean_title}")
+    if clean_summary and clean_summary != clean_title:
+        parts.append(f"**原内容简要**：\n{clean_summary}")
+    elif not clean_title and clean_prompt and clean_prompt != clean_label and not is_custom:
+        parts.append(f"**决策内容**：{clean_prompt}")
+    if parts:
+        parts.append("---")
+    if clean_opinion:
+        parts.append(f"**主人意见**：{clean_opinion}")
+        parts.append(f"**审批记录**：主人已于 `{now_str}` 提交上述其他意见，{action_tail}")
+    else:
+        parts.append(f"**审批记录**：主人已于 `{now_str}` 点击 **「{clean_label}」**，{action_tail}")
+    return updated_title, "\n\n".join(parts)
 
 
 def handle_card_action_event(
@@ -224,20 +360,45 @@ def handle_card_action_event(
             "event_id": event_id,
         }
 
+    custom_opinion = _extract_form_opinion(event)
+    is_custom_submit = action_code.lower() in ("custom_opinion", "custom_reply", "avatar_decision_custom") or bool(custom_opinion)
+    if is_custom_submit and not custom_opinion:
+        return {
+            "ok": False,
+            "action": "rejected",
+            "reason": "empty_custom_opinion",
+            "target_thread": target_tid,
+            "event_id": event_id,
+        }
+
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    dispatch_msg = "\n".join(
-        [
-            "【飞书卡片按钮一键审批 · 零中转直投】",
-            f"- 操作时间：{now_str}",
-            f"- 会话：`chat_id={chat_id}`，原卡片：`{message_id or 'unknown'}`",
-            f"- 点击按钮：**{label}**（`action={action_code}`）",
-            f"- 指令内容：{prompt_text}",
-            "",
-            "【执行要求】",
-            "1. 主人已通过飞书交互卡片一键拍板，请立刻按该选项推进执行。",
-            "2. 完成后直接调用 `feishu_reply.py`（带 `--force-after-owner`）汇报，或使用 `--update-message-id` 原地刷新进度卡片（勿回传总控）。",
-        ]
-    )
+    if custom_opinion:
+        dispatch_msg = "\n".join(
+            [
+                "【飞书卡片自定义意见 · 零中转直投】",
+                f"- 操作时间：{now_str}",
+                f"- 会话：`chat_id={chat_id}`，原卡片：`{message_id or 'unknown'}`",
+                f"- 主人提交的其他意见：{custom_opinion}",
+                "",
+                "【执行要求】",
+                "1. 主人已通过飞书决策卡片输入框提交了上述自定义意见/补充要求，请严格按该意见推进处理。",
+                "2. 完成后直接调用 `feishu_reply.py`（带 `--force-after-owner`）汇报，或使用 `--update-message-id` 原地刷新进度卡片（勿回传总控）。",
+            ]
+        )
+    else:
+        dispatch_msg = "\n".join(
+            [
+                "【飞书卡片按钮一键审批 · 零中转直投】",
+                f"- 操作时间：{now_str}",
+                f"- 会话：`chat_id={chat_id}`，原卡片：`{message_id or 'unknown'}`",
+                f"- 点击按钮：**{label}**（`action={action_code}`）",
+                f"- 指令内容：{prompt_text}",
+                "",
+                "【执行要求】",
+                "1. 主人已通过飞书交互卡片一键拍板，请立刻按该选项推进执行。",
+                "2. 完成后直接调用 `feishu_reply.py`（带 `--force-after-owner`）汇报，或使用 `--update-message-id` 原地刷新进度卡片（勿回传总控）。",
+            ]
+        )
 
     if send_fn is None:
         t3_bin = router_state._resolve_t3_bin(cfg)
@@ -261,15 +422,30 @@ def handle_card_action_event(
             extra={"target_thread": target_tid, "card_action": action_code},
         )
 
+    val_title = str(val.get("card_title") or "").strip()
+    val_summary = str(val.get("card_summary") or "").strip()
+    log_title, log_brief = _lookup_dispatch_card_context(message_id, cfg)
+    orig_title = val_title or log_title
+    orig_summary = log_brief or val_summary
+    updated_title, updated_body = _build_confirmed_card_content(
+        card_title=orig_title,
+        card_summary=orig_summary,
+        label=label,
+        action_code=action_code,
+        prompt_text=prompt_text,
+        now_str=now_str,
+        custom_opinion=custom_opinion,
+    )
+
     upd_fn = update_card_fn or _default_update_card
     upd_ok, upd_note = upd_fn(
         token,
         message_id,
-        f"主人已于 {now_str} 点击 **「{label}」**，指令已秒级直投原任务执行。",
-        f"已确认 · {label}",
+        updated_body,
+        updated_title,
     )
 
-    return {
+    out_res: Dict[str, Any] = {
         "ok": True,
         "action": "dispatched",
         "event_id": event_id,
@@ -280,6 +456,9 @@ def handle_card_action_event(
         "card_updated": upd_ok,
         "card_update_via": upd_note,
     }
+    if custom_opinion:
+        out_res["custom_opinion"] = custom_opinion
+    return out_res
 
 
 def _close_stream_quietly(stream: Any) -> None:

@@ -589,45 +589,370 @@ def _parse_card_actions(actions_raw: str) -> List[Dict[str, str]]:
     return out
 
 
+def _button_label_visual_width(label: str) -> int:
+    """Estimate display width in half-width units (CJK/fullwidth/emoji = 2, ASCII = 1)."""
+    width = 0
+    for ch in str(label or ""):
+        code = ord(ch)
+        if code in (0xFE0E, 0xFE0F, 0x200D):
+            continue
+        width += 2 if code > 0x7F else 1
+    return width
+
+
+def _extract_card_brief_summary(
+    text: str,
+    title: Optional[str] = None,
+    *,
+    max_chars: int = 240,
+    max_lines: int = 6,
+) -> str:
+    """Extract a concise readable brief from card markdown for post-click review cards."""
+    raw = str(text or "").strip()
+    if not raw:
+        return ""
+    clean_title = (title or "").strip()
+    in_fence = False
+    kept: List[str] = []
+    for raw_line in raw.splitlines():
+        line = raw_line.strip()
+        if line.startswith("```"):
+            if not in_fence:
+                kept.append("[代码片段]")
+            in_fence = not in_fence
+            continue
+        if in_fence or not line:
+            continue
+        if re.fullmatch(r"[-_*]{3,}", line):
+            continue
+        line = re.sub(r"^#{1,6}\s+", "", line).strip()
+        if not line:
+            continue
+        if not kept and clean_title and line.strip("【】[]*") == clean_title.strip("【】[]*"):
+            continue
+        kept.append(line)
+        if len(kept) >= max_lines:
+            break
+    summary = "\n".join(kept).strip()
+    if len(summary) > max_chars:
+        summary = summary[: max(1, max_chars - 1)].rstrip() + "…"
+    return summary
+
+
+def _make_card_action_button(
+    item: Dict[str, str],
+    *,
+    source_thread: str = "",
+    chat_id: str = "",
+    card_title: str = "",
+    card_summary: str = "",
+) -> Dict[str, Any]:
+    val: Dict[str, str] = {
+        "action": item["action"],
+        "label": item["label"],
+        "prompt": item.get("prompt") or item["label"],
+        "source_thread": str(source_thread or "").strip(),
+        "chat_id": str(chat_id or "").strip(),
+    }
+    clean_ct = str(card_title or "").strip()
+    clean_cs = str(card_summary or "").strip()
+    if clean_ct:
+        val["card_title"] = clean_ct[:80]
+    if clean_cs:
+        val["card_summary"] = clean_cs[:220]
+    return {
+        "tag": "button",
+        "text": {"tag": "plain_text", "content": item["label"]},
+        "type": item.get("type") or "default",
+        "size": "medium",
+        "width": "fill",
+        "behaviors": [{"type": "callback", "value": val}],
+    }
+
+
+def _build_card_action_elements(
+    actions: List[Dict[str, str]],
+    *,
+    source_thread: str = "",
+    chat_id: str = "",
+    card_title: str = "",
+    card_summary: str = "",
+) -> List[Dict[str, Any]]:
+    """Build mobile-friendly Feishu Schema 2.0 interactive button elements without squeezing."""
+    items = list(actions or [])[:5]
+    if not items:
+        return []
+    buttons = [
+        _make_card_action_button(
+            item,
+            source_thread=source_thread,
+            chat_id=chat_id,
+            card_title=card_title,
+            card_summary=card_summary,
+        )
+        for item in items
+    ]
+    max_w = max(_button_label_visual_width(item["label"]) for item in items)
+
+    if len(items) == 1 or len(items) > 3 or max_w > 12:
+        return buttons
+
+    if len(items) == 2:
+        flex_mode = "bisect"
+    elif max_w <= 8:
+        flex_mode = "trisect"
+    else:
+        flex_mode = "stretch"
+
+    cols = [
+        {
+            "tag": "column",
+            "width": "weighted",
+            "weight": 1,
+            "elements": [btn],
+        }
+        for btn in buttons
+    ]
+    return [
+        {
+            "tag": "column_set",
+            "flex_mode": flex_mode,
+            "horizontal_spacing": "small",
+            "horizontal_align": "left",
+            "columns": cols,
+        }
+    ]
+
+
 def _build_card_action_row(
     actions: List[Dict[str, str]],
     *,
     source_thread: str = "",
     chat_id: str = "",
 ) -> Optional[Dict[str, Any]]:
-    if not actions:
+    """Backward-compatible single-element helper returning the first action block if any."""
+    elems = _build_card_action_elements(actions, source_thread=source_thread, chat_id=chat_id)
+    return elems[0] if elems else None
+
+
+def _build_card_custom_opinion_form(
+    *,
+    source_thread: str = "",
+    chat_id: str = "",
+    card_title: str = "",
+    card_summary: str = "",
+    placeholder: str = "有其他意见或补充要求？在此输入...",
+) -> Optional[Dict[str, Any]]:
+    """Build a mobile-friendly Feishu Schema 2.0 form with a custom-opinion input + submit button."""
+    tid = str(source_thread or "").strip()
+    if not tid:
         return None
-    cols: List[Dict[str, Any]] = []
-    for item in actions[:5]:
-        val = {
-            "action": item["action"],
-            "label": item["label"],
-            "prompt": item.get("prompt") or item["label"],
-            "source_thread": str(source_thread or "").strip(),
-            "chat_id": str(chat_id or "").strip(),
-        }
-        cols.append(
+    val: Dict[str, str] = {
+        "action": "custom_opinion",
+        "label": "其他意见",
+        "prompt": "按主人提交的其他意见执行",
+        "source_thread": tid,
+        "chat_id": str(chat_id or "").strip(),
+    }
+    clean_ct = str(card_title or "").strip()
+    clean_cs = str(card_summary or "").strip()
+    if clean_ct:
+        val["card_title"] = clean_ct[:80]
+    if clean_cs:
+        val["card_summary"] = clean_cs[:220]
+    return {
+        "tag": "form",
+        "name": "decision_opinion_form",
+        "direction": "vertical",
+        "vertical_spacing": "8px",
+        "elements": [
             {
-                "tag": "column",
-                "width": "auto",
-                "elements": [
+                "tag": "column_set",
+                "flex_mode": "stretch",
+                "horizontal_spacing": "small",
+                "columns": [
                     {
-                        "tag": "button",
-                        "text": {"tag": "plain_text", "content": item["label"]},
-                        "type": item.get("type") or "default",
-                        "size": "small",
-                        "behaviors": [{"type": "callback", "value": val}],
-                    }
+                        "tag": "column",
+                        "width": "weighted",
+                        "weight": 4,
+                        "elements": [
+                            {
+                                "tag": "input",
+                                "name": "custom_opinion",
+                                "required": True,
+                                "width": "fill",
+                                "placeholder": {
+                                    "tag": "plain_text",
+                                    "content": placeholder,
+                                },
+                            }
+                        ],
+                    },
+                    {
+                        "tag": "column",
+                        "width": "weighted",
+                        "weight": 1,
+                        "elements": [
+                            {
+                                "tag": "button",
+                                "name": "submit_custom_opinion",
+                                "text": {"tag": "plain_text", "content": "提交意见"},
+                                "type": "default",
+                                "size": "medium",
+                                "width": "fill",
+                                "form_action_type": "submit",
+                                "behaviors": [{"type": "callback", "value": val}],
+                            }
+                        ],
+                    },
                 ],
             }
-        )
-    return {
-        "tag": "column_set",
-        "flex_mode": "none",
-        "horizontal_spacing": "8px",
-        "horizontal_align": "left",
-        "columns": cols,
+        ],
     }
+
+
+DEFAULT_AUTO_DECISION_ACTIONS: List[Dict[str, str]] = [
+    {
+        "label": "同意执行",
+        "action": "approve",
+        "type": "primary",
+        "prompt": "同意，按上述方案立即执行。",
+    },
+    {
+        "label": "暂缓",
+        "action": "defer",
+        "type": "default",
+        "prompt": "先暂缓处理，等我后续进一步确认后再执行。",
+    },
+    {
+        "label": "拒绝",
+        "action": "reject",
+        "type": "danger",
+        "prompt": "不同意，取消该操作，不要执行。",
+    },
+]
+
+_AUTO_ACTION_STRONG_TITLE_RE = re.compile(
+    r"(?:请示|请拍板|待拍板|请审批|请批示|请确认|"
+    r"是否(?:切|发|合|上线|部署|执行|推送|重启|放行|同意|批准|继续|合并|开启|关闭|删除|修改|推进|回滚|启用|停用)|"
+    r"申请\s*(?:git|commit|push|上线|发布|部署|合并|执行|放行|写入|落库|重启|切换)|"
+    r"(?<!已)拍板|待确认|等您(?:确认|拍板|审批|批示))",
+    re.IGNORECASE,
+)
+
+_AUTO_ACTION_BROADCAST_TITLE_RE = re.compile(
+    r"(?:每日项目播报|晨间预警|日报|周报|巡检|用量统计|同步更新|自动签到|自动签退|已自动切号)",
+    re.IGNORECASE,
+)
+
+_AUTO_ACTION_DONE_TITLE_RE = re.compile(
+    r"(?:已完成|已上线|已开通|已移除|已触发|已合并|验收完成|排查完成|补签完成|恢复正常|已收官)[)）!！。]?$",
+    re.IGNORECASE,
+)
+
+_AUTO_ACTION_GREETING_PREFIX_RE = re.compile(
+    r"^(?:(?:老板|您好|你好|早|早上好|下午好|晚上好)[\s,，、!！:：~～]*)+"
+)
+
+_AUTO_ACTION_ACK_PREFIX_RE = re.compile(
+    r"^(?:好的|收到|明白|了解|已收到|已立即|已按|已触发|已合并|已同步|已完成|放心|没问题)"
+)
+
+_AUTO_ACTION_BRACKET_PROMPT_RE = re.compile(
+    r"【[^】\n]{0,100}(?:请示|请拍板|待拍板|请审批|请批示|请确认|(?<!已)拍板)[^】\n]{0,100}】"
+)
+
+_AUTO_ACTION_STRONG_BODY_RE = re.compile(
+    r"(?:请(?:您)?(?:拍板|确认是否|审批|批示|指示|决定|回复(?:同意|确认|批准|是否))|"
+    r"(?:您看|请问)?是否(?:同意|批准|放行|允许|可以(?:执行|合并|上线|发布|推送|重启|写入|切|继续|推进|合入))|"
+    r"等待(?:您)(?:拍板|确认|审批|放行)|"
+    r"(?:如果|如|若)(?:您)?(?:同意|确认|没问题|无异议|无误).{0,16}(?:请回复|回复|我就|我立刻|我马上|即执行)|"
+    r"回复[「“\"『]?(?:同意|确认|批准|可以|放行|执行|继续|1|A)[」”\"』]?)",
+    re.IGNORECASE,
+)
+
+_AUTO_ACTION_EXTERNAL_PORTAL_RE = re.compile(
+    r"(?:飞书管理后台|手动放行|手动点击|打开链接|自行操作)"
+)
+
+
+def _is_valid_decision_source_thread(source_thread: str, cfg_data: Dict[str, Any]) -> bool:
+    """Return True iff `source_thread` is a real worker thread accepted by `card_action_handler`."""
+    tid = str(source_thread or "").strip()
+    if not tid:
+        return False
+    low = tid.lower()
+    if low in ("master", "l0", "l0_local", "none", "unknown"):
+        return False
+    if low.startswith(("daemon:", "fast_l0:", "moment:", "instant_ack")):
+        return False
+    excluded: set[str] = set()
+    master_tid = str(cfg_data.get("master_thread_id") or "").strip()
+    if master_tid:
+        excluded.add(master_tid)
+    for r in (cfg_data.get("direct_webhook_routes") or []):
+        if isinstance(r, dict):
+            dtid = str(r.get("dispatcher_thread_id") or "").strip()
+            ttid = str(r.get("target_thread_id") or "").strip()
+            if dtid and dtid != ttid:
+                excluded.add(dtid)
+    return tid not in excluded
+
+
+def _infer_auto_decision_actions(
+    text: str,
+    title: Optional[str],
+    args: argparse.Namespace,
+    cfg_data: Dict[str, Any],
+) -> Tuple[str, str]:
+    """Auto-inject default approval buttons for owner-DM approval prompts when `--actions` is omitted."""
+    if str(getattr(args, "actions", "") or "").strip():
+        return "", "explicit_actions"
+    if bool(getattr(args, "no_auto_actions", False)):
+        return "", "opt_out"
+    if getattr(args, "format", "auto") == "plain":
+        return "", "plain_format"
+    if getattr(args, "kind", "direct_reply") == "instant_ack":
+        return "", "instant_ack"
+    if getattr(args, "card_style", "default") == "digest":
+        return "", "digest_card"
+
+    ic = cfg_data.get("interactive_cards") if isinstance(cfg_data.get("interactive_cards"), dict) else {}
+    if not bool(ic.get("auto_decision_actions_enabled", True)):
+        return "", "disabled_by_config"
+
+    source_thread = str(getattr(args, "source_thread", "") or "").strip()
+    if not _is_valid_decision_source_thread(source_thread, cfg_data):
+        return "", "invalid_source_thread"
+
+    clean_title = (title or "").strip()
+    clean_text = (text or "").strip()
+    title_is_approval = bool(clean_title and _AUTO_ACTION_STRONG_TITLE_RE.search(clean_title))
+
+    if clean_title and not title_is_approval:
+        if _AUTO_ACTION_BROADCAST_TITLE_RE.search(clean_title):
+            return "", "broadcast_title"
+        if _AUTO_ACTION_DONE_TITLE_RE.search(clean_title):
+            return "", "completed_title"
+
+    if title_is_approval:
+        return json.dumps(DEFAULT_AUTO_DECISION_ACTIONS, ensure_ascii=False), "title_approval_signal"
+
+    first_line = clean_text.splitlines()[0].strip() if clean_text else ""
+    stripped_first = _AUTO_ACTION_GREETING_PREFIX_RE.sub("", first_line).strip()
+    if stripped_first and _AUTO_ACTION_ACK_PREFIX_RE.match(stripped_first):
+        return "", "ack_or_receipt_body"
+
+    if _AUTO_ACTION_BRACKET_PROMPT_RE.search(clean_text):
+        return json.dumps(DEFAULT_AUTO_DECISION_ACTIONS, ensure_ascii=False), "body_bracket_approval"
+
+    if _AUTO_ACTION_STRONG_BODY_RE.search(clean_text):
+        return json.dumps(DEFAULT_AUTO_DECISION_ACTIONS, ensure_ascii=False), "body_approval_signal"
+
+    if _AUTO_ACTION_EXTERNAL_PORTAL_RE.search(clean_text):
+        return "", "external_portal_instruction"
+
+    return "", "no_approval_signal"
 
 
 _DIGEST_SECTION_RE = re.compile(r"^\s*#{2,3}\s+(.+?)\s*$")
@@ -702,10 +1027,24 @@ def _build_bot_card_json(
     card_md = richtext_md.normalize_fenced_code_blocks(text or "", _convert_card_mentions)
     clean_title = (title or "").strip()
     progress_md = _build_progress_banner(progress_stage, progress_steps)
-    action_row = _build_card_action_row(
-        _parse_card_actions(actions_raw),
+    card_summary = _extract_card_brief_summary(text or "", clean_title)
+    parsed_actions = _parse_card_actions(actions_raw)
+    action_elements = _build_card_action_elements(
+        parsed_actions,
         source_thread=source_thread,
         chat_id=chat_id,
+        card_title=clean_title,
+        card_summary=card_summary,
+    )
+    custom_opinion_form = (
+        _build_card_custom_opinion_form(
+            source_thread=source_thread,
+            chat_id=chat_id,
+            card_title=clean_title,
+            card_summary=card_summary,
+        )
+        if (action_elements and allow_custom_reply)
+        else None
     )
 
     if card_style == "digest":
@@ -742,8 +1081,10 @@ def _build_bot_card_json(
                 }
             )
             digest_elements.append(_build_digest_column_block(body))
-        if action_row is not None:
-            digest_elements.append(action_row)
+        if action_elements:
+            digest_elements.extend(action_elements)
+        if custom_opinion_form is not None:
+            digest_elements.append(custom_opinion_form)
         clean_footer = (card_footer or "").strip()
         if clean_footer:
             digest_elements.append(
@@ -779,9 +1120,11 @@ def _build_bot_card_json(
             "content": card_md,
         }
     )
-    if action_row is not None:
+    if action_elements:
         elements.append({"tag": "hr"})
-        elements.append(action_row)
+        elements.extend(action_elements)
+        if custom_opinion_form is not None:
+            elements.append(custom_opinion_form)
     opts = list(decision_options or [])
     dec_id = (decision_id or "").strip()
     if dec_id and not opts:
@@ -1095,7 +1438,10 @@ def _send_owner_bot_dm(
     so the reply lands inside the same topic. Normal messages, normal main-stream quote replies,
     and `--no-topic` sends continue to use `+messages-send --as bot --user-id`.
     """
-    use_card = _should_use_bot_card(text, title, args, is_group=False)
+    explicit_actions = str(getattr(args, "actions", "") or "").strip()
+    auto_actions, auto_actions_reason = _infer_auto_decision_actions(text, title, args, cfg_data)
+    effective_actions = explicit_actions or auto_actions
+    use_card = _should_use_bot_card(text, title, args, is_group=False) or bool(effective_actions)
     lark_cli = _find_lark_cli()
 
     has_thread_hint = bool(
@@ -1177,7 +1523,7 @@ def _send_owner_bot_dm(
             source_thread=getattr(args, "source_thread", "") or "",
             progress_stage=getattr(args, "progress_stage", "") or "",
             progress_steps=getattr(args, "progress_steps", "") or "",
-            actions_raw=getattr(args, "actions", "") or "",
+            actions_raw=effective_actions,
             chat_id=str(getattr(args, "chat_id", "") or ""),
         )
         fmt_name = "bot_card"
@@ -1926,6 +2272,7 @@ def main() -> int:
     parser.add_argument("--progress-stage", default="", help="Optional card progress stage pill (e.g. 排查中 / 验证中 / 已交付)")
     parser.add_argument("--progress-steps", default="", help="Optional comma-separated custom progress stages")
     parser.add_argument("--actions", default="", help="Optional interactive action buttons (e.g. '批准=approve|primary,取消=cancel|danger')")
+    parser.add_argument("--no-auto-actions", action="store_true", help="Disable automatic approval-button fallback on owner_bot_dm prompts")
     parser.add_argument("--update-message-id", default="", help="In-place patch an existing bot interactive card message_id (om_*)")
     parser.add_argument("--card-style", choices=["default", "digest"], default="default", help="Bot card layout style: default (colored header) or digest (headerless grouped grey panels)")
     parser.add_argument("--card-footer", default="", help="Optional grey footer note for bot cards")

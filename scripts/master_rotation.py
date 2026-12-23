@@ -53,7 +53,8 @@ def _build_handoff_prompt(
                 },
                 "dedupe": {},
                 "filters": [
-                    {"path": "body.kind", "op": "equals", "value": "feishu_inbox_events"}
+                    {"path": "body.kind", "op": "equals", "value": "feishu_inbox_events"},
+                    {"path": "body.lane", "op": "equals", "value": "main_inbox"},
                 ],
             },
         },
