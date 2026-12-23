@@ -23,28 +23,45 @@ flowchart LR
         LX --> DM --> DG --> LCG --> C3
     end
 
-    subgraph L3["3. 轻路由 + 多专职执行层"]
-        WH["Webhook 唤醒\n(T3 Code / Claude Code / Codex / 自定义 HTTP)"]
-        MR["前台轻路由总控\n(10-20s 分诊派发 · router_state.py)"]
-        W1["专职 Agent A\n后端服务仓"]
-        W2["专职 Agent B\n桌面端/客户端仓"]
-        W3["专职 Agent C\nPMO / 进度中枢"]
-        C3 --> WH --> MR
+    subgraph L3["3. 消息路由 + 多项目常驻总控 + 子任务执行层"]
+        WH["Webhook 唤醒\n(主通道 main_inbox / 独立专线 direct_webhook_routes)"]
+        MR["消息总控（统一前台）\n(10-20s 分诊派发 · router_state.py)"]
+        DL["独立专线直投网关\n(高频核心群/VIP 直通，免主控排队)"]
+        PM1["项目常驻总控 A\n后端服务仓（常驻不 settle）"]
+        PM2["项目常驻总控 B\n桌面端/客户端仓（常驻不 settle）"]
+        PM3["PMO 统筹总控\n跨项目排期与巡检（常驻不 settle）"]
+        W1["临时执行子线程\n一次性排障/查证（用完即 settle）"]
+        C3 --> WH
+        WH --> MR
+        WH --> DL
+        MR --> PM1
+        MR --> PM3
         MR --> W1
-        MR --> W2
-        MR --> W3
+        DL --> PM2
+        PM1 -.拆分并发子任务.-> W1
+        PM2 -.拆分并发子任务.-> W1
     end
 
     subgraph L4["4. 受保护直发层（feishu_reply.py）"]
         RP["feishu_reply.py\n话题防502 / 富文本&卡片 / 零秒live_chat_guard / 审计落账"]
+        PM1 --> RP
+        PM2 --> RP
+        PM3 --> RP
         W1 --> RP
-        W2 --> RP
-        W3 --> RP
         RP --> LX
         RP --> LC
         LC --> FS
     end
 ```
+
+### 多级编排选型对照（什么时候用「项目常驻总控」 vs 「临时子线程」）
+
+| 编排形态 | 对应配置项 | 适用场景 | 生命周期 |
+| --- | --- | --- | --- |
+| **消息总控（单主路由）** | `master_thread_id` | 统一承接普通私聊/群聊、L0/L1 快答与通用分诊 | 按轮次阈值自动无感轮换（如 90 轮） |
+| **独立专线（直投通道）** | `direct_webhook_routes` / `bot_group_routes` | 高频核心研发群或 VIP 私聊，绕过主总控排队实现并发直达 | 极简无状态通道 |
+| **各项目常驻总控** | `chat_thread_bindings` / `pmo_collaboration` | 长期迭代的核心业务仓或 PMO 中枢，需要持续沉淀项目上下文与排期记忆 | **常驻不 settle**，可向下拆分临时子线程 |
+| **临时执行子线程** | `project_routes` + `router_state.py launch` | 一次性 Bug 排查、单次资料查证或独立小需求 | **完成回复后自动 settle 归档** |
 
 ---
 

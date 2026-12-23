@@ -100,17 +100,55 @@ EOF
 
 ---
 
-## 五、项目路由速查表（按需填写你的本地项目）
+## 五、独立专线网关与各项目常驻总控 SOP（多级编排模板）
 
-| 项目名称 | 项目 ID / 工作目录 | 典型路由关键词 |
-| --- | --- | --- |
-| `<Backend Service>` | `<project-id-1>` | `API`, `500`, `deploy`, `server` |
-| `<Desktop Client>` | `<project-id-2>` | `client`, `UI`, `crash`, `installer` |
-| `<PMO / Operations>` | `<project-id-3>` | `roadmap`, `weekly`, `sprint`, `issue` |
+当团队同时推进多个长期项目时，建议在「消息总控（统一入口）」之下拆分出 **独立专线（高频核心群直通）** 与 **各项目常驻总控（Project Master）**，形成四层分工：
+
+| 层级 | 典型角色 | 生命周期 | 核心职责 |
+| --- | --- | --- | --- |
+| **1. 消息总控** | `main_inbox` 统一前台 | 定期无感轮换（如 90 轮） | L0/L1 快答、通用分诊、把重任务派发给对应项目总控或临时子线程 |
+| **2. 独立专线网关** | `direct_webhook_routes` / `bot_group_routes` | 极简无状态通道 | 高频核心群/VIP 私聊不经过主总控排队，10 秒内直接投送至目标项目常驻总控 |
+| **3. 项目常驻总控** | `<Backend Master>` / `<Client Master>` / `PMO` | **常驻不 settle** | 独占一个真实代码仓/项目上下文，承接该项目的日常排查、需求统筹、子任务派发与进度收口 |
+| **4. 临时执行子线程** | 一次性查证/修 Bug 线程 | **用完即 settle** | 聚焦单一报错或独立需求，查证并直发飞书后自动归档，避免污染总控上下文 |
+
+### 5.1 独立专线直投网关模板（目标 <10 秒，严禁下场查源码）
+
+1. 拉取专线队列：`python3 <REPO_DIR>/scripts/router_state.py pull --lane <lane_name>`（若 `count == 0` 直接退出）。
+2. 跳过 `owner_live_chat.blocked == true` 的事件（仍在最后统一 `ack`）。
+3. 按话题合并投送：
+   - 已有话题绑定（`bound.thread_id` 非空）→ 直接续投原线程；
+   - 新话题 → 绑定 `router_state.py bind` 后直投至该项目的常驻总控线程 `<PROJECT_MASTER_THREAD_ID>`（附件下载与源码排查均交由项目总控处理）。
+4. 推进游标：`python3 <REPO_DIR>/scripts/router_state.py ack --lane <lane_name> --last-id <max_event_id>`。
+
+### 5.2 各项目常驻总控规范模板（复制到各业务项目仓 `AGENTS.md`）
+
+- **常驻不归档**：项目常驻总控负责维护本项目的长期上下文与决策记忆，完成单次飞书回复后**不要**执行 `settle`/归档。
+- **单线轻任务自查，并发重任务派子线程**：简单查日志/核配置可在本总控直接闭环；遇到多模块并发修改或重度排障，在本项目下拆分独立子线程执行，完成后由子线程或总控直发一次最终飞书回复。
+- **黄灯拍板必带决策卡片**：凡涉及合入主干、线上发版、改排期或高危变更，直接向主人私密机器人通道发送带 `--actions` 按钮的决策卡片，点击后零中转直投回本总控继续执行：
+  ```bash
+  python3 <REPO_DIR>/scripts/feishu_reply.py \
+    --chat-id "<OWNER_BOT_DM_CHAT_ID>" \
+    --title "<请示标题>" \
+    --source-thread "<当前项目总控线程ID>" \
+    --actions "同意执行=approve|primary,暂缓=defer|default,拒绝=reject|danger" \
+    --text-stdin --execute << 'EOF'
+  <变更背景、风险评估与待拍板结论>
+  EOF
+  ```
 
 ---
 
-## 六、可选：PMO 定时巡检与主动推送节奏
+## 六、项目路由与常驻总控速查表（按需填写你的本地项目）
+
+| 项目名称 | 项目 ID / 工作目录 | 常驻总控线程 ID（可选） | 典型路由关键词 |
+| --- | --- | --- | --- |
+| `<Backend Service>` | `<project-id-1>` | `<backend-master-thread-id>` | `API`, `500`, `deploy`, `server` |
+| `<Desktop Client>` | `<project-id-2>` | `<desktop-master-thread-id>` | `client`, `UI`, `crash`, `installer` |
+| `<PMO / Operations>` | `<project-id-3>` | `<pmo-master-thread-id>` | `roadmap`, `weekly`, `sprint`, `issue` |
+
+---
+
+## 七、可选：PMO 定时巡检与主动推送节奏
 
 - **工作日早间预警（如 10:00）**：扫描当日启动、48 小时内临期、已逾期或停滞超 24 小时的在途任务；仅对绿灯区只读核查主动推进，推送 1 条精简早报至主人私密机器人通道。
 - **每日收口巡检（如 18:00）**：对比派发审计日志（`dispatch-log.jsonl`）与活跃业务线程进展，无证据不结单、不私自改 DDL，汇总「已结单 / 进展更新 / 逾期风险 / 待您一键拍板清单」推送主人本人（**绝不自动外发外部同事或飞书群**）。
