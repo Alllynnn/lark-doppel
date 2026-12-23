@@ -58,6 +58,112 @@ def _prompt_bool(label: str, default: bool = False) -> bool:
     return default
 
 
+def _prompt_choice(label: str, options: List[tuple[str, str]], default_key: str) -> str:
+    """Prompt user to pick one option by 1-based number or key (Enter for default)."""
+    print(label)
+    default_idx = 1
+    for idx, (key, desc) in enumerate(options, 1):
+        mark = " (default)" if key == default_key else ""
+        if key == default_key:
+            default_idx = idx
+        print(f"     {idx}) {desc}{mark}")
+    raw = input(f"   Choose [1-{len(options)} / key, default {default_idx}]: ").strip()
+    if not raw:
+        return default_key
+    if raw.isdigit():
+        n = int(raw)
+        if 1 <= n <= len(options):
+            return options[n - 1][0]
+    for key, _ in options:
+        if raw.lower() == key.lower():
+            return key
+    return raw
+
+
+AUTONOMY_MODE_DESC: Dict[str, str] = {
+    "turbo": "Turbo 自动模式：只读查证 + 常规改码/建单/群回复直接执行并事后汇报，仅红灯高危操作强拦截",
+    "balanced": "Balanced 平衡模式（推荐）：绿灯全自动，黄灯（合 PR/发版/改排期/群公告）干完 95% 弹决策卡等拍板，红灯锁死",
+    "strict": "Strict 谨慎模式：除纯只读查证外，凡改代码、对外发消息、建单均先弹决策卡或出草稿待确认",
+}
+
+COLLEAGUE_ADDRESS_DESC: Dict[str, str] = {
+    "surname_teacher": "姓 + 老师（如 张三 → 张老师）",
+    "last_two_chars": "名字后两字（如 ABB → BB，两字名用全名）",
+    "full_name": "直呼全名",
+}
+
+OWNER_ADDRESS_DESC: Dict[str, str] = {
+    "surname_teacher": "姓 + 老师",
+    "boss": "老板",
+    "first_name": "直呼名字",
+}
+
+REPLY_TONE_DESC: Dict[str, str] = {
+    "concise_direct": "精炼直接（先给结论，再附关键依据）",
+    "warm_polite": "温和礼貌（带自然寒暄与过渡）",
+}
+
+LEAD_ACK_DESC: Dict[str, str] = {
+    "heavy_only": "仅预计耗时 >30s 的复杂排查/改码任务发 1 句自然确认，短问答静默直出最终结果",
+    "silent": "全部静默执行，直接输出最终结果",
+}
+
+SPEED_PROFILE_DESC: Dict[str, str] = {
+    "smart_split": "智能分流（轻问答用低档快回，代码/排障用高档深想）",
+    "fast_economy": "省钱极速（优先低思考档位快速响应）",
+    "deep_quality": "全量深度（默认高思考档位，追求极致准确）",
+}
+
+
+def render_personalized_agents_md(
+    template_text: str,
+    *,
+    repo_dir: Path,
+    owner_name: str,
+    bot_name: str,
+    owner_bot_chat_id: str,
+    persona: Dict[str, Any],
+) -> str:
+    """Render `AGENTS.template.md` with workspace variables and personalized persona rules."""
+    autonomy = str(persona.get("autonomy_mode") or "balanced").strip().lower()
+    colleague_style = str(persona.get("colleague_address_style") or "surname_teacher").strip()
+    owner_style = str(persona.get("owner_address_style") or "surname_teacher").strip()
+    tone = str(persona.get("reply_tone") or "concise_direct").strip()
+    in_thread = bool(persona.get("group_reply_in_thread", True))
+    lead_ack = str(persona.get("lead_ack_policy") or "heavy_only").strip()
+    quiet_hours = str(persona.get("quiet_hours") or "").strip()
+    speed_profile = str(persona.get("model_speed_profile") or "smart_split").strip()
+
+    persona_block = "\n".join(
+        [
+            "## 个性化协作偏好（由 `scripts/setup.py` 自动生成）",
+            "",
+            f"- **执行自治模式**：`{autonomy}` — {AUTONOMY_MODE_DESC.get(autonomy, autonomy)}",
+            f"- **称呼同事方式**：`{colleague_style}` — {COLLEAGUE_ADDRESS_DESC.get(colleague_style, f'自定义：{colleague_style}')}",
+            f"- **称呼主人方式**：`{owner_style}` — {OWNER_ADDRESS_DESC.get(owner_style, f'自定义：{owner_style}')}",
+            f"- **回复语气与篇幅**：`{tone}` — {REPLY_TONE_DESC.get(tone, tone)}",
+            f"- **群聊防刷屏**：{'默认全部进话题回复（不刷群主界面）' if in_thread else '允许直接回复群主界面'}",
+            f"- **先导确认策略**：`{lead_ack}` — {LEAD_ACK_DESC.get(lead_ack, lead_ack)}",
+            f"- **免打扰时段**：{quiet_hours if quiet_hours else '未启用（全天候按规则响应）'}",
+            f"- **响应速度与深度档位**：`{speed_profile}` — {SPEED_PROFILE_DESC.get(speed_profile, speed_profile)}",
+            "",
+            "---",
+            "",
+        ]
+    )
+
+    rendered = (
+        template_text.replace("<REPO_DIR>", str(repo_dir))
+        .replace("<OWNER_NAME>", owner_name or "YourName")
+        .replace("<BOT_NAME>", bot_name or "AvatarBot")
+        .replace("<OWNER_BOT_DM_CHAT_ID>", owner_bot_chat_id or "<OWNER_BOT_DM_CHAT_ID>")
+    )
+    if "\n---\n" in rendered:
+        head, rest = rendered.split("\n---\n", 1)
+        return f"{head}\n---\n\n{persona_block}{rest.lstrip()}"
+    return f"{persona_block}{rendered}"
+
+
 def _write_secure(path: Path, content: str, mode: int = 0o600) -> None:
     platform_compat.atomic_write_text(path, content, mode=mode)
 
@@ -572,7 +678,16 @@ def main() -> int:
     parser.add_argument("--gate-model", default="gpt-4o-mini", help="Layer-2 LLM gate model")
     parser.add_argument("--gate-api-key", default="", help="Optional Layer-2 LLM gate API key (prefer env GATE_API_KEY in scripts)")
     parser.add_argument("--install-launchagent", action="store_true", help="Render macOS LaunchAgent plist")
-    parser.add_argument("--force", action="store_true", help="Overwrite existing config.json / webhook.json / .env")
+    parser.add_argument("--autonomy-mode", default="balanced", choices=["turbo", "balanced", "strict"], help="Execution autonomy mode: turbo / balanced / strict")
+    parser.add_argument("--colleague-address-style", default="surname_teacher", help="How AI addresses colleagues (surname_teacher / last_two_chars / full_name / custom)")
+    parser.add_argument("--owner-address-style", default="surname_teacher", help="How AI addresses owner (surname_teacher / boss / first_name / custom)")
+    parser.add_argument("--reply-tone", default="concise_direct", choices=["concise_direct", "warm_polite"], help="Reply tone preference")
+    parser.add_argument("--no-group-reply-in-thread", action="store_true", help="Allow group replies in main stream instead of topic threads")
+    parser.add_argument("--lead-ack-policy", default="heavy_only", choices=["heavy_only", "silent"], help="Lead acknowledgement policy")
+    parser.add_argument("--quiet-hours", default="", help="Optional quiet hours window, e.g. 22:00-08:30")
+    parser.add_argument("--model-speed-profile", default="smart_split", choices=["smart_split", "fast_economy", "deep_quality"], help="Model speed vs depth preference")
+    parser.add_argument("--agents-md-out", default="", help="Optional path to render personalized AGENTS.md (default: <state_dir>/AGENTS.md)")
+    parser.add_argument("--force", action="store_true", help="Overwrite existing config.json / webhook.json / .env / AGENTS.md")
     parser.add_argument("--doctor", action="store_true", help="Run environment diagnostics only")
     args = parser.parse_args()
 
@@ -604,6 +719,16 @@ def main() -> int:
         gate_model = args.gate_model
         gate_api_key = args.gate_api_key or os.environ.get("GATE_API_KEY", "")
         install_la = args.install_launchagent and (not platform_compat.IS_WINDOWS) and platform.system() == "Darwin"
+        persona: Dict[str, Any] = {
+            "autonomy_mode": args.autonomy_mode,
+            "colleague_address_style": args.colleague_address_style,
+            "owner_address_style": args.owner_address_style,
+            "reply_tone": args.reply_tone,
+            "group_reply_in_thread": not bool(args.no_group_reply_in_thread),
+            "lead_ack_policy": args.lead_ack_policy,
+            "quiet_hours": args.quiet_hours.strip(),
+            "model_speed_profile": args.model_speed_profile,
+        }
     else:
         runtimes = detect_agent_runtimes()
         if runtimes["t3_detected"]:
@@ -633,6 +758,77 @@ def main() -> int:
             if (not platform_compat.IS_WINDOWS and platform.system() == "Darwin")
             else False
         )
+        print("\n--- 7. Personalization & Autonomy Preferences (press Enter for recommended defaults) ---")
+        autonomy_mode = _prompt_choice(
+            "   7a. Execution autonomy mode:",
+            [
+                ("turbo", "Turbo — auto-execute green + routine tasks, block red-light only"),
+                ("balanced", "Balanced — green auto, yellow pauses with approval card, red locked"),
+                ("strict", "Strict — confirm before code edits, external replies, or tickets"),
+            ],
+            args.autonomy_mode,
+        )
+        colleague_address_style = _prompt_choice(
+            "   7b. How should AI address colleagues?",
+            [
+                ("surname_teacher", "Surname + 老师 (e.g. 张老师)"),
+                ("last_two_chars", "Last two characters of given name (e.g. ABB -> BB)"),
+                ("full_name", "Full display name"),
+                ("custom", "Custom style (type on next line)"),
+            ],
+            args.colleague_address_style,
+        )
+        if colleague_address_style == "custom":
+            colleague_address_style = _prompt("      Custom colleague address style", "surname_teacher")
+        owner_address_style = _prompt_choice(
+            "   7c. How should AI address you (the owner)?",
+            [
+                ("surname_teacher", "Surname + 老师"),
+                ("boss", "老板"),
+                ("first_name", "First/given name directly"),
+                ("custom", "Custom style (type on next line)"),
+            ],
+            args.owner_address_style,
+        )
+        if owner_address_style == "custom":
+            owner_address_style = _prompt("      Custom owner address style", "surname_teacher")
+        reply_tone = _prompt_choice(
+            "   7d. Reply tone & conciseness:",
+            [
+                ("concise_direct", "Concise & direct (conclusion first)"),
+                ("warm_polite", "Warm & polite (with brief greeting)"),
+            ],
+            args.reply_tone,
+        )
+        group_reply_in_thread = _prompt_bool("   7e. Keep group replies inside topic threads by default?", default=True)
+        lead_ack_policy = _prompt_choice(
+            "   7f. Lead acknowledgement before heavy tasks:",
+            [
+                ("heavy_only", "Only for heavy >30s investigations (recommended)"),
+                ("silent", "Always silent until final answer is ready"),
+            ],
+            args.lead_ack_policy,
+        )
+        quiet_hours = _prompt("   7g. Optional quiet hours (e.g. 22:00-08:30, Enter to disable)", args.quiet_hours)
+        model_speed_profile = _prompt_choice(
+            "   7h. Model speed vs reasoning depth:",
+            [
+                ("smart_split", "Smart split (fast for Q&A, deep for code/debug)"),
+                ("fast_economy", "Fast & economical (prefer low reasoning)"),
+                ("deep_quality", "Deep quality (prefer high reasoning)"),
+            ],
+            args.model_speed_profile,
+        )
+        persona = {
+            "autonomy_mode": autonomy_mode,
+            "colleague_address_style": colleague_address_style,
+            "owner_address_style": owner_address_style,
+            "reply_tone": reply_tone,
+            "group_reply_in_thread": group_reply_in_thread,
+            "lead_ack_policy": lead_ack_policy,
+            "quiet_hours": quiet_hours.strip(),
+            "model_speed_profile": model_speed_profile,
+        }
 
     state_dir.mkdir(parents=True, exist_ok=True)
 
@@ -669,6 +865,13 @@ def main() -> int:
         cfg["bot_identity"]["mention_names"] = [bot_name]
         cfg["auto_shard_pool"]["auto_bindings_file"] = str(state_dir / "auto-bindings.json")
         cfg["pmo_collaboration"]["dispatch_log_file"] = str(state_dir / "dispatch-log.jsonl")
+        cfg["persona"] = persona
+        cfg.setdefault("permissions", {}).setdefault("reply_threading_policy", {})["default_group_reply_in_thread"] = bool(
+            persona["group_reply_in_thread"]
+        )
+        cfg.setdefault("interactive_cards", {})["auto_decision_actions_enabled"] = (
+            str(persona["autonomy_mode"]).lower() != "turbo"
+        )
         config_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         print(
             f"[OK]   Wrote {config_path} "
@@ -710,6 +913,25 @@ def main() -> int:
         }
         _write_secure(webhook_path, json.dumps(wh_obj, ensure_ascii=False, indent=2) + "\n", mode=0o600)
         print(f"[OK]   Wrote {webhook_path} (mode 600)")
+
+    # 3b. Render personalized AGENTS.md from templates/AGENTS.template.md
+    agents_md_path = Path(args.agents_md_out).expanduser() if args.agents_md_out else (state_dir / "AGENTS.md")
+    template_path = REPO_ROOT / "templates" / "AGENTS.template.md"
+    if template_path.is_file():
+        if agents_md_path.is_file() and not args.force:
+            print(f"[SKIP] {agents_md_path} already exists (pass --force to overwrite).")
+        else:
+            agents_md_path.parent.mkdir(parents=True, exist_ok=True)
+            rendered_agents = render_personalized_agents_md(
+                template_path.read_text(encoding="utf-8"),
+                repo_dir=REPO_ROOT,
+                owner_name=owner_name,
+                bot_name=bot_name,
+                owner_bot_chat_id=owner_bot_chat_id,
+                persona=persona,
+            )
+            agents_md_path.write_text(rendered_agents, encoding="utf-8")
+            print(f"[OK]   Rendered personalized {agents_md_path} (autonomy={persona['autonomy_mode']}, colleague={persona['colleague_address_style']})")
 
     # 4. Optional macOS LaunchAgent plist / Windows Task Scheduler guidance
     if platform_compat.IS_WINDOWS:

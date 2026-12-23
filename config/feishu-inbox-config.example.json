@@ -194,6 +194,16 @@
     "callback_bus_enabled": false,
     "authorized_open_ids": []
   },
+  "persona": {
+    "autonomy_mode": "balanced",
+    "colleague_address_style": "surname_teacher",
+    "owner_address_style": "surname_teacher",
+    "reply_tone": "concise_direct",
+    "group_reply_in_thread": true,
+    "lead_ack_policy": "heavy_only",
+    "quiet_hours": "",
+    "model_speed_profile": "smart_split"
+  },
   "fast_l0": {
     "enabled": false,
     "deterministic_commands": true,
