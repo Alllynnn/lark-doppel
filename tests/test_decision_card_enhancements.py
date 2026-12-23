@@ -198,6 +198,82 @@ class TestDecisionCardEnhancements(unittest.TestCase):
         self.assertIn("先暂缓合并，等我晚点看下 diff", dispatched[1][1])
         self.assertIn("已提交意见", updated[1][2])
 
+        # 3) Empty custom reply is rejected without dispatching
+        ev_empty_custom = {
+            "event_id": "ev-custom-empty-1",
+            "operator_id": "ou_owner_1",
+            "message_id": "om_card_choice_3",
+            "token": "tok_choice_3",
+            "action_value": json.dumps(
+                {
+                    "kind": "avatar_decision_custom",
+                    "decision_id": "dec_903",
+                    "source_thread": "mcp:worker-903",
+                },
+                ensure_ascii=False,
+            ),
+            "form_value": json.dumps({"custom_reply": "   "}),
+        }
+        res_empty = card_action_handler.handle_card_action_event(
+            ev_empty_custom,
+            cfg,
+            send_fn=lambda tid, msg: (dispatched.append((tid, msg)) or (True, {"runId": "r-empty"}, "")),
+            update_card_fn=lambda tok, mid, body, title: (updated.append((tok, mid, title, body)) or (True, "ok")),
+        )
+        self.assertFalse(res_empty["ok"])
+        self.assertEqual(res_empty["reason"], "empty_custom_opinion")
+        self.assertEqual(len(dispatched), 2)
+
+    def test_supervise_consume_loop_reconnects_locks_and_restores_signals(self) -> None:
+        import signal
+
+        calls = {"n": 0}
+        logs: list[str] = []
+        sleeps: list[float] = []
+        orig_sigint = signal.getsignal(signal.SIGINT)
+
+        def _fake_consume(_cfg_path, *, log_fn=None, stop_state=None):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return 1
+            if stop_state is not None:
+                stop_state["stopped_by_signal"] = True
+            return 0
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            lock_path = td_path / "card-action-handler.lock"
+            rc = card_action_handler.supervise_consume_loop(
+                td_path / "config.json",
+                lock_file=lock_path,
+                min_backoff=0.2,
+                max_backoff=0.4,
+                consume_fn=_fake_consume,
+                sleep_fn=sleeps.append,
+                log_fn=logs.append,
+            )
+            self.assertEqual(rc, 0)
+            self.assertEqual(calls["n"], 2)
+            self.assertEqual(sleeps, [0.2])
+            self.assertTrue(any("reconnecting" in line for line in logs))
+            self.assertTrue(any("stopped by signal" in line for line in logs))
+            self.assertEqual(signal.getsignal(signal.SIGINT), orig_sigint)
+
+            # Single-instance lock prevents a second overlapping supervisor from running
+            import platform_compat
+
+            second_logs: list[str] = []
+            with open(lock_path, "a+", encoding="utf-8") as held_fh:
+                with platform_compat.file_lock(held_fh, exclusive=True, non_blocking=True):
+                    rc2 = card_action_handler.supervise_consume_loop(
+                        td_path / "config.json",
+                        lock_file=lock_path,
+                        consume_fn=lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("should not run")),
+                        log_fn=second_logs.append,
+                    )
+            self.assertEqual(rc2, 0)
+            self.assertTrue(any("already running" in line for line in second_logs))
+
     def test_consume_loop_utf8_kwargs_and_auto_reconnect_backoff(self) -> None:
         class _FakeProc:
             def __init__(self, lines: list[str], rc: int = 0) -> None:

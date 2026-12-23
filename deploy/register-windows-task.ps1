@@ -20,7 +20,9 @@ param(
     [switch]$Install,
     [switch]$Uninstall,
     [switch]$Status,
+    [switch]$WithCardCallback,
     [string]$TaskName = "FeishuAIAvatarDaemon",
+    [Alias("CardCallbackTaskName")]
     [string]$CardTaskName = "FeishuAIAvatarCardCallback",
     [switch]$SkipCardCallback,
     [string]$PythonPath = "",
@@ -30,6 +32,11 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+
+if ($WithCardCallback -and $SkipCardCallback) {
+    throw "Cannot specify both -WithCardCallback and -SkipCardCallback."
+}
+$ManageCardCallback = -not $SkipCardCallback
 
 $RepoDir = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $DaemonScript = Join-Path $RepoDir "scripts\feishu_inbox_daemon.py"
@@ -334,6 +341,7 @@ function Show-Usage {
     Write-Host "  powershell -ExecutionPolicy Bypass -File deploy\register-windows-task.ps1 -Status"
     Write-Host "  powershell -ExecutionPolicy Bypass -File deploy\register-windows-task.ps1 -Uninstall"
     Write-Host "Options:"
+    Write-Host "  -WithCardCallback   Explicitly include the card callback listener (enabled by default)"
     Write-Host "  -SkipCardCallback   Manage only the inbox daemon task without the card callback listener"
 }
 
@@ -352,7 +360,7 @@ $SchtasksBin = if (-not [string]::IsNullOrWhiteSpace($env:FEISHU_AVATAR_SCHTASKS
 if ($Status) {
     $daemonRc = Show-SingleAvatarTaskStatus -Name $TaskName -TaskLogFile $LogFile -UseCmdlet $hasScheduledTasksCmdlet
     $cardRc = 0
-    if (-not $SkipCardCallback) {
+    if ($ManageCardCallback) {
         Write-Host ""
         $cardRc = Show-SingleAvatarTaskStatus -Name $CardTaskName -TaskLogFile $CardLogFile -UseCmdlet $hasScheduledTasksCmdlet
     }
@@ -364,7 +372,7 @@ if ($Status) {
 
 if ($Uninstall) {
     $daemonRc = Uninstall-SingleAvatarTask -Name $TaskName -UseCmdlet $hasScheduledTasksCmdlet -IgnoreMissing $false
-    if (-not $SkipCardCallback) {
+    if ($ManageCardCallback) {
         $null = Uninstall-SingleAvatarTask -Name $CardTaskName -UseCmdlet $hasScheduledTasksCmdlet -IgnoreMissing $true
     }
     exit $daemonRc
@@ -374,7 +382,7 @@ if ($Install) {
     if (-not (Test-Path $DaemonScript)) {
         throw "Daemon script not found at $DaemonScript"
     }
-    if (-not $SkipCardCallback -and -not (Test-Path $CardCallbackScript)) {
+    if ($ManageCardCallback -and -not (Test-Path $CardCallbackScript)) {
         throw "Card callback script not found at $CardCallbackScript"
     }
     if (-not (Test-Path $StateDir)) {
@@ -396,9 +404,9 @@ if ($Install) {
         -UseCmdlet $hasScheduledTasksCmdlet `
         -SkipStart ([bool]$NoStart)
 
-    if (-not $SkipCardCallback) {
+    if ($ManageCardCallback) {
         Write-Host ""
-        $cardArgs = "-X utf8 -u `"$CardCallbackScript`" --consume --reconnect --config `"$ConfigFile`" --log-file `"$CardLogFile`""
+        $cardArgs = "-X utf8 -u `"$CardCallbackScript`" --consume --reconnect --state-dir `"$StateDir`" --config `"$ConfigFile`" --log-file `"$CardLogFile`""
         $null = Install-SingleAvatarTask `
             -Name $CardTaskName `
             -Description "Feishu AI Avatar interactive card callback listener (windowless pythonw.exe)" `
@@ -414,5 +422,9 @@ if ($Install) {
     Write-Host ""
     Write-Host "Useful commands:"
     Write-Host "  Check status : powershell -ExecutionPolicy Bypass -File deploy\register-windows-task.ps1 -Status"
+    Write-Host "  Tail logs    : Get-Content -Path `"$LogFile`" -Encoding UTF8 -Wait"
+    if ($ManageCardCallback) {
+        Write-Host "  Card CB log  : Get-Content -Path `"$CardLogFile`" -Encoding UTF8 -Wait"
+    }
     Write-Host "  Uninstall    : powershell -ExecutionPolicy Bypass -File deploy\register-windows-task.ps1 -Uninstall"
 }

@@ -10,20 +10,24 @@ and updates the card in-place so buttons cannot be double-clicked.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
+import os
 import signal
 import subprocess
 import sys
 import threading
 import time
+import traceback
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional, Set, Tuple
+from typing import Any, Callable, Dict, Iterator, Optional, Set, Tuple
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+import avatar_paths  # noqa: E402
 import feishu_reply  # noqa: E402
 import platform_compat  # noqa: E402
 import router_state  # noqa: E402
@@ -570,6 +574,7 @@ def consume_loop(
     reconnect_delay: float = 3.0,
     max_reconnect_delay: float = 30.0,
     sleep_fn: Optional[Callable[[float], None]] = None,
+    stop_state: Optional[Dict[str, bool]] = None,
 ) -> int:
     """Long-running consumer attached to `lark-cli event consume card.action.trigger --as bot`."""
     logger = log_fn or _log
@@ -592,7 +597,10 @@ def consume_loop(
             raise _GracefulStop(signum)
 
     if is_main_thread:
-        for sig in (signal.SIGTERM, signal.SIGINT):
+        for sig_name in ("SIGTERM", "SIGINT", "SIGBREAK"):
+            sig = getattr(signal, sig_name, None)
+            if sig is None:
+                continue
             try:
                 prev_handlers[sig] = signal.getsignal(sig)
                 signal.signal(sig, _on_signal)
@@ -708,31 +716,173 @@ def consume_loop(
                     pass
 
     if stop_requested:
+        if stop_state is not None:
+            stop_state["stopped_by_signal"] = True
         return 0
     return rc if isinstance(rc, int) else 1
+
+
+@contextlib.contextmanager
+def _single_instance_lock(
+    lock_file: Optional[Path],
+    logger: Callable[[str], None],
+) -> Iterator[bool]:
+    """Acquire a non-blocking cross-platform single-instance file lock; yields False if busy."""
+    if lock_file is None:
+        yield True
+        return
+    with contextlib.ExitStack() as stack:
+        lock_file.parent.mkdir(parents=True, exist_ok=True)
+        lock_fh = stack.enter_context(open(lock_file, "a+", encoding="utf-8"))
+        try:
+            stack.enter_context(platform_compat.file_lock(lock_fh, exclusive=True, non_blocking=True))
+        except BlockingIOError:
+            logger("Another card_action_handler instance is already running; exiting.")
+            yield False
+            return
+        try:
+            lock_fh.seek(0)
+            lock_fh.truncate()
+            lock_fh.write(f"{os.getpid()}\n")
+            lock_fh.flush()
+        except OSError:
+            pass
+        yield True
+
+
+def supervise_consume_loop(
+    cfg_path: Path,
+    *,
+    lock_file: Optional[Path] = None,
+    min_backoff: float = 3.0,
+    max_backoff: float = 30.0,
+    consume_fn: Optional[Callable[..., int]] = None,
+    sleep_fn: Optional[Callable[[float], None]] = None,
+    log_fn: Optional[Callable[[str], None]] = None,
+) -> int:
+    """Supervise `consume_loop` with single-instance lock & reconnect backoff for background services."""
+    logger = log_fn or _log
+    runner = consume_fn or consume_loop
+    sleeper = sleep_fn or time.sleep
+    stop_flag = False
+    is_main_thread = threading.current_thread() is threading.main_thread()
+    prev_handlers: Dict[int, Any] = {}
+
+    def _on_stop(_signum: int, _frame: Any) -> None:
+        nonlocal stop_flag
+        stop_flag = True
+
+    with _single_instance_lock(lock_file, logger) as acquired:
+        if not acquired:
+            return 0
+
+        if is_main_thread:
+            for sig_name in ("SIGINT", "SIGTERM", "SIGBREAK"):
+                sig = getattr(signal, sig_name, None)
+                if sig is None:
+                    continue
+                try:
+                    prev_handlers[sig] = signal.getsignal(sig)
+                except Exception:
+                    pass
+
+        logger(f"starting supervised card.action.trigger consumer pid={os.getpid()} config={cfg_path}")
+        backoff = max(0.05, float(min_backoff))
+        max_delay = max(backoff, float(max_backoff))
+        try:
+            while not stop_flag:
+                started = time.monotonic()
+                stop_state: Dict[str, bool] = {"stopped_by_signal": False}
+                try:
+                    rc = runner(cfg_path, log_fn=logger, stop_state=stop_state)
+                except Exception as exc:
+                    logger(f"consume_loop raised unhandled error: {exc}\n{traceback.format_exc()}")
+                    rc = 1
+                elapsed = time.monotonic() - started
+                if stop_state.get("stopped_by_signal"):
+                    logger(f"consume_loop stopped by signal (rc={rc}, ran {elapsed:.1f}s); stopping supervisor")
+                    return 0
+                if elapsed >= 60.0:
+                    backoff = max(0.05, float(min_backoff))
+                logger(f"consume_loop exited (rc={rc}, ran {elapsed:.1f}s); reconnecting in {backoff:.1f}s")
+                if is_main_thread:
+                    platform_compat.register_shutdown_signals(_on_stop)
+                remaining = backoff
+                while not stop_flag and remaining > 0.0:
+                    chunk = min(0.5, remaining)
+                    try:
+                        sleeper(chunk)
+                    except (_GracefulStop, KeyboardInterrupt):
+                        stop_flag = True
+                        break
+                    remaining -= chunk
+                backoff = min(max_delay, backoff * 2.0)
+            return 0
+        finally:
+            if is_main_thread:
+                for sig, prev in prev_handlers.items():
+                    try:
+                        signal.signal(sig, prev)
+                    except Exception:
+                        pass
 
 
 def main() -> int:
     platform_compat.ensure_utf8_stdio()
     parser = argparse.ArgumentParser(description="Feishu interactive card button callback handler")
     parser.add_argument("--config", default=str(DEFAULT_CONFIG_PATH))
+    parser.add_argument("--state-dir", default="", help="Override state directory for config/lock/logs")
     parser.add_argument("--consume", action="store_true", help="Attach to `lark-cli event consume card.action.trigger --as bot`")
+    parser.add_argument("--supervise", action="store_true", help="Run `--consume` in a single-instance auto-reconnect loop (for background tasks)")
     parser.add_argument("--reconnect", action="store_true", help="Auto-reconnect with exponential backoff when the consumer exits unexpectedly")
     parser.add_argument("--reconnect-delay", type=float, default=3.0, help="Initial reconnect backoff delay in seconds (default: 3.0)")
-    parser.add_argument("--log-file", default="", help="Optional UTF-8 log file path (recommended under Windows pythonw.exe)")
+    parser.add_argument("--log-file", default="", help="Optional UTF-8 log file path (auto-used under Windows pythonw.exe)")
     parser.add_argument("--event-json", default="", help="Process a single event JSON payload (for testing)")
     args = parser.parse_args()
 
-    cfg_path = Path(args.config).expanduser()
-    log_path = Path(args.log_file).expanduser() if str(args.log_file or "").strip() else None
+    state_dir_arg = str(args.state_dir or "").strip()
+    if state_dir_arg:
+        state_dir = Path(state_dir_arg).expanduser()
+        state_dir.mkdir(parents=True, exist_ok=True)
+        os.environ["FEISHU_AVATAR_STATE_DIR"] = str(state_dir)
+        cfg_path = (state_dir / "config.json") if args.config == str(DEFAULT_CONFIG_PATH) else Path(args.config).expanduser()
+    else:
+        cfg_path = Path(args.config).expanduser()
+        state_dir = avatar_paths.get_state_dir()
+
+    log_file_arg = str(args.log_file or "").strip()
+    if not log_file_arg and (sys.stdout is None or sys.stderr is None):
+        log_file_arg = str(state_dir / "card-action.log")
+    log_path = Path(log_file_arg).expanduser() if log_file_arg else None
     logger = _make_logger(log_path) if log_path is not None else None
+    lock_file = state_dir / "card-action-handler.lock"
+
+    if args.supervise:
+        return supervise_consume_loop(
+            cfg_path,
+            lock_file=lock_file,
+            min_backoff=float(args.reconnect_delay),
+            log_fn=logger,
+        )
     if args.consume:
+        if args.reconnect:
+            with _single_instance_lock(lock_file, logger or _log) as acquired:
+                if not acquired:
+                    return 0
+                if logger is not None:
+                    logger(f"starting card callback consumer config={cfg_path} reconnect=True")
+                return consume_loop(
+                    cfg_path,
+                    log_fn=logger,
+                    reconnect=True,
+                    reconnect_delay=float(args.reconnect_delay),
+                )
         if logger is not None:
-            logger(f"starting card callback consumer config={cfg_path} reconnect={bool(args.reconnect)}")
+            logger(f"starting card callback consumer config={cfg_path} reconnect=False")
         return consume_loop(
             cfg_path,
             log_fn=logger,
-            reconnect=bool(args.reconnect),
+            reconnect=False,
             reconnect_delay=float(args.reconnect_delay),
         )
     if args.event_json:

@@ -289,7 +289,7 @@ class TestWindowsCompat(unittest.TestCase):
                     mock.patch("shutil.which", return_value=None),
                     mock.patch.dict(
                         os.environ,
-                        {"APPDATA": str(appdata), "LOCALAPPDATA": str(root / "Local"), "USERPROFILE": str(root)},
+                        {"LARK_CLI_BIN": str(npm_cli), "APPDATA": str(root / "EmptyAppData")},
                         clear=False,
                     ),
                 ):
@@ -299,7 +299,17 @@ class TestWindowsCompat(unittest.TestCase):
                     mock.patch("shutil.which", return_value=None),
                     mock.patch.dict(
                         os.environ,
-                        {"APPDATA": str(root / "EmptyAppData"), "LOCALAPPDATA": str(root / "EmptyLocal"), "USERPROFILE": str(root / "EmptyUser")},
+                        {"LARK_CLI_BIN": "", "APPDATA": str(appdata), "LOCALAPPDATA": str(root / "Local"), "USERPROFILE": str(root)},
+                        clear=False,
+                    ),
+                ):
+                    self.assertEqual(platform_compat.find_lark_cli(), str(npm_cli))
+
+                with (
+                    mock.patch("shutil.which", return_value=None),
+                    mock.patch.dict(
+                        os.environ,
+                        {"LARK_CLI_BIN": "", "APPDATA": str(root / "EmptyAppData"), "LOCALAPPDATA": str(root / "EmptyLocal"), "USERPROFILE": str(root / "EmptyUser")},
                         clear=False,
                     ),
                 ):
@@ -833,6 +843,68 @@ class TestWindowsCompat(unittest.TestCase):
                 msg=f"expected -Uninstall to continue after /End stderr and succeed, got {proc_uninst.returncode}\nstdout={proc_uninst.stdout}\nstderr={proc_uninst.stderr}",
             )
             self.assertIn("Deleted task", proc_uninst.stdout)
+
+            # (c) -WithCardCallback installs and uninstalls both daemon and card callback tasks
+            proc_cb = subprocess.run(
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    str(task_ps1),
+                    "-Install",
+                    "-WithCardCallback",
+                    "-NoStart",
+                    "-UseSchtasks",
+                    "-TaskName",
+                    "FeishuAIAvatarTestStub",
+                    "-CardCallbackTaskName",
+                    "FeishuAIAvatarCardCBTestStub",
+                    "-PythonPath",
+                    sys.executable,
+                    "-StateDir",
+                    str(state_dir),
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=env,
+                timeout=30,
+                **platform_compat.subprocess_hidden_kwargs(),
+            )
+            self.assertEqual(proc_cb.returncode, 0, msg=f"stdout={proc_cb.stdout}\nstderr={proc_cb.stderr}")
+            self.assertIn("FeishuAIAvatarTestStub", proc_cb.stdout)
+            self.assertIn("FeishuAIAvatarCardCBTestStub", proc_cb.stdout)
+            self.assertIn("--consume --reconnect", proc_cb.stdout)
+
+            proc_cb_uninst = subprocess.run(
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    str(task_ps1),
+                    "-Uninstall",
+                    "-WithCardCallback",
+                    "-UseSchtasks",
+                    "-TaskName",
+                    "FeishuAIAvatarTestStub",
+                    "-CardCallbackTaskName",
+                    "FeishuAIAvatarCardCBTestStub",
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=env,
+                timeout=30,
+                **platform_compat.subprocess_hidden_kwargs(),
+            )
+            self.assertEqual(proc_cb_uninst.returncode, 0, msg=f"stdout={proc_cb_uninst.stdout}\nstderr={proc_cb_uninst.stderr}")
+            self.assertIn("FeishuAIAvatarCardCBTestStub", proc_cb_uninst.stdout)
 
 
 if __name__ == "__main__":
