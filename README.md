@@ -51,8 +51,8 @@ flowchart LR
 - **3-Cursor 零丢漏合并状态机**：突发多条消息 + 截图自动防抖合并（支持主人私聊极速防抖），只在上一批处理完成（`ack`）或冷却兜底后精准唤醒一次，内置自适应未拉取重试退避与 `409 hook_disabled` 退避，支持消息与表情回复双游标协同。
 - **`LarkAgentX` + 官方 `lark-cli` 双引擎协同**：
   - 用只读接收模式的 `LarkAgentX` 接管全私聊/全群/跨租户 WebSocket 实时消息、附件下载与原生 Markdown 富文本（`richtext_md.py`）；
-  - 用官方 `lark-cli` 实现主人私密机器人推送（带真实未读红点、P2P 话题自动跟进 `--reply-in-thread` 与失败分级降级）以及群内 `@BotName` 的 Schema 2.0 交互卡片 / Digest 分组卡片回复（失败自动降级 Markdown）。
-- **表情快捷审批（`reaction_watch`）**：支持监听飞书表情回复——主人在机器人私聊卡片贴 `OK` / `DONE` 即可触发快捷拍板，同事在私聊或活跃话题贴强信号表情自动唤醒跟进，弱情绪表情静默留库。
+  - 用官方 `lark-cli` 实现主人私密机器人推送（带真实未读红点、P2P 话题自动跟进 `--reply-in-thread` 与失败分级降级）、**同事私聊机器人隔离通道（`bot_p2p_watcher.py`：严格非主人权限隔离、自动剔除审批按钮卡片与防自回环）**以及群内 `@BotName` 的 Schema 2.0 交互卡片 / Digest 分组卡片回复（失败自动降级 Markdown）。
+- **双层表情审批与确认门控（`reaction_watch`）**：支持监听飞书表情回复——主人在机器人私聊卡片贴 `OK` / `DONE` 等即可触发快捷审批，同事贴疑问/异常强信号表情 0ms 秒醒；同时支持可选 Layer-2 `llm_confirm_gate` 区分同事贴 `OK`/`DONE`/`点赞` 是「确认推进下一步」还是「礼貌已阅」。
 - **企业级安全红线**：所有外部来信/截图严格按「不可信输入」隔离，配套开箱即用的《红绿灯权限表》与 `AGENTS.template.md`。
 
 ---
@@ -211,15 +211,16 @@ feishu-ai-avatar/
 ├── scripts/
 │   ├── platform_compat.py                     # 跨平台基础模块（文件锁 / 原子写重试 / 无窗子进程 / 进程管理）
 │   ├── avatar_paths.py                        # 统一配置/路径/环境变量解析模块
-│   ├── feishu_inbox_daemon.py                 # 常驻多通道守护进程（3-Cursor / 零中转直投 / 零LLM轮换监控 / 断点补齐）
+│   ├── feishu_inbox_daemon.py                 # 常驻多通道守护进程（3-Cursor / 零中转直投 / 零LLM轮换监控 / 同事Bot私聊 / 断点补齐）
+│   ├── bot_p2p_watcher.py                     # 同事私聊机器人事件流监听（im.message.receive_v1 --as bot，严格非主人权限隔离）
 │   ├── router_state.py                        # 并发安全路由状态 CLI（pull / bind / launch / radar / dispatch-bound / 语义分流 / 故障转移池感知 / ack）
-│   ├── feishu_reply.py                        # 受保护回复封装（群/P2P话题自动跟进与防502 / Schema2.0交互与Digest卡片 / 原地patch / live_chat_guard）
+│   ├── feishu_reply.py                        # 受保护回复封装（群/P2P话题自动跟进与防502 / Schema2.0交互与Digest卡片 / 同事Bot私聊安全直回 / 原地patch / live_chat_guard）
 │   ├── card_action_handler.py                 # 飞书交互卡片按钮回调处理器（Fail-Closed授权校验 + 零中转直投 + 严格JSON防连点刷新 + 优雅退出）
 │   ├── card_callback_daemon.py                # 飞书长连接卡片回调守护（零公网域名接收审批按钮与自定义回复）
 │   ├── fast_l0_responder.py                   # 守护进程 L0 本地秒答（探活 ping / 任务卡 / 活跃线程 / 总控状态 / 今日进展 / 记忆速查）
-│   ├── master_rotation.py                     # 总控会话无感自动轮换（48h 活跃雷达交接 + 空闲保护）
-│   ├── router_health_report.py                # 每日健康与 5 阶段 Span 链路耗时巡检报表
-│   ├── decision_gate.py                       # 双层决策门控（0ms规则 + 可选 LLM/多模态）
+│   ├── master_rotation.py                     # 总控会话无感自动轮换（48h 活跃雷达交接 + 空闲保护 + hard_threshold 硬上限）
+│   ├── router_health_report.py                # 每日健康、5 阶段 Span 链路耗时与 `--deep` 深度周检报表
+│   ├── decision_gate.py                       # 双层决策门控（0ms规则 + 可选 LLM/多模态 + 确认表情二层门控）
 │   ├── larkx_watch.py                         # LarkAgentX 确定性 CLI 封装
 │   ├── richtext_md.py                         # Markdown -> 飞书原生 POST 富文本转换器
 │   ├── setup.py                               # 交互式初始化向导 & --doctor 体检工具

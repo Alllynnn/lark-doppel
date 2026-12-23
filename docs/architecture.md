@@ -76,7 +76,8 @@ flowchart LR
   - **L2 轻重分流专职执行线程（Worker Threads）**：纯只读外部查询（`l2_readonly_light`）以低思考档位快查快回；凡涉及读改代码、SSH/部署、媒体下载或复杂排障（`l2_heavy_exec`），前台总控 10～20 秒精准派发至对应真实代码仓的独立执行线程，由其独立查证并直接调用 `feishu_reply.py --execute` 回复原飞书会话/话题（支持 `--progress-stage` 进度条、`--actions` / `--decision-id` 交互按钮卡片与 `--update-message-id` 原地刷新）。
   - **控制面零中转直投（Zero-Hop Direct Dispatch）与卡片回调闭环**：配置 `fast_path.zero_hop_direct_dispatch` 后，已绑定群话题、主人私聊引用/多轮话题追问（四层回溯 `sent_msg_id` → `om-id-cache.json` → SQLite `±20s` → `topic_root_dispatch`，自动优先查 `parent_id` 再回退 `root_id`）与唯一活跃卡片短确认词（含冲突窗口与人工插话保护）均由守护进程直接调用 `t3 thread send`（<1 秒零 LLM 中转）投送目标线程，遇瞬时异常自动回落 Webhook；搭配 `card_action_handler.py` / `card_callback_daemon.py` 支持 Fail-Closed 授权校验（兼容 `operator_id` 顶层及嵌套结构）、严格 JSON 响应校验的卡片原地更新，以及带 `stderr` 异步排空与先关 `stdin` 再 `SIGTERM` 的优雅退出。
   - **账号故障转移感知与多 Provider 自适应拉起**：`router_state.py launch` 默认 `--provider auto`，动态调用 `resolve_active_provider` 并自动感知可选的 `T3_FAILOVER_ACTIVE_POOL_FILE`（`active-pool.json`）健康快照，自动跳过已耗尽/冷却的 Provider 并兼容不同 Provider 的模型命名与思考档位参数；`pull`/`ack` 同时维护系统告警时间戳游标（`last_processed_alert_ts`）防止陈旧告警重复弹出，并提供 `router_state.py radar` 独立查询 48h 活跃线程雷达。
-  - **长效防膨胀与 5 阶段耗时雷达**：① `pull` 自动注入 48 小时活跃线程雷达与增强型上下文窗口（默认 16 条 × 400 字）；② 守护进程内置事件驱动零 Token 轮换监控（`auto_rotation`）+ `master_rotation.py` 空闲保护（`min_idle_secs`）按 90 轮阈值无感轮换总控；③ `router_health_report.py` 支持 5 阶段 Span 链路埋点分析（`ingest / wake / startup / routing / execution`）。
+  - **长效防膨胀、硬上限轮换与深度周检雷达**：① `pull` 自动注入 48 小时活跃线程雷达与增强型上下文窗口（默认 16 条 × 400 字）；② 守护进程内置事件驱动零 Token 轮换监控（`auto_rotation`）+ `master_rotation.py` 空闲保护（`min_idle_secs`）与防饿死硬上限（`hard_threshold`，达到后即使不满足空闲时长也安全轮换）；③ `router_health_report.py` 支持 5 阶段 Span 链路埋点分析（`ingest / wake / startup / routing / execution`）及 `--deep` 全窗深度巡检（逐日趋势、潜在漏回核对、决策门控指标、审批卡片闭环率、同事 Bot 私聊权限隔离审计与绑定陈旧度）。
+  - **同事私聊机器人隔离通道（`bot_p2p_watcher.py`）**：可选开启 `bot_p2p_dm.enabled` 后，守护进程通过 `lark-cli event consume im.message.receive_v1 --as bot` 接收同事直连机器人的私聊（`oc_*`），严格排除主人私聊与机器人自回环，使用独立单调游标 `bot_p2p_id` 接入 3-Cursor 调度，并在 `router_state.py` 与 `feishu_reply.py` 强制执行非主人权限隔离（`is_owner=False`、跳过 L0 主人指令、自动剥离审批 `--actions` 按钮，且禁止 `--as user` 越权发送）。
   - **群话题自动绑定（`topic:*`），私聊绝不死绑**：群话题通过 `auto-bindings.json` 自动复用原执行线程；P2P 私聊结合 `recent_chat_context` 与 `dispatch-log.jsonl` 动态判断是旧事延续还是开启新话题，避免私聊串味。
 
 ### 2. 双层决策门控（`decision_gate.py`）
@@ -89,7 +90,7 @@ flowchart LR
   - 飞书「当前版本不支持查看此消息」降级占位 → 先自动补拉原文，失败仍 `WAKE` 防误杀
   - 纯表情 / 活跃话题内纯致谢（「谢谢」「收到」「OK」）→ `IGNORE`
   - 明确 `@BotName`、配置机器人名句首触发词（如 `AvatarBot，帮我查下`，带标点边界避免正文误触发）、`@主人 ai ...`、`ai ...`、AI/机器人活跃话题内追问 → `WAKE`
-  - 表情回复（`reaction_watch`）：主人对机器人卡片贴 `OK`/`DONE` → 快捷审批 `WAKE`；同事在私聊或活跃话题对我方消息贴强信号表情 → `WAKE`；弱情绪表情（`LAUGH`/`HEART` 等）静默留库。
+  - 表情回复（`reaction_watch`）：主人对机器人卡片贴 `owner_approval_emojis`（`OK`/`DONE`/`THUMBSUP` 等）→ 快捷审批 0ms `WAKE`；同事对我方消息/活跃话题贴强异常/疑问信号表情（`QUESTION`/`CROSS`/`URGENT` 等）→ 0ms `WAKE`；同事贴确认类表情（`OK`/`DONE`/`THUMBSUP` 等）默认静默留库，开启可选 Layer-2 `reaction_watch.llm_confirm_gate` 后由快速决策模型结合原消息与上下文区分「确认推进下一步」（`WAKE`）与「礼貌已阅/致谢」（`IGNORE`）。
 - **Layer 2（可选 LLM / 多模态门控）**：
   - 支持任意 OpenAI 兼容 `/chat/completions` 接口（如 `gpt-4o-mini`、`gemini-2.5-flash` 等），或支持原生多模态图片/语音/视频/PDF 文档的 `/decisions` 端点，并区分需跟进工作请求与单向知会公告（`fyi_notice`）。
   - **严格 Fail-Open**：超时、网络异常、未配 Key、文件超限或低置信度 `IGNORE` 一律安全放行，宁可多唤醒一次，绝不漏掉工作求助。

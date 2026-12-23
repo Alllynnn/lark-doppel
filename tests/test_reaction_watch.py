@@ -170,10 +170,15 @@ class TestReactionWatch(unittest.TestCase):
                     now_ts=now,
                 )
 
-            # 1. P2P colleague DONE on our message -> WAKE
-            d1 = eval_r()
-            self.assertEqual(d1["action"], "WAKE")
-            self.assertEqual(d1["category"], "p2p_reaction_signal")
+            # 1a. P2P colleague confirmation/ack emojis (DONE/OK/GET/THUMBSUP) -> IGNORE when llm_confirm_gate disabled
+            for ack_emoji in ("DONE", "OK", "Get", "THUMBSUP", "YES"):
+                self.assertEqual(eval_r(emoji_type=ack_emoji)["action"], "IGNORE")
+
+            # 1b. P2P colleague strong alert/question emojis on our message -> WAKE (0ms Layer-1)
+            for strong_emoji in ("QUESTION", "CROSS", "URGENT"):
+                d1 = eval_r(emoji_type=strong_emoji)
+                self.assertEqual(d1["action"], "WAKE")
+                self.assertEqual(d1["category"], "p2p_reaction_signal")
 
             # 2. P2P colleague weak emoji (LAUGH / HEART) -> IGNORE
             self.assertEqual(eval_r(emoji_type="LAUGH")["action"], "IGNORE")
@@ -181,23 +186,24 @@ class TestReactionWatch(unittest.TestCase):
 
             # 3. P2P colleague reacting to their own message -> IGNORE
             self.assertEqual(
-                eval_r(target_direction="in", target_sender_id=self.colleague_uid)["action"],
+                eval_r(emoji_type="QUESTION", target_direction="in", target_sender_id=self.colleague_uid)["action"],
                 "IGNORE",
             )
 
-            # 4. Owner reacting OK to bot DM card -> WAKE (quick approval)
-            d_app = eval_r(
-                chat_id=self.owner_dm_chat,
-                chat_name="AvatarBot",
-                operator_id=self.my_uid,
-                operator_name="Owner",
-                emoji_type="OK",
-                target_direction="in",
-                target_sender_id=self.bot_uid,
-                target_sender_name="AvatarBot",
-            )
-            self.assertEqual(d_app["action"], "WAKE")
-            self.assertEqual(d_app["category"], "owner_reaction_approval")
+            # 4. Owner reacting OK/YES/DONE/THUMBSUP to bot DM card -> WAKE (quick approval preserved)
+            for owner_emoji in ("OK", "Yes", "DONE", "THUMBSUP"):
+                d_app = eval_r(
+                    chat_id=self.owner_dm_chat,
+                    chat_name="AvatarBot",
+                    operator_id=self.my_uid,
+                    operator_name="Owner",
+                    emoji_type=owner_emoji,
+                    target_direction="in",
+                    target_sender_id=self.bot_uid,
+                    target_sender_name="AvatarBot",
+                )
+                self.assertEqual(d_app["action"], "WAKE")
+                self.assertEqual(d_app["category"], "owner_reaction_approval")
 
             # 5. Owner reacting THUMBSUP in regular P2P chat -> IGNORE
             self.assertEqual(
@@ -205,9 +211,10 @@ class TestReactionWatch(unittest.TestCase):
                 "IGNORE",
             )
 
-            # 6. Group unrelated message DONE -> IGNORE
+            # 6. Group unrelated message QUESTION -> IGNORE
             self.assertEqual(
                 eval_r(
+                    emoji_type="QUESTION",
                     chat_id=self.dev_group_chat,
                     chat_name="Engineering Group",
                     chat_type=2,
@@ -218,8 +225,28 @@ class TestReactionWatch(unittest.TestCase):
                 "IGNORE",
             )
 
-            # 7. Group active bot topic message DONE -> WAKE
+            # 7a. Group active bot topic message Get/OK -> IGNORE when llm_confirm_gate disabled
+            self.assertEqual(
+                eval_r(
+                    emoji_type="Get",
+                    msg_id="root_1",
+                    target_msg_row_id=10,
+                    chat_id=self.product_group_chat,
+                    chat_name="Product Feedback Group",
+                    chat_type=2,
+                    root_id="root_1",
+                    anchor="root_1",
+                    scope="topic",
+                    target_direction="in",
+                    target_sender_id="111",
+                    target_sender_name="Alice",
+                )["action"],
+                "IGNORE",
+            )
+
+            # 7b. Group active bot topic message QUESTION -> WAKE
             d_grp = eval_r(
+                emoji_type="QUESTION",
                 msg_id="root_1",
                 target_msg_row_id=10,
                 chat_id=self.product_group_chat,
@@ -236,11 +263,116 @@ class TestReactionWatch(unittest.TestCase):
             self.assertEqual(d_grp["category"], "group_reaction_signal")
 
             # 8. Remove action, stale reaction, bot self, system chat, dedicated bot route -> IGNORE
-            self.assertEqual(eval_r(action="remove")["action"], "IGNORE")
-            self.assertEqual(eval_r(action_time=int(now) - 7200)["action"], "IGNORE")
-            self.assertEqual(eval_r(operator_id=self.bot_uid, operator_name="AvatarBot")["action"], "IGNORE")
-            self.assertEqual(eval_r(chat_id="9990001", chat_name="飞书团队")["action"], "IGNORE")
-            self.assertEqual(eval_r(chat_id=self.dedicated_bot_group, chat_type=2)["action"], "IGNORE")
+            self.assertEqual(eval_r(emoji_type="QUESTION", action="remove")["action"], "IGNORE")
+            self.assertEqual(eval_r(emoji_type="QUESTION", action_time=int(now) - 7200)["action"], "IGNORE")
+            self.assertEqual(eval_r(emoji_type="QUESTION", operator_id=self.bot_uid, operator_name="AvatarBot")["action"], "IGNORE")
+            self.assertEqual(eval_r(emoji_type="QUESTION", chat_id="9990001", chat_name="飞书团队")["action"], "IGNORE")
+            self.assertEqual(eval_r(emoji_type="QUESTION", chat_id=self.dedicated_bot_group, chat_type=2)["action"], "IGNORE")
+
+    def test_reaction_llm_confirm_gate_two_layer_behavior(self) -> None:
+        now = 1_800_000_000.0
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            db_path = td_path / "messages.db"
+            env_path = td_path / ".env"
+            env_path.write_text("GATE_API_KEY=example-test-key-123\nGATE_BASE_URL=https://api.example.com/v1\n", encoding="utf-8")
+            _create_test_db(db_path)
+
+            cfg = json.loads(json.dumps(self.base_cfg))
+            cfg["decision_gate"]["enabled"] = True
+            cfg["decision_gate"]["model"] = "example-decision-model"
+            cfg["reaction_watch"]["llm_confirm_gate"] = {
+                "enabled": True,
+                "confirm_emojis": ["OK", "DONE", "THUMBSUP"],
+                "min_confidence": 0.65,
+                "timeout_secs": 8.0,
+                "context_limit": 4,
+            }
+
+            def eval_r(**overrides):
+                row = {
+                    "id": 2,
+                    "msg_id": self.sample_msg_id,
+                    "chat_id": self.p2p_chat,
+                    "chat_name": "Bob",
+                    "chat_type": 1,
+                    "emoji_type": "OK",
+                    "operator_id": self.colleague_uid,
+                    "operator_name": "Bob",
+                    "action": "add",
+                    "action_time": int(now) - 5,
+                    "target_msg_row_id": 20,
+                    "target_sender_id": self.my_uid,
+                    "target_sender_name": "Owner",
+                    "target_direction": "out",
+                    "target_content": "本次热更是连同补丁 A 一并合入，还是只发补丁 B？",
+                    "root_id": "",
+                    "anchor": "",
+                    "scope": "chat",
+                    "position": 20,
+                }
+                row.update(overrides)
+                return decision_gate.evaluate_reaction_row(
+                    row,
+                    db_path,
+                    cfg=cfg,
+                    env_path=env_path,
+                    my_uid=self.my_uid,
+                    ai_sent_ids=set(),
+                    now_ts=now,
+                )
+
+            with mock.patch.object(
+                decision_gate,
+                "_call_reaction_decision_model",
+                return_value={
+                    "action": "WAKE",
+                    "category": "confirm_to_proceed",
+                    "confidence": 0.93,
+                    "reason": "reaction_decisions:confirm_to_proceed(0.93,900ms)",
+                },
+            ) as m_llm:
+                d_wake = eval_r(emoji_type="OK")
+                self.assertEqual(d_wake["action"], "WAKE")
+                self.assertEqual(d_wake["layer"], "reaction_llm")
+                self.assertEqual(d_wake["category"], "p2p_reaction_confirm")
+                self.assertEqual(m_llm.call_count, 1)
+
+            with mock.patch.object(
+                decision_gate,
+                "_call_reaction_decision_model",
+                return_value={
+                    "action": "IGNORE",
+                    "category": "reaction_llm_passive_ack",
+                    "confidence": 0.96,
+                    "reason": "reaction_decisions:passive_ack(0.96,800ms)",
+                },
+            ) as m_llm:
+                d_ign = eval_r(emoji_type="OK", target_content="分两步配置自定义机器人即可")
+                self.assertEqual(d_ign["action"], "IGNORE")
+                self.assertEqual(d_ign["layer"], "reaction_llm")
+                self.assertEqual(d_ign["category"], "reaction_llm_passive_ack")
+                self.assertEqual(m_llm.call_count, 1)
+
+            # 0ms short-circuits must NEVER invoke LLM
+            with mock.patch.object(decision_gate, "_call_reaction_decision_model") as m_llm:
+                self.assertEqual(eval_r(emoji_type="LAUGH")["action"], "IGNORE")
+                self.assertEqual(
+                    eval_r(emoji_type="OK", target_direction="in", target_sender_id=self.colleague_uid)["action"],
+                    "IGNORE",
+                )
+                self.assertEqual(eval_r(emoji_type="QUESTION")["action"], "WAKE")
+                self.assertEqual(m_llm.call_count, 0)
+
+            # LLM exception gracefully degrades to IGNORE
+            with mock.patch.object(
+                decision_gate,
+                "_call_reaction_decision_model",
+                side_effect=RuntimeError("timeout"),
+            ):
+                d_err = eval_r(emoji_type="DONE")
+                self.assertEqual(d_err["action"], "IGNORE")
+                self.assertEqual(d_err["category"], "reaction_llm_error_ignore")
 
     def test_live_chat_guard_allows_owner_prior_msg_blocks_owner_subsequent_msg(self) -> None:
         env_cfg = mock.MagicMock()

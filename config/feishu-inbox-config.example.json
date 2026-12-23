@@ -105,19 +105,6 @@
   "reaction_watch": {
     "enabled": true,
     "strong_emojis": [
-      "DONE",
-      "OK",
-      "THUMBSUP",
-      "JIAYI",
-      "PLUSONE",
-      "GET",
-      "ONIT",
-      "CHECK",
-      "CHECKMARK",
-      "YES",
-      "APPROVE",
-      "RECEIVED",
-      "ROGER",
       "QUESTION",
       "CONFUSED",
       "CROSS",
@@ -129,7 +116,37 @@
       "SOS",
       "URGENT"
     ],
+    "owner_approval_emojis": [
+      "DONE",
+      "OK",
+      "THUMBSUP",
+      "YES",
+      "APPROVE",
+      "CHECK",
+      "CHECKMARK",
+      "CROSS",
+      "CROSSMARK",
+      "NO",
+      "DENY",
+      "QUESTION",
+      "CONFUSED",
+      "SOS",
+      "URGENT"
+    ],
     "weak_emojis": [
+      "GET",
+      "YES",
+      "OK",
+      "DONE",
+      "THUMBSUP",
+      "JIAYI",
+      "PLUSONE",
+      "ONIT",
+      "CHECK",
+      "CHECKMARK",
+      "APPROVE",
+      "RECEIVED",
+      "ROGER",
       "SMILE",
       "LAUGH",
       "CHUCKLE",
@@ -161,6 +178,28 @@
       "max_messages_per_run": 30,
       "error_backoff_max_secs": 600,
       "note": "Disabled by default for upstream larkx 2.1.0 compatibility (requires enhanced LarkAgentX client.pull_reactions / storage.save_reaction). setup.py enables it automatically when supported."
+    },
+    "llm_confirm_gate": {
+      "enabled": false,
+      "confirm_emojis": [
+        "OK",
+        "DONE",
+        "THUMBSUP",
+        "YES",
+        "APPROVE",
+        "CHECK",
+        "CHECKMARK",
+        "GET",
+        "RECEIVED",
+        "ROGER",
+        "ONIT",
+        "JIAYI",
+        "PLUSONE"
+      ],
+      "min_confidence": 0.65,
+      "timeout_secs": 10.0,
+      "context_limit": 4,
+      "note": "Optional Layer-2 decision gate for colleague confirmation emojis (distinguishes confirm-to-proceed from passive read receipts)."
     }
   },
   "master_thread_id": "",
@@ -182,6 +221,7 @@
   "auto_rotation": {
     "enabled": false,
     "threshold": 90,
+    "hard_threshold": 120,
     "min_idle_secs": 180,
     "check_interval_secs": 300,
     "cooldown_secs": 1800,
@@ -222,6 +262,16 @@
     "owner_open_id": "",
     "bot_name": "AvatarBot",
     "debounce_secs": 1.0
+  },
+  "bot_p2p_dm": {
+    "enabled": false,
+    "allow_open_ids": [],
+    "deny_open_ids": [],
+    "ignore_short_acks": true,
+    "max_event_age_secs": 600,
+    "fetch_recent_context": true,
+    "recent_context_limit": 6,
+    "note": "Optional colleague P2P bot DM listener via `lark-cli event consume im.message.receive_v1 --as bot` with strict non-owner privilege isolation (excludes owner_bot_dm & strips approval cards)."
   },
   "bot_identity": {
     "bot_name": "AvatarBot",

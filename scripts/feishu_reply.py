@@ -443,10 +443,18 @@ def _resolve_owner_bot_dm(cfg_data: Dict[str, Any], chat_id: str) -> Optional[Di
             if isinstance(br, dict) and str(br.get("owner_open_id") or "").strip():
                 owner_open_id = str(br["owner_open_id"]).strip()
                 break
-    if cid in dm_chat_ids and owner_open_id:
-        oc_cid = oc_chat_map.get(cid) or default_oc_chat_id
+    if owner_open_id and (
+        cid in dm_chat_ids
+        or (cid.startswith("oc_") and (cid == default_oc_chat_id or cid in oc_chat_map.values()))
+    ):
+        if cid in dm_chat_ids:
+            oc_cid = oc_chat_map.get(cid) or default_oc_chat_id
+            canonical_cid = cid
+        else:
+            oc_cid = cid
+            canonical_cid = next((k for k, v in oc_chat_map.items() if v == cid), next(iter(dm_chat_ids), cid))
         return {
-            "chat_id": cid,
+            "chat_id": canonical_cid,
             "oc_chat_id": oc_cid,
             "owner_open_id": owner_open_id,
             "bot_name": bot_name,
@@ -1439,8 +1447,20 @@ def _send_owner_bot_dm(
     and `--no-topic` sends continue to use `+messages-send --as bot --user-id`.
     """
     explicit_actions = str(getattr(args, "actions", "") or "").strip()
-    auto_actions, auto_actions_reason = _infer_auto_decision_actions(text, title, args, cfg_data)
+    auto_actions = ""
+    auto_actions_reason = ""
+    if not explicit_actions:
+        auto_actions, auto_actions_reason = _infer_auto_decision_actions(text, title, args, cfg_data)
     effective_actions = explicit_actions or auto_actions
+    auto_actions_applied = bool(auto_actions and not explicit_actions)
+    if explicit_actions and not _is_valid_decision_source_thread(
+        str(getattr(args, "source_thread", "") or ""), cfg_data
+    ):
+        print(
+            "WARN feishu_reply: --actions specified without a valid worker --source-thread; "
+            "button clicks will be rejected by card_action_handler",
+            file=sys.stderr,
+        )
     use_card = _should_use_bot_card(text, title, args, is_group=False) or bool(effective_actions)
     lark_cli = _find_lark_cli()
 
@@ -1519,7 +1539,9 @@ def _send_owner_bot_dm(
             card_footer=getattr(args, "card_footer", ""),
             decision_id=getattr(args, "decision_id", None),
             decision_options=_parse_decision_options(getattr(args, "decision_options", None)),
-            allow_custom_reply=not bool(getattr(args, "no_custom_reply", False)),
+            allow_custom_reply=not (
+                bool(getattr(args, "no_custom_reply", False)) or bool(getattr(args, "no_custom_input", False))
+            ),
             source_thread=getattr(args, "source_thread", "") or "",
             progress_stage=getattr(args, "progress_stage", "") or "",
             progress_steps=getattr(args, "progress_steps", "") or "",
@@ -1547,6 +1569,11 @@ def _send_owner_bot_dm(
             "cmd": cmd,
             "preview": payload[:400],
         }
+        if effective_actions:
+            dry_out["has_actions"] = True
+            if auto_actions_applied:
+                dry_out["auto_actions"] = True
+                dry_out["auto_actions_reason"] = auto_actions_reason
         if reply_in_thread:
             dry_out["reply_in_thread"] = True
             dry_out["root_id"] = topic_root
@@ -1665,6 +1692,11 @@ def _send_owner_bot_dm(
         "owner_open_id": bot_dm["owner_open_id"],
         "msg_id": sent_msg_id,
     }
+    if effective_actions:
+        live_out["has_actions"] = True
+        if auto_actions_applied:
+            live_out["auto_actions"] = True
+            live_out["auto_actions_reason"] = auto_actions_reason
     if reply_in_thread:
         live_out["reply_in_thread"] = True
         live_out["root_id"] = topic_root
@@ -1689,6 +1721,16 @@ def _send_owner_bot_dm(
             "source_thread": args.source_thread,
             "summary": summary,
         }
+        if effective_actions:
+            log_rec["has_actions"] = True
+            if title and title.strip():
+                log_rec["card_title"] = title.strip()[:100]
+            brief = _extract_card_brief_summary(text, title, max_chars=360)
+            if brief:
+                log_rec["card_brief"] = brief
+            if auto_actions_applied:
+                log_rec["auto_actions"] = True
+                log_rec["auto_actions_reason"] = auto_actions_reason
         if reply_in_thread:
             log_rec["om_reply_to"] = om_reply_id
             if oc_chat_id:
@@ -2115,7 +2157,9 @@ def _send_group_bot_reply(
             card_footer=getattr(args, "card_footer", ""),
             decision_id=getattr(args, "decision_id", None),
             decision_options=_parse_decision_options(getattr(args, "decision_options", None)),
-            allow_custom_reply=not bool(getattr(args, "no_custom_reply", False)),
+            allow_custom_reply=not (
+                bool(getattr(args, "no_custom_reply", False)) or bool(getattr(args, "no_custom_input", False))
+            ),
             source_thread=getattr(args, "source_thread", "") or "",
             progress_stage=getattr(args, "progress_stage", "") or "",
             progress_steps=getattr(args, "progress_steps", "") or "",
@@ -2255,6 +2299,237 @@ def _send_group_bot_reply(
     return 0
 
 
+def _send_open_bot_chat_reply(
+    oc_chat_id: str,
+    text: str,
+    title: Optional[str],
+    args: argparse.Namespace,
+    cfg_data: Dict[str, Any],
+) -> int:
+    """Deliver a bot reply directly to an Open Platform `oc_*` chat (e.g. colleague P2P DM with the bot).
+
+    Security guarantees:
+    - Never uses personal-account `larkx`; strictly sends via `lark-cli --as bot`.
+    - Never attaches owner approval buttons (`--actions` and `--decision-id`/`--decision-options`
+      are stripped and auto-actions are never inferred) so non-owner colleagues can never receive
+      or interact with privileged approval cards.
+    - Supports in-thread reply (`--root om_*` without `--no-topic`), quote reply (`--reply-to om_*`),
+      or direct send (`--chat-id oc_*`), with automatic card -> markdown and reply -> direct-send fallbacks.
+    """
+    cid = str(oc_chat_id or "").strip()
+    bot_info = decision_gate.get_bot_identity(cfg_data)
+    bot_name = str(bot_info.get("bot_name") or DEFAULT_OWNER_BOT_NAME).strip()
+
+    explicit_actions = str(getattr(args, "actions", "") or "").strip()
+    explicit_decision = str(getattr(args, "decision_id", "") or getattr(args, "decision_options", "") or "").strip()
+    if explicit_actions or explicit_decision:
+        print(
+            "WARN feishu_reply: interactive approval --actions stripped on non-owner bot chat "
+            f"({cid}); approval cards are restricted to owner_bot_dm only",
+            file=sys.stderr,
+        )
+
+    use_card = (
+        getattr(args, "card_style", "default") == "digest"
+        or bool(str(getattr(args, "progress_stage", "") or "").strip())
+        or (
+            args.format != "plain"
+            and (
+                bool(title and title.strip())
+                or len(text or "") >= 180
+                or "\n" in (text or "")
+            )
+        )
+    )
+    lark_cli = _find_lark_cli()
+
+    no_topic = bool(getattr(args, "no_topic", False))
+    explicit_root = str(getattr(args, "root", None) or "").strip()
+    target_reply = str(getattr(args, "reply_to", None) or getattr(args, "quote", None) or "").strip()
+
+    reply_in_thread = False
+    om_reply_id = ""
+    if (not no_topic) and explicit_root.startswith("om_"):
+        om_reply_id = explicit_root
+        reply_in_thread = True
+    elif target_reply.startswith("om_"):
+        om_reply_id = target_reply
+
+    send_base_cmd = [lark_cli, "im", "+messages-send", "--as", "bot", "--chat-id", cid]
+    if om_reply_id:
+        base_cmd = [lark_cli, "im", "+messages-reply", "--as", "bot", "--message-id", om_reply_id]
+        if reply_in_thread:
+            base_cmd.append("--reply-in-thread")
+            mode_name = "colleague_bot_p2p_topic_reply"
+        else:
+            mode_name = "colleague_bot_p2p_reply"
+    else:
+        base_cmd = list(send_base_cmd)
+        mode_name = "colleague_bot_p2p_send"
+
+    if use_card:
+        payload = _build_bot_card_json(
+            text,
+            title,
+            card_style=getattr(args, "card_style", "default"),
+            card_footer=getattr(args, "card_footer", ""),
+            decision_id=None,
+            decision_options=None,
+            allow_custom_reply=False,
+            progress_stage=getattr(args, "progress_stage", "") or "",
+            progress_steps=getattr(args, "progress_steps", "") or "",
+            actions_raw="",
+            source_thread=getattr(args, "source_thread", "") or "",
+            chat_id=cid,
+        )
+        fmt_name = "bot_card"
+        cmd = [*base_cmd, "--msg-type", "interactive", "--content", "-", "--format", "json"]
+    elif args.format == "plain":
+        payload = text
+        fmt_name = "bot_text"
+        cmd = [*base_cmd, "--text", "-", "--format", "json"]
+    else:
+        payload = richtext_md.normalize_fenced_code_blocks(text)
+        if title and title.strip() and not payload.lstrip().startswith("#"):
+            payload = f"### {title.strip()}\n\n{payload}"
+        fmt_name = "bot_markdown"
+        cmd = [*base_cmd, "--markdown", "-", "--format", "json"]
+
+    if not args.execute:
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "dry_run": True,
+                    "identity": "bot",
+                    "channel": "feishu_bot_p2p",
+                    "bot_name": bot_name,
+                    "mode": mode_name,
+                    "format": fmt_name,
+                    "chat_id": cid,
+                    "oc_chat_id": cid,
+                    "reply_in_thread": reply_in_thread,
+                    "om_reply_to": om_reply_id,
+                    "cmd": cmd,
+                    "preview": payload[:400],
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 0
+
+    run_kwargs: Dict[str, Any] = {
+        "capture_output": True,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "env": platform_compat.utf8_env(),
+        "timeout": 40,
+        **platform_compat.subprocess_hidden_kwargs(),
+    }
+    proc = subprocess.run(cmd, input=payload, **run_kwargs)
+    if proc.returncode != 0 and use_card:
+        fb_md = richtext_md.normalize_fenced_code_blocks(text)
+        if title and title.strip() and not fb_md.lstrip().startswith("#"):
+            fb_md = f"### {title.strip()}\n\n{fb_md}"
+        proc = subprocess.run([*base_cmd, "--markdown", "-", "--format", "json"], input=fb_md, **run_kwargs)
+        fmt_name = "bot_markdown_fallback"
+
+    if proc.returncode != 0 and om_reply_id:
+        print(
+            f"WARN feishu_reply: bot reply to {om_reply_id} in {cid} failed (rc={proc.returncode}); "
+            "falling back to direct bot send",
+            file=sys.stderr,
+        )
+        if use_card:
+            proc = subprocess.run(
+                [*send_base_cmd, "--msg-type", "interactive", "--content", "-", "--format", "json"],
+                input=payload,
+                **run_kwargs,
+            )
+            fmt_name = "bot_card"
+            if proc.returncode != 0:
+                fb_md = richtext_md.normalize_fenced_code_blocks(text)
+                if title and title.strip() and not fb_md.lstrip().startswith("#"):
+                    fb_md = f"### {title.strip()}\n\n{fb_md}"
+                proc = subprocess.run(
+                    [*send_base_cmd, "--markdown", "-", "--format", "json"],
+                    input=fb_md,
+                    **run_kwargs,
+                )
+                fmt_name = "bot_markdown_fallback"
+        elif args.format == "plain":
+            proc = subprocess.run([*send_base_cmd, "--text", "-", "--format", "json"], input=payload, **run_kwargs)
+        else:
+            proc = subprocess.run([*send_base_cmd, "--markdown", "-", "--format", "json"], input=payload, **run_kwargs)
+        mode_name = f"{mode_name}+send_fallback"
+        reply_in_thread = False
+
+    raw_out = (proc.stdout or "").strip()
+    raw_err = (proc.stderr or "").strip()
+    if proc.returncode != 0:
+        if raw_out:
+            print(raw_out)
+        if raw_err:
+            print(raw_err, file=sys.stderr)
+        return proc.returncode
+
+    sent_msg_id = ""
+    try:
+        parsed = json.loads(raw_out)
+        data = parsed.get("data") if isinstance(parsed, dict) else {}
+        if isinstance(data, dict):
+            sent_msg_id = str(data.get("message_id") or data.get("msg_id") or "")
+    except Exception:
+        pass
+
+    print(
+        json.dumps(
+            {
+                "ok": True,
+                "identity": "bot",
+                "channel": "feishu_bot_p2p",
+                "bot_name": bot_name,
+                "mode": mode_name,
+                "format": fmt_name,
+                "chat_id": cid,
+                "oc_chat_id": cid,
+                "reply_in_thread": reply_in_thread,
+                "om_reply_to": om_reply_id,
+                "msg_id": sent_msg_id,
+            },
+            ensure_ascii=False,
+        )
+    )
+    if not args.no_log:
+        pmo_cfg = cfg_data.get("pmo_collaboration") or {}
+        log_path = Path(str(pmo_cfg.get("dispatch_log_file") or DEFAULT_DISPATCH_LOG)).expanduser()
+        summary = (args.summary or args.title or text.replace("\n", " "))[:120]
+        _append_dispatch_log(
+            log_path,
+            {
+                "ts": datetime.now().isoformat(timespec="seconds"),
+                "action": args.kind,
+                "identity": "bot",
+                "channel": "feishu_bot_p2p",
+                "bot_name": bot_name,
+                "chat_id": cid,
+                "oc_chat_id": cid,
+                "chat_name": "",
+                "reply_to": str(args.reply_to or args.quote or ""),
+                "om_reply_to": om_reply_id,
+                "root_id": om_reply_id if reply_in_thread else "",
+                "sent_msg_id": sent_msg_id,
+                "mode": mode_name,
+                "format": fmt_name,
+                "source_thread": args.source_thread,
+                "summary": summary,
+            },
+        )
+    return 0
+
+
 def main() -> int:
     platform_compat.ensure_utf8_stdio()
     parser = argparse.ArgumentParser(description="Unified guarded Feishu reply wrapper")
@@ -2269,6 +2544,7 @@ def main() -> int:
     parser.add_argument("--decision-id", default=None, help="Enable interactive decision card with this decision ID (bot card mode)")
     parser.add_argument("--decision-options", default=None, help="Comma-separated quick button labels for decision card (default: 批准,暂缓,驳回)")
     parser.add_argument("--no-custom-reply", action="store_true", help="Disable custom-reply form input on decision cards")
+    parser.add_argument("--no-custom-input", action="store_true", help="Alias for --no-custom-reply")
     parser.add_argument("--progress-stage", default="", help="Optional card progress stage pill (e.g. 排查中 / 验证中 / 已交付)")
     parser.add_argument("--progress-steps", default="", help="Optional comma-separated custom progress stages")
     parser.add_argument("--actions", default="", help="Optional interactive action buttons (e.g. '批准=approve|primary,取消=cancel|danger')")
@@ -2311,6 +2587,21 @@ def main() -> int:
         bot_dm = _resolve_owner_bot_dm(cfg_data, str(args.chat_id))
         if bot_dm is not None:
             return _send_owner_bot_dm(bot_dm, text, args.title, args, cfg_data)
+        if str(args.chat_id).strip().startswith("oc_"):
+            return _send_open_bot_chat_reply(str(args.chat_id).strip(), text, args.title, args, cfg_data)
+    elif str(args.chat_id).strip().startswith("oc_"):
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "error": "OPEN_CHAT_ID_REQUIRES_BOT_IDENTITY",
+                    "chat_id": str(args.chat_id).strip(),
+                },
+                ensure_ascii=False,
+            ),
+            file=sys.stderr,
+        )
+        return 1
 
     env_cfg = larkx_watch.EnvConfig()
     my_uid = env_cfg.my_user_id()

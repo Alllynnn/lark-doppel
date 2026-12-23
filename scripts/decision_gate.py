@@ -2144,19 +2144,6 @@ def _log_decision(log_path: Path, row: Dict[str, Any], dec: Dict[str, Any]) -> N
 
 
 DEFAULT_REACTION_STRONG_EMOJIS: Set[str] = {
-    "DONE",
-    "OK",
-    "THUMBSUP",
-    "JIAYI",
-    "PLUSONE",
-    "GET",
-    "ONIT",
-    "CHECK",
-    "CHECKMARK",
-    "YES",
-    "APPROVE",
-    "RECEIVED",
-    "ROGER",
     "QUESTION",
     "CONFUSED",
     "CROSS",
@@ -2169,7 +2156,54 @@ DEFAULT_REACTION_STRONG_EMOJIS: Set[str] = {
     "URGENT",
 }
 
+DEFAULT_REACTION_OWNER_APPROVAL_EMOJIS: Set[str] = {
+    "DONE",
+    "OK",
+    "THUMBSUP",
+    "YES",
+    "APPROVE",
+    "CHECK",
+    "CHECKMARK",
+    "CROSS",
+    "CROSSMARK",
+    "NO",
+    "DENY",
+    "QUESTION",
+    "CONFUSED",
+    "SOS",
+    "URGENT",
+}
+
+DEFAULT_REACTION_CONFIRM_EMOJIS: Set[str] = {
+    "OK",
+    "DONE",
+    "THUMBSUP",
+    "YES",
+    "APPROVE",
+    "CHECK",
+    "CHECKMARK",
+    "GET",
+    "RECEIVED",
+    "ROGER",
+    "ONIT",
+    "JIAYI",
+    "PLUSONE",
+}
+
 DEFAULT_REACTION_WEAK_EMOJIS: Set[str] = {
+    "GET",
+    "YES",
+    "OK",
+    "DONE",
+    "THUMBSUP",
+    "JIAYI",
+    "PLUSONE",
+    "ONIT",
+    "CHECK",
+    "CHECKMARK",
+    "APPROVE",
+    "RECEIVED",
+    "ROGER",
     "SMILE",
     "LAUGH",
     "CHUCKLE",
@@ -2195,20 +2229,40 @@ DEFAULT_REACTION_WEAK_EMOJIS: Set[str] = {
 def get_reaction_watch_config(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     raw = (cfg or {}).get("reaction_watch") if isinstance(cfg, dict) else None
     raw = raw if isinstance(raw, dict) else {}
+    raw_strong = raw.get("strong_emojis")
+    strong_src = raw_strong if isinstance(raw_strong, list) else DEFAULT_REACTION_STRONG_EMOJIS
     strong = {
         str(x).strip().upper()
-        for x in (raw.get("strong_emojis") or DEFAULT_REACTION_STRONG_EMOJIS)
+        for x in strong_src
         if str(x).strip()
     }
+    raw_owner = raw.get("owner_approval_emojis")
+    owner_src = raw_owner if isinstance(raw_owner, list) else DEFAULT_REACTION_OWNER_APPROVAL_EMOJIS
+    owner_approval = {
+        str(x).strip().upper()
+        for x in owner_src
+        if str(x).strip()
+    }
+    raw_weak = raw.get("weak_emojis")
+    weak_src = raw_weak if isinstance(raw_weak, list) else DEFAULT_REACTION_WEAK_EMOJIS
     weak = {
         str(x).strip().upper()
-        for x in (raw.get("weak_emojis") or DEFAULT_REACTION_WEAK_EMOJIS)
+        for x in weak_src
         if str(x).strip()
     }
     fb_raw = raw.get("fallback_poll") if isinstance(raw.get("fallback_poll"), dict) else {}
+    llm_raw = raw.get("llm_confirm_gate") if isinstance(raw.get("llm_confirm_gate"), dict) else {}
+    raw_confirm = llm_raw.get("confirm_emojis")
+    confirm_src = raw_confirm if isinstance(raw_confirm, list) else DEFAULT_REACTION_CONFIRM_EMOJIS
+    confirm_emojis = {
+        str(x).strip().upper()
+        for x in confirm_src
+        if str(x).strip()
+    }
     return {
         "enabled": bool(raw.get("enabled", True)),
         "strong_emojis": strong,
+        "owner_approval_emojis": owner_approval,
         "weak_emojis": weak,
         "notify_on_remove": bool(raw.get("notify_on_remove", False)),
         "owner_bot_dm_approvals_enabled": bool(raw.get("owner_bot_dm_approvals_enabled", True)),
@@ -2223,6 +2277,208 @@ def get_reaction_watch_config(cfg: Optional[Dict[str, Any]] = None) -> Dict[str,
             "max_messages_per_run": max(1, min(100, int(fb_raw.get("max_messages_per_run") or 30))),
             "error_backoff_max_secs": max(60.0, float(fb_raw.get("error_backoff_max_secs") or 600.0)),
         },
+        "llm_confirm_gate": {
+            "enabled": bool(llm_raw.get("enabled", False)),
+            "confirm_emojis": confirm_emojis,
+            "min_confidence": max(0.0, min(1.0, float(llm_raw.get("min_confidence", 0.65)))),
+            "timeout_secs": max(2.0, min(30.0, float(llm_raw.get("timeout_secs", 10.0)))),
+            "context_limit": max(0, min(10, int(llm_raw.get("context_limit", 4)))),
+        },
+    }
+
+
+def _call_reaction_decision_model(
+    base_url: str,
+    api_key: str,
+    model: str,
+    timeout_secs: float,
+    row: Dict[str, Any],
+    context_msgs: List[Dict[str, str]],
+    *,
+    min_confidence: float = 0.65,
+) -> Dict[str, Any]:
+    """Use the fast decision model to judge whether a colleague's confirmation emoji
+    (OK/DONE/THUMBSUP/...) requires waking the AI to proceed or clarify, versus being
+    a passive ack/read receipt.
+    """
+    ctype_label = {1: "P2P私聊", 2: "群聊", 3: "话题群"}.get(int(row.get("chat_type") or 0), "未知会话")
+    target_content = str(row.get("target_content") or "").strip()[:1000]
+    ctx_lines = [
+        f"- [{c['time']}] {c['sender']}({c['dir']},{c['type']}): {c['content']}"
+        for c in (context_msgs or [])
+    ]
+    ctx_block = ("\n\n该会话近期上下文：\n" + "\n".join(ctx_lines)) if ctx_lines else ""
+    user_prompt = (
+        f"事件类型：飞书消息表情回应（Reaction）\n"
+        f"会话类型：{ctype_label}\n"
+        f"会话名称：{row.get('chat_name') or row.get('chat_id') or ''}\n"
+        f"回应人（同事）：{row.get('operator_name') or row.get('operator_id') or ''}\n"
+        f"贴上的表情：{row.get('emoji_type') or ''}\n"
+        f"被回应的我方原消息：\n{target_content or '(无正文)'}"
+        f"{ctx_block}"
+    )
+
+    action_instructions = (
+        "你是飞书消息总控的表情回应(Reaction)门控决策器。"
+        "当同事对我方（主人/AI助手）发出的消息贴了确认类表情（如 OK / 点赞 / 勾选 / DONE / YES / 收到）时，"
+        "请结合原消息内容与近期对话上下文，判断这个表情是否意味着『需要唤醒 AI 继续推进后续流程，或原问题存在二选一/待明确事项需要跟进』（WAKE），"
+        "还是仅仅表示『知道了/已阅/感谢/对话自然结束，不需要 AI 再回复或执行任何动作』（IGNORE）。"
+    )
+    wake_criteria = (
+        "我方原消息正在等待对方确认/拍板/审批/验收，对方点 OK/点赞/勾选 表示同意或验收通过，后续还有明确的下一步动作需要我方继续推进（如发版、合入代码、关单、执行脚本、通知他人）；"
+        "或者我方原消息提出了需要明确答复的二选一/多选一/具体参数确认问题，对方只点了一个 OK/点赞 导致语义不明确，需要我方追问澄清才能继续推进"
+    )
+    ignore_criteria = (
+        "我方原消息是操作教程、答疑解答、进度播报、上线通告、资料分享、排查结论或已完成事项的汇报，并没有在等对方确认后继续执行下一步，对方点 OK/点赞/收到 只是礼貌已阅、致谢或对话自然结束；"
+        "或者我方只是给对方布置了由对方去做的任务，对方点 OK/OnIt/收到 表示对方接单去做了，当前不需要我方立刻回复或再操作"
+    )
+
+    if "decision" in (model or "").lower():
+        body = json.dumps(
+            {
+                "model": model,
+                "input": user_prompt,
+                "questions": {
+                    "action": {
+                        "type": "choice",
+                        "instructions": action_instructions,
+                        "criteria": {
+                            "WAKE": wake_criteria,
+                            "IGNORE": ignore_criteria,
+                        },
+                    },
+                    "category": {
+                        "type": "choice",
+                        "instructions": "对同事贴上该确认类表情的业务意图进行分类。",
+                        "criteria": {
+                            "confirm_to_proceed": "我方原消息在等对方确认/验收/答复以便继续推进下一步，对方贴此表情（含明确同意或二选一需追问澄清）需要唤醒 AI 继续推进",
+                            "passive_ack": "我方原消息是答疑/教程/播报/结论或布置给对方的任务，对方贴此表情仅表示知道了/已阅/收到/致谢，无需 AI 动作",
+                        },
+                    },
+                },
+            },
+            ensure_ascii=False,
+        ).encode("utf-8")
+        url = base_url.rstrip("/") + "/decisions"
+        req = urllib.request.Request(
+            url,
+            data=body,
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {api_key}",
+                "User-Agent": "larkx-decision-gate/1.0",
+            },
+            method="POST",
+        )
+        attempt_timeout = min(float(timeout_secs), 8.0)
+        t0 = time.monotonic()
+        last_err: Optional[Exception] = None
+        raw = ""
+        for attempt in range(2):
+            try:
+                with urllib.request.urlopen(req, timeout=attempt_timeout) as resp:
+                    raw = resp.read().decode("utf-8", errors="replace")
+                last_err = None
+                break
+            except (urllib.error.URLError, TimeoutError) as e:
+                last_err = e
+                if attempt == 0:
+                    continue
+                raise
+        if last_err is not None:
+            raise last_err
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        data = json.loads(raw)
+        answers = data.get("answers") or {}
+        action_ans = answers.get("action") or {}
+        cat_ans = answers.get("category") or {}
+        action = str(action_ans.get("choice") or "").upper()
+        category = str(cat_ans.get("choice") or "")
+        conf_raw = action_ans.get("confidence")
+        confidence = float(conf_raw) if conf_raw is not None else None
+        conf_str = f"{confidence:.2f}" if confidence is not None else "n/a"
+
+        if action != "WAKE":
+            return {
+                "action": "IGNORE",
+                "category": "reaction_llm_passive_ack",
+                "confidence": confidence,
+                "reason": f"reaction_decisions:{category or 'IGNORE'}({conf_str},{elapsed_ms}ms)",
+                "elapsed_ms": elapsed_ms,
+            }
+        if category == "passive_ack":
+            return {
+                "action": "IGNORE",
+                "category": "reaction_llm_passive_ack",
+                "confidence": confidence,
+                "reason": f"reaction_decisions_cat_ignore:{category}({conf_str},{elapsed_ms}ms)",
+                "elapsed_ms": elapsed_ms,
+            }
+        if confidence is not None and confidence < float(min_confidence):
+            return {
+                "action": "IGNORE",
+                "category": "reaction_llm_low_conf_ignore",
+                "confidence": confidence,
+                "reason": f"reaction_decisions_low_conf_ignore({conf_str}<{min_confidence:.2f},{elapsed_ms}ms)",
+                "elapsed_ms": elapsed_ms,
+            }
+        return {
+            "action": "WAKE",
+            "category": category or "confirm_to_proceed",
+            "confidence": confidence,
+            "reason": f"reaction_decisions:{category or 'confirm_to_proceed'}({conf_str},{elapsed_ms}ms)",
+            "elapsed_ms": elapsed_ms,
+        }
+
+    # Fallback for standard chat/completions models
+    system_prompt = (
+        f"{action_instructions}\n"
+        '严格输出一行 JSON：{"action":"WAKE"|"IGNORE","category":"confirm_to_proceed|passive_ack","reason":"15字内中文理由"}\n'
+        f"WAKE 标准：{wake_criteria}\n"
+        f"IGNORE 标准：{ignore_criteria}"
+    )
+    body = json.dumps(
+        {
+            "model": model,
+            "temperature": 0,
+            "max_tokens": 120,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+        },
+        ensure_ascii=False,
+    ).encode("utf-8")
+    url = base_url.rstrip("/") + "/chat/completions"
+    req = urllib.request.Request(
+        url,
+        data=body,
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {api_key}",
+            "User-Agent": "larkx-decision-gate/1.0",
+        },
+        method="POST",
+    )
+    t0 = time.monotonic()
+    with urllib.request.urlopen(req, timeout=timeout_secs) as resp:
+        raw = resp.read().decode("utf-8", errors="replace")
+    elapsed_ms = int((time.monotonic() - t0) * 1000)
+    data = json.loads(raw)
+    msg = ((data.get("choices") or [{}])[0]).get("message") or {}
+    parsed = _extract_json_obj(msg.get("content") or "")
+    if not parsed or str(parsed.get("action") or "").upper() != "WAKE" or str(parsed.get("category") or "") == "passive_ack":
+        return {
+            "action": "IGNORE",
+            "category": "reaction_llm_passive_ack",
+            "reason": f"reaction_chat:{(parsed or {}).get('reason') or 'passive_ack'}({elapsed_ms}ms)",
+            "elapsed_ms": elapsed_ms,
+        }
+    return {
+        "action": "WAKE",
+        "category": str(parsed.get("category") or "confirm_to_proceed"),
+        "reason": f"reaction_chat:{parsed.get('reason') or 'confirm_to_proceed'}({elapsed_ms}ms)",
+        "elapsed_ms": elapsed_ms,
     }
 
 
@@ -2231,17 +2487,15 @@ def evaluate_reaction_row(
     db_path: Path,
     *,
     config_path: Optional[Path] = None,
+    env_path: Optional[Path] = None,
     cfg: Optional[Dict[str, Any]] = None,
     my_uid: str = "",
     ai_sent_ids: Optional[Set[str]] = None,
     bindings_file: Optional[Path] = None,
     now_ts: Optional[float] = None,
 ) -> Dict[str, Any]:
-    """Deterministic 0ms Layer-1 filter for message_reactions events.
-
-    Balances catching high-signal emoji replies (e.g. DONE/OK/THUMBSUP on P2P tasks,
-    active group topics, or owner quick-approvals on bot cards) against suppressing
-    noisy group applause/chuckle reactions and self-echo loops.
+    """Two-layer filter for message_reactions events (Layer-1 0ms rules + optional Layer-2
+    decision model for colleague confirmation emojis such as OK/DONE/THUMBSUP on our messages).
     """
     r = dict(row) if not isinstance(row, dict) else dict(row)
     cfg_dict = cfg if isinstance(cfg, dict) else (_load_config(config_path) if config_path else {})
@@ -2319,8 +2573,11 @@ def evaluate_reaction_row(
     if chat_id and chat_id in bot_route_chats:
         return _finish({"action": "IGNORE", "layer": "reaction_rule", "category": "reaction_bot_route_excluded", "route_hint": "", "reason": "独立机器人专线群由专线自行处理"})
 
+    llm_cfg = rw_cfg["llm_confirm_gate"]
     is_strong = emoji_up in rw_cfg["strong_emojis"]
+    is_owner_approval = emoji_up in rw_cfg["owner_approval_emojis"]
     is_weak = emoji_up in rw_cfg["weak_emojis"]
+    is_confirm_llm_candidate = bool(llm_cfg["enabled"] and (emoji_up in llm_cfg["confirm_emojis"]))
     is_owner = bool(my_uid and op_id == str(my_uid))
     target_is_bot_msg = bool(
         (target_sender_id and target_sender_id in bot_ids)
@@ -2338,7 +2595,7 @@ def evaluate_reaction_row(
         if (
             rw_cfg["owner_bot_dm_approvals_enabled"]
             and (chat_id in owner_dm_chats or target_is_bot_msg)
-            and is_strong
+            and is_owner_approval
         ):
             return _finish({
                 "action": "WAKE",
@@ -2350,24 +2607,17 @@ def evaluate_reaction_row(
         return _finish({"action": "IGNORE", "layer": "reaction_rule", "category": "reaction_owner_self", "route_hint": "", "reason": f"忽略主人本人在普通会话贴表情({emoji_raw})"})
 
     # From here on, operator is an external colleague.
-    if not is_strong:
-        reason = f"弱情绪表情静默留库({emoji_raw})" if is_weak else f"非关键信号表情静默留库({emoji_raw})"
+    if not is_strong and not is_confirm_llm_candidate:
+        reason = f"纯确认/弱情绪表情静默留库({emoji_raw})" if is_weak else f"非关键信号表情静默留库({emoji_raw})"
         return _finish({"action": "IGNORE", "layer": "reaction_rule", "category": "reaction_weak_emoji", "route_hint": "", "reason": reason})
 
-    # Case 2: P2P chat (chat_type == 1)
+    # Scope gate (0ms) BEFORE any LLM call so unrelated chats/messages never incur API latency.
+    scope_kind = ""
     if chat_type == 1:
         if not target_is_our_msg:
             return _finish({"action": "IGNORE", "layer": "reaction_rule", "category": "reaction_p2p_not_our_msg", "route_hint": "", "reason": "私聊对方给自己消息贴表情"})
-        return _finish({
-            "action": "WAKE",
-            "layer": "reaction_rule",
-            "category": "p2p_reaction_signal",
-            "route_hint": "",
-            "reason": f"私聊对方对我方消息贴强信号表情({emoji_raw})",
-        })
-
-    # Case 3: Group / Topic chat (chat_type in (2, 3))
-    if chat_type in (2, 3):
+        scope_kind = "p2p"
+    elif chat_type in (2, 3):
         if rw_cfg["group_only_on_our_messages_or_active_topics"]:
             in_active_topic = False
             if not target_is_our_msg:
@@ -2393,6 +2643,20 @@ def evaluate_reaction_row(
                 in_active_topic = bool(tinfo.get("active"))
             if not target_is_our_msg and not in_active_topic:
                 return _finish({"action": "IGNORE", "layer": "reaction_rule", "category": "reaction_group_unrelated", "route_hint": "", "reason": "群聊无关消息表情静默留库"})
+        scope_kind = "group"
+    else:
+        return _finish({"action": "IGNORE", "layer": "reaction_rule", "category": "reaction_unknown_chat", "route_hint": "", "reason": f"未知会话类型({chat_type})"})
+
+    # Layer-1 strong emoji -> immediate 0ms WAKE
+    if is_strong:
+        if scope_kind == "p2p":
+            return _finish({
+                "action": "WAKE",
+                "layer": "reaction_rule",
+                "category": "p2p_reaction_signal",
+                "route_hint": "",
+                "reason": f"私聊对方对我方消息贴强信号表情({emoji_raw})",
+            })
         return _finish({
             "action": "WAKE",
             "layer": "reaction_rule",
@@ -2401,7 +2665,107 @@ def evaluate_reaction_row(
             "reason": f"群聊我方/活跃话题消息收到强信号表情({emoji_raw})",
         })
 
-    return _finish({"action": "IGNORE", "layer": "reaction_rule", "category": "reaction_unknown_chat", "route_hint": "", "reason": f"未知会话类型({chat_type})"})
+    # Layer-2: Colleague confirmation emoji (e.g. OK / DONE / THUMBSUP) -> judge via decision model
+    target_content = str(r.get("target_content") or "").strip()
+    if not target_content:
+        return _finish({
+            "action": "IGNORE",
+            "layer": "reaction_rule",
+            "category": "reaction_confirm_no_target_text",
+            "route_hint": "",
+            "reason": f"确认类表情无原消息文本，静默留库({emoji_raw})",
+        })
+
+    if not bool(gate_cfg.get("enabled", True)):
+        return _finish({
+            "action": "IGNORE",
+            "layer": "reaction_rule",
+            "category": "reaction_weak_emoji",
+            "route_hint": "",
+            "reason": f"决策门控未开启，确认类表情静默留库({emoji_raw})",
+        })
+
+    resolved_env = env_path or Path(gate_cfg.get("env_file") or DEFAULT_ENV_PATH).expanduser()
+    env_vals = _load_env_file(resolved_env)
+    api_key = (
+        os.environ.get("GATE_API_KEY")
+        or env_vals.get("GATE_API_KEY")
+        or os.environ.get("OPENAI_API_KEY")
+        or env_vals.get("OPENAI_API_KEY")
+        or ""
+    )
+    if not api_key:
+        return _finish({
+            "action": "IGNORE",
+            "layer": "reaction_rule",
+            "category": "reaction_llm_unavailable",
+            "route_hint": "",
+            "reason": f"缺少决策模型凭证，确认类表情静默留库({emoji_raw})",
+        })
+
+    base_url = (
+        os.environ.get("GATE_BASE_URL")
+        or env_vals.get("GATE_BASE_URL")
+        or os.environ.get("OPENAI_BASE_URL")
+        or env_vals.get("OPENAI_BASE_URL")
+        or gate_cfg.get("base_url")
+        or DEFAULT_BASE_URL
+    )
+    model = (
+        os.environ.get("GATE_MODEL")
+        or env_vals.get("GATE_MODEL")
+        or os.environ.get("DECISION_GATE_MODEL")
+        or env_vals.get("DECISION_GATE_MODEL")
+        or gate_cfg.get("model")
+        or DEFAULT_MODEL
+    )
+    ctx_limit = int(llm_cfg["context_limit"])
+    context_msgs: List[Dict[str, str]] = []
+    target_row_id = int(r.get("target_msg_row_id") or 0)
+    if ctx_limit > 0 and chat_id and target_row_id > 0:
+        try:
+            context_msgs = _fetch_recent_context(db_path, chat_id, target_row_id, limit=ctx_limit)
+        except Exception:
+            context_msgs = []
+
+    try:
+        llm_res = _call_reaction_decision_model(
+            base_url=str(base_url),
+            api_key=str(api_key),
+            model=str(model),
+            timeout_secs=float(llm_cfg["timeout_secs"]),
+            row=r,
+            context_msgs=context_msgs,
+            min_confidence=float(llm_cfg["min_confidence"]),
+        )
+    except Exception as e:
+        return _finish({
+            "action": "IGNORE",
+            "layer": "reaction_llm",
+            "category": "reaction_llm_error_ignore",
+            "route_hint": "",
+            "reason": f"确认表情决策模型异常降级忽略({emoji_raw}): {str(e)[:80]}",
+        })
+
+    if str(llm_res.get("action") or "").upper() == "WAKE":
+        wake_cat = "p2p_reaction_confirm" if scope_kind == "p2p" else "group_reaction_confirm"
+        return _finish({
+            "action": "WAKE",
+            "layer": "reaction_llm",
+            "category": wake_cat,
+            "route_hint": "",
+            "confidence": llm_res.get("confidence"),
+            "reason": f"{llm_res.get('reason') or 'confirm_to_proceed'}[{emoji_raw}]",
+        })
+
+    return _finish({
+        "action": "IGNORE",
+        "layer": "reaction_llm",
+        "category": str(llm_res.get("category") or "reaction_llm_passive_ack"),
+        "route_hint": "",
+        "confidence": llm_res.get("confidence"),
+        "reason": f"{llm_res.get('reason') or 'passive_ack'}[{emoji_raw}]",
+    })
 
 
 def main() -> int:

@@ -100,11 +100,12 @@ def _update_local_metadata(config_path: Path, new_thread_id: str) -> None:
 
 def rotate_if_needed(
     config_path: Path,
-    threshold: int = DEFAULT_THRESHOLD,
+    threshold: Optional[int] = None,
+    hard_threshold: Optional[int] = None,
     check_only: bool = False,
     force: bool = False,
     dry_run: bool = False,
-    min_idle_secs: float = 0.0,
+    min_idle_secs: Optional[float] = None,
     project_id: str = DEFAULT_PROJECT_ID,
     webhook_task_id: str = DEFAULT_WEBHOOK_TASK_ID,
     provider: str = DEFAULT_PROVIDER,
@@ -113,6 +114,11 @@ def rotate_if_needed(
     acp_call=router_state._acp_mcp_call,
 ) -> Dict[str, Any]:
     cfg = router_state._load_json(config_path, {})
+    ar_cfg = cfg.get("auto_rotation") if isinstance(cfg, dict) and isinstance(cfg.get("auto_rotation"), dict) else {}
+    eff_threshold = max(20, int(threshold if threshold is not None else (ar_cfg.get("threshold") or DEFAULT_THRESHOLD)))
+    raw_hard = hard_threshold if hard_threshold is not None else ar_cfg.get("hard_threshold")
+    eff_hard_threshold = max(eff_threshold, int(raw_hard)) if raw_hard is not None and int(raw_hard) > 0 else 0
+    eff_min_idle = float(min_idle_secs if min_idle_secs is not None else (ar_cfg.get("min_idle_secs") or 0.0))
     old_thread_id = str(cfg.get("master_thread_id") or "").strip()
     if not old_thread_id:
         return {"ok": False, "error": "master_thread_id missing in feishu-inbox-config.json"}
@@ -140,36 +146,42 @@ def rotate_if_needed(
             "reason": "master_busy",
             "master_thread_id": old_thread_id,
             "run_count": run_count,
-            "threshold": threshold,
+            "threshold": eff_threshold,
+            "hard_threshold": eff_hard_threshold,
             "active_run_id": active_run_id,
         }
 
-    if not force and run_count < threshold:
+    if not force and run_count < eff_threshold:
         return {
             "ok": True,
             "action": "skip",
             "reason": "below_threshold",
             "master_thread_id": old_thread_id,
             "run_count": run_count,
-            "threshold": threshold,
+            "threshold": eff_threshold,
+            "hard_threshold": eff_hard_threshold,
+            "min_idle_secs": eff_min_idle,
             "status": status,
         }
 
-    if not force and min_idle_secs > 0:
+    force_hard = eff_hard_threshold > 0 and run_count >= eff_hard_threshold
+    if not force and not force_hard and eff_min_idle > 0:
         updated_raw = str(thread_info.get("updatedAt") or "").strip()
         if updated_raw:
             try:
                 upd_dt = datetime.fromisoformat(updated_raw.replace("Z", "+00:00"))
                 idle_s = max(0.0, datetime.now(upd_dt.tzinfo).timestamp() - upd_dt.timestamp())
-                if idle_s < min_idle_secs:
+                if idle_s < eff_min_idle:
                     return {
                         "ok": True,
                         "action": "skip",
                         "reason": "not_idle_enough",
                         "master_thread_id": old_thread_id,
                         "run_count": run_count,
+                        "threshold": eff_threshold,
+                        "hard_threshold": eff_hard_threshold,
                         "idle_secs": round(idle_s, 1),
-                        "min_idle_secs": min_idle_secs,
+                        "min_idle_secs": eff_min_idle,
                     }
             except Exception:
                 pass
@@ -190,7 +202,10 @@ def rotate_if_needed(
             "action": "would_rotate",
             "master_thread_id": old_thread_id,
             "run_count": run_count,
-            "threshold": threshold,
+            "threshold": eff_threshold,
+            "hard_threshold": eff_hard_threshold,
+            "min_idle_secs": eff_min_idle,
+            "force_hard": force_hard,
             "resolved_provider": resolved_provider,
             "radar_count": radar.get("count", 0),
             "radar_fingerprint": radar.get("fingerprint", ""),
@@ -290,13 +305,14 @@ def rotate_if_needed(
 def main() -> int:
     parser = argparse.ArgumentParser(description="Auto-rotate Feishu master router thread when runCount >= threshold")
     parser.add_argument("--config", default=str(router_state.CONFIG_PATH))
-    parser.add_argument("--threshold", type=int, default=DEFAULT_THRESHOLD)
+    parser.add_argument("--threshold", type=int, default=None, help="Override auto_rotation.threshold from config")
+    parser.add_argument("--hard-threshold", type=int, default=None, help="Override auto_rotation.hard_threshold from config")
     parser.add_argument("--project-id", default=DEFAULT_PROJECT_ID)
     parser.add_argument("--webhook-task-id", default=DEFAULT_WEBHOOK_TASK_ID)
     parser.add_argument("--provider", default=DEFAULT_PROVIDER)
     parser.add_argument("--model", default=DEFAULT_MODEL)
     parser.add_argument("--thought-level", default=DEFAULT_THOUGHT_LEVEL)
-    parser.add_argument("--min-idle-secs", type=float, default=0.0)
+    parser.add_argument("--min-idle-secs", type=float, default=None, help="Override auto_rotation.min_idle_secs from config")
     parser.add_argument("--check-only", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--force", action="store_true")
@@ -305,6 +321,7 @@ def main() -> int:
     res = rotate_if_needed(
         config_path=Path(args.config).expanduser(),
         threshold=args.threshold,
+        hard_threshold=args.hard_threshold,
         check_only=args.check_only,
         force=args.force,
         dry_run=args.dry_run,

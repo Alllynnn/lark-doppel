@@ -57,6 +57,11 @@ try:
 except Exception:
     fast_l0_responder = None  # type: ignore[assignment]
 
+try:
+    import bot_p2p_watcher  # noqa: E402
+except Exception:
+    bot_p2p_watcher = None  # type: ignore[assignment]
+
 DEFAULT_STATE_DIR = avatar_paths.get_state_dir()
 DEFAULT_WEBHOOK_CONFIG = DEFAULT_STATE_DIR / "webhook.json"
 DEFAULT_CURSOR_FILE = DEFAULT_STATE_DIR / "cursor.json"
@@ -201,6 +206,25 @@ def _read_processed_cursors(path: Path) -> Tuple[int, int]:
 def _read_processed_cursor(path: Path) -> int:
     msg_id, _ = _read_processed_cursors(path)
     return msg_id
+
+
+def _read_lane_bot_p2p_cursor_state(path: Path) -> Tuple[int, int]:
+    """Return (last_processed_bot_p2p_id, last_pulled_bot_p2p_id)."""
+    data = _load_json(path)
+    if not data:
+        return 0, 0
+
+    def _int_from(key: str) -> int:
+        val = data.get(key)
+        if isinstance(val, int):
+            return val
+        if isinstance(val, str) and val.isdigit():
+            return int(val)
+        return 0
+
+    proc_bp = _int_from("last_processed_bot_p2p_id")
+    pulled_bp = max(proc_bp, _int_from("last_pulled_bot_p2p_id"))
+    return proc_bp, pulled_bp
 
 
 def _save_reaction_cursor(path: Path, last_reaction_id: int) -> None:
@@ -1678,21 +1702,29 @@ def _flush_lane_wakeups(
             continue
         latest_queued_id = int(st.get("latest_queued_id") or 0)
         latest_queued_react_id = int(st.get("latest_queued_reaction_id") or 0)
-        if latest_queued_id <= 0 and latest_queued_react_id <= 0:
+        latest_queued_bp_id = int(st.get("latest_queued_bot_p2p_id") or 0)
+        if latest_queued_id <= 0 and latest_queued_react_id <= 0 and latest_queued_bp_id <= 0:
             continue
 
         processed_id, processed_react_id, pulled_id, pulled_react_id = _read_lane_cursor_state(
             lane["processed_cursor_file"]
         )
+        processed_bp_id, pulled_bp_id = _read_lane_bot_p2p_cursor_state(
+            lane["processed_cursor_file"]
+        )
         msg_pending = latest_queued_id > processed_id
         react_pending = latest_queued_react_id > processed_react_id
-        if not msg_pending and not react_pending:
+        bp_pending = latest_queued_bp_id > processed_bp_id
+        if not msg_pending and not react_pending and not bp_pending:
             # Caught up cleanly
             if int(st.get("last_pushed_id") or 0) < processed_id:
                 st["last_pushed_id"] = processed_id
                 dirty = True
             if int(st.get("last_pushed_reaction_id") or 0) < processed_react_id:
                 st["last_pushed_reaction_id"] = processed_react_id
+                dirty = True
+            if int(st.get("last_pushed_bot_p2p_id") or 0) < processed_bp_id:
+                st["last_pushed_bot_p2p_id"] = processed_bp_id
                 dirty = True
             if int(st.get("unpulled_retry_count") or 0) != 0:
                 st["unpulled_retry_count"] = 0
@@ -1705,6 +1737,7 @@ def _flush_lane_wakeups(
 
         last_pushed_id = int(st.get("last_pushed_id") or 0)
         last_pushed_react_id = int(st.get("last_pushed_reaction_id") or 0)
+        last_pushed_bp_id = int(st.get("last_pushed_bot_p2p_id") or 0)
         last_push_ts = float(st.get("last_push_ts") or 0.0)
         next_retry_ts = float(st.get("next_retry_ts") or 0.0)
         in_flight_cooldown = float(lane.get("fallback_cooldown_secs") or 90.0)
@@ -1716,8 +1749,16 @@ def _flush_lane_wakeups(
         if now < next_retry_ts:
             continue
 
-        ready_for_next = (processed_id >= last_pushed_id) and (processed_react_id >= last_pushed_react_id)
-        agent_pulled = (pulled_id >= last_pushed_id) and (pulled_react_id >= last_pushed_react_id)
+        ready_for_next = (
+            (processed_id >= last_pushed_id)
+            and (processed_react_id >= last_pushed_react_id)
+            and (processed_bp_id >= last_pushed_bp_id)
+        )
+        agent_pulled = (
+            (pulled_id >= last_pushed_id)
+            and (pulled_react_id >= last_pushed_react_id)
+            and (pulled_bp_id >= last_pushed_bp_id)
+        )
         if agent_pulled:
             effective_cooldown = in_flight_cooldown
             if unpulled_retry_count != 0:
@@ -1735,14 +1776,22 @@ def _flush_lane_wakeups(
         if not ready_for_next and not cooldown_expired:
             last_coalesced_id = int(st.get("last_coalesced_logged_id") or 0)
             last_coalesced_react_id = int(st.get("last_coalesced_logged_reaction_id") or 0)
-            if latest_queued_id > last_coalesced_id or latest_queued_react_id > last_coalesced_react_id:
+            last_coalesced_bp_id = int(st.get("last_coalesced_logged_bot_p2p_id") or 0)
+            if (
+                latest_queued_id > last_coalesced_id
+                or latest_queued_react_id > last_coalesced_react_id
+                or latest_queued_bp_id > last_coalesced_bp_id
+            ):
                 _log(
                     f"WAKE_COALESCED lane={lane_name} queued={latest_queued_id} react_queued={latest_queued_react_id} "
-                    f"(in_flight pushed={last_pushed_id}/{last_pushed_react_id} pulled={pulled_id}/{pulled_react_id} "
-                    f"processed={processed_id}/{processed_react_id})"
+                    f"bp_queued={latest_queued_bp_id} "
+                    f"(in_flight pushed={last_pushed_id}/{last_pushed_react_id}/{last_pushed_bp_id} "
+                    f"pulled={pulled_id}/{pulled_react_id}/{pulled_bp_id} "
+                    f"processed={processed_id}/{processed_react_id}/{processed_bp_id})"
                 )
                 st["last_coalesced_logged_id"] = latest_queued_id
                 st["last_coalesced_logged_reaction_id"] = latest_queued_react_id
+                st["last_coalesced_logged_bot_p2p_id"] = latest_queued_bp_id
                 dirty = True
             continue
 
@@ -1807,6 +1856,8 @@ def _flush_lane_wakeups(
             ev_id_parts.append(f"m{processed_id + 1}-{latest_queued_id}")
         if react_pending:
             ev_id_parts.append(f"r{processed_react_id + 1}-{latest_queued_react_id}")
+        if bp_pending:
+            ev_id_parts.append(f"bp{processed_bp_id + 1}-{latest_queued_bp_id}")
         wakeup_payload = {
             "kind": lane["webhook_kind"],
             "lane": lane_name,
@@ -1816,12 +1867,15 @@ def _flush_lane_wakeups(
             "latest_queued_id": latest_queued_id,
             "processed_reaction_id": processed_react_id,
             "latest_queued_reaction_id": latest_queued_react_id,
+            "processed_bot_p2p_id": processed_bp_id,
+            "latest_queued_bot_p2p_id": latest_queued_bp_id,
             "reason": reason,
         }
         ok, status, resp_text = _post_webhook(webhook_cfg, wakeup_payload)
         if ok:
             st["last_pushed_id"] = max(last_pushed_id, latest_queued_id)
             st["last_pushed_reaction_id"] = max(last_pushed_react_id, latest_queued_react_id)
+            st["last_pushed_bot_p2p_id"] = max(last_pushed_bp_id, latest_queued_bp_id)
             st["last_push_ts"] = now
             st["fail_count"] = 0
             st["next_retry_ts"] = 0.0
@@ -1831,16 +1885,22 @@ def _flush_lane_wakeups(
                 st["unpulled_retry_count"] = 0
             st["last_coalesced_logged_id"] = latest_queued_id
             st["last_coalesced_logged_reaction_id"] = latest_queued_react_id
+            st["last_coalesced_logged_bot_p2p_id"] = latest_queued_bp_id
             pending_mids = st.get("pending_msg_ids")
             if isinstance(pending_mids, list) and pending_mids and reason == "ready":
                 router_state.record_span_events("wake_delivered", lane_name, [str(x) for x in pending_mids], ts=now)
                 st.pop("pending_msg_ids", None)
             dirty = True
             retry_note = f" retry_n={st['unpulled_retry_count']}" if reason == "unpulled_retry" else ""
+            bp_note = (
+                f",bp:{processed_bp_id + 1 if bp_pending else processed_bp_id}..{latest_queued_bp_id}"
+                if latest_queued_bp_id > 0
+                else ""
+            )
             _log(
                 f"WAKE_DELIVERED lane={lane_name} reason={reason}{retry_note} "
                 f"range=m:{processed_id + 1 if msg_pending else processed_id}..{latest_queued_id},"
-                f"r:{processed_react_id + 1 if react_pending else processed_react_id}..{latest_queued_react_id} "
+                f"r:{processed_react_id + 1 if react_pending else processed_react_id}..{latest_queued_react_id}{bp_note} "
                 f"status={status} resp={resp_text}"
             )
         else:
@@ -1897,6 +1957,8 @@ def _check_and_trigger_auto_rotation(
         return
 
     threshold = max(20, int(ar_cfg.get("threshold") or 90))
+    raw_hard = ar_cfg.get("hard_threshold")
+    hard_threshold = max(threshold, int(raw_hard)) if raw_hard is not None and int(raw_hard) > 0 else 0
     min_idle_secs = max(30.0, float(ar_cfg.get("min_idle_secs") or 180.0))
     t3_bin = router_state._resolve_t3_bin(gate_cfg)
     rot_state["last_check_ts"] = now
@@ -1921,10 +1983,12 @@ def _check_and_trigger_auto_rotation(
                     idle_secs = max(0.0, time.time() - dt.timestamp())
                 except Exception:
                     idle_secs = min_idle_secs
-            if idle_secs < min_idle_secs:
+            force_hard = hard_threshold > 0 and run_count >= hard_threshold
+            if not force_hard and idle_secs < min_idle_secs:
+                hard_note = f" hard_ceiling={hard_threshold}" if hard_threshold > 0 else ""
                 _log(
                     f"AUTO_ROTATION_WAIT_IDLE master={master_tid} run_count={run_count}/{threshold} "
-                    f"idle={idle_secs:.0f}s<{min_idle_secs:.0f}s"
+                    f"idle={idle_secs:.0f}s<{min_idle_secs:.0f}s{hard_note}"
                 )
                 return
             wh_cfg = _load_json(wh_path)
@@ -1936,15 +2000,18 @@ def _check_and_trigger_auto_rotation(
                 "master_thread_id": master_tid,
                 "run_count": run_count,
                 "threshold": threshold,
+                "hard_threshold": hard_threshold,
+                "force_hard": force_hard,
                 "idle_secs": round(idle_secs, 1),
                 "daemon_ts": datetime.now().isoformat(timespec="seconds"),
             }
             w_ok, status, resp_text = _post_webhook(wh_cfg, payload)
             if w_ok:
                 rot_state["last_trigger_ts"] = time.time()
+                hard_tag = f" hard_ceiling={hard_threshold}" if force_hard else ""
                 _log(
                     f"AUTO_ROTATION_TRIGGERED master={master_tid} run_count={run_count}/{threshold} "
-                    f"idle={idle_secs:.0f}s status={status} resp={resp_text}"
+                    f"idle={idle_secs:.0f}s{hard_tag} status={status} resp={resp_text}"
                 )
             else:
                 _log(f"WARN AUTO_ROTATION_TRIGGER_FAIL master={master_tid} status={status} err={resp_text!r}")
@@ -1987,6 +2054,7 @@ def _resolve_daemon_paths(args: argparse.Namespace) -> Dict[str, Path]:
         "push_state_file": state_dir / "lane-push-state.json",
         "reaction_cursor_file": state_dir / "reaction-cursor.json",
         "backfill_state_file": state_dir / "backfill-state.json",
+        "bot_p2p_state_file": state_dir / "bot-p2p-state.json",
         "default_log_file": state_dir / "daemon.log",
     }
 
@@ -2115,6 +2183,9 @@ def _filter_events_for_flush(
         ev_dir = str(ev.get("direction") or "").lower()
         ev_sid = str(ev.get("sender_id") or "").strip()
         ev_sname = str(ev.get("sender_name") or "").strip()
+        if ev_kind == "bot_p2p_message" or str(ev.get("channel") or "") == "feishu_bot_p2p":
+            evs.append(ev)
+            continue
         if ev_kind != "reaction" and ev_dir == "out" and (ev_sname == "我" or (ev_mid and ev_mid in flush_ai_sent_ids)):
             log(
                 f"IGNORED_ON_FLUSH lane={lane_name} id={ev.get('id')} "
@@ -2202,6 +2273,18 @@ def _run_daemon_loop(args: argparse.Namespace, paths: Optional[Dict[str, Path]] 
 
     cli_debounce_secs = max(0.0, float(args.debounce_secs))
     max_batch_wait_secs = max(cli_debounce_secs, float(args.max_batch_wait_secs))
+    bot_p2p = (
+        bot_p2p_watcher.BotP2PWatcher(
+            cfg_loader=lambda: _load_json(gate_cfg_path) or {},
+            log_fn=_log,
+            state_file=eff_paths.get("bot_p2p_state_file", state_dir / "bot-p2p-state.json"),
+            max_chars=max(500, int(args.max_chars)),
+        )
+        if bot_p2p_watcher is not None
+        else None
+    )
+    if bot_p2p is not None:
+        bot_p2p.start()
     backfill_runner = IncrementalBackfillRunner(state_file=backfill_state_path, log_fn=_log)
     backfill_runner.schedule_soon(delay_secs=15.0)
     reaction_backfill_runner = ReactionBackfillRunner(log_fn=_log)
@@ -2212,10 +2295,14 @@ def _run_daemon_loop(args: argparse.Namespace, paths: Optional[Dict[str, Path]] 
     )
     bf_init = backfill_runner._effective_cfg(gate_cfg_init)
     rw_init = decision_gate.get_reaction_watch_config(gate_cfg_init)
+    bp_init_enabled = bool(
+        bot_p2p is not None and bot_p2p_watcher.get_bot_p2p_config(gate_cfg_init).get("enabled", False)
+    )
     _log(
         f"Daemon v4 active from cursor last_id={last_id} reaction_cursor={last_reaction_id} shards={shard_names_init} "
         f"direct_chats={chat_to_lane_init} debounce={cli_debounce_secs}s max_batch_wait={max_batch_wait_secs}s "
         f"fast_l0={'enabled' if (fast_l0_responder is not None and (gate_cfg_init.get('fast_l0') or {}).get('enabled')) else 'disabled'} "
+        f"bot_p2p_watcher={'enabled' if bp_init_enabled else 'disabled'} "
         f"incremental_backfill={'enabled' if bf_init.get('enabled') else 'disabled'}({bf_init.get('interval_secs')}s) "
         f"reaction_watch={'enabled' if rw_init.get('enabled') else 'disabled'}"
         f"(fallback={'on' if (rw_init.get('fallback_poll') or {}).get('enabled') else 'off'}:{(rw_init.get('fallback_poll') or {}).get('interval_secs')}s)"
@@ -2377,6 +2464,11 @@ def _run_daemon_loop(args: argparse.Namespace, paths: Optional[Dict[str, Path]] 
             except queue.Empty:
                 break
             _enqueue_event(fb_ev, skip_l0=True)
+
+        # Drain colleague bot-P2P events from `im.message.receive_v1 --as bot` (strictly skip_l0=True, non-owner)
+        if bot_p2p is not None:
+            for bp_ev in bot_p2p.drain_events():
+                _enqueue_event(bp_ev, skip_l0=True)
 
         if out_summons:
             for r, out_cat, out_reason in out_summons:
@@ -2553,13 +2645,21 @@ def _run_daemon_loop(args: argparse.Namespace, paths: Optional[Dict[str, Path]] 
                     )
 
             lane = lanes.get(lane_name) or lanes["main_inbox"]
-            msg_ids = [int(e["id"]) for e in evs if str(e.get("event_kind") or "message") != "reaction" and int(e.get("id") or 0) > 0]
+            msg_ids = [
+                int(e["id"])
+                for e in evs
+                if str(e.get("event_kind") or "message") not in ("reaction", "bot_p2p_message")
+                and int(e.get("id") or 0) > 0
+            ]
             react_ids = [int(e["reaction_id"]) for e in evs if str(e.get("event_kind") or "message") == "reaction" and int(e.get("reaction_id") or 0) > 0]
+            bp_ids = [int(e["bot_p2p_id"]) for e in evs if str(e.get("event_kind") or "message") == "bot_p2p_message" and int(e.get("bot_p2p_id") or 0) > 0]
             id_parts = [lane["name"]]
             if msg_ids:
                 id_parts.append(f"{min(msg_ids)}-{max(msg_ids)}")
             if react_ids:
                 id_parts.append(f"r{min(react_ids)}-{max(react_ids)}")
+            if bp_ids:
+                id_parts.append(f"bp{min(bp_ids)}-{max(bp_ids)}")
             payload = {
                 "kind": lane["webhook_kind"],
                 "lane": lane["name"],
@@ -2576,6 +2676,8 @@ def _run_daemon_loop(args: argparse.Namespace, paths: Optional[Dict[str, Path]] 
                     "last_pushed_id": 0,
                     "latest_queued_reaction_id": 0,
                     "last_pushed_reaction_id": 0,
+                    "latest_queued_bot_p2p_id": 0,
+                    "last_pushed_bot_p2p_id": 0,
                     "last_push_ts": 0.0,
                 },
             )
@@ -2583,6 +2685,8 @@ def _run_daemon_loop(args: argparse.Namespace, paths: Optional[Dict[str, Path]] 
                 st["latest_queued_id"] = max(int(st.get("latest_queued_id") or 0), max(msg_ids))
             if react_ids:
                 st["latest_queued_reaction_id"] = max(int(st.get("latest_queued_reaction_id") or 0), max(react_ids))
+            if bp_ids:
+                st["latest_queued_bot_p2p_id"] = max(int(st.get("latest_queued_bot_p2p_id") or 0), max(bp_ids))
             queued_mids = [str(e.get("msg_id") or "").strip() for e in evs if str(e.get("msg_id") or "").strip()]
             if queued_mids:
                 prev_pending = st.get("pending_msg_ids") if isinstance(st.get("pending_msg_ids"), list) else []
@@ -2620,6 +2724,8 @@ def _run_daemon_loop(args: argparse.Namespace, paths: Optional[Dict[str, Path]] 
         )
         time.sleep(sleep_secs)
 
+    if bot_p2p is not None:
+        bot_p2p.stop()
     _log("feishu_inbox_daemon v2 stopped cleanly.")
     return 0
 

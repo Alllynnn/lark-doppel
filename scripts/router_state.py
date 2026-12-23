@@ -171,6 +171,25 @@ def _read_processed_id(proc_path: Path) -> int:
     return msg_id
 
 
+def _read_processed_bot_p2p_cursors(proc_path: Path) -> Tuple[int, int]:
+    """Return (last_processed_bot_p2p_id, last_pulled_bot_p2p_id)."""
+    data = _load_json(proc_path, {})
+    if not isinstance(data, dict):
+        return 0, 0
+
+    def _int_from(key: str) -> int:
+        v = data.get(key)
+        if isinstance(v, int):
+            return v
+        if isinstance(v, str) and v.isdigit():
+            return int(v)
+        return 0
+
+    proc_bp = _int_from("last_processed_bot_p2p_id")
+    pulled_bp = max(proc_bp, _int_from("last_pulled_bot_p2p_id"))
+    return proc_bp, pulled_bp
+
+
 def _read_processed_alert_ts(proc_path: Path) -> Tuple[str, str]:
     """Return (last_processed_alert_ts, last_pulled_alert_ts) as normalized ISO strings."""
     data = _load_json(proc_path, {})
@@ -205,6 +224,7 @@ def _read_unprocessed_events(
     last_processed_reaction_id: int = 0,
     last_processed_alert_ts: str = "",
     alert_max_age_secs: float = 3600.0,
+    last_processed_bot_p2p_id: int = 0,
 ) -> List[Dict[str, Any]]:
     if not queue_path.is_file():
         return []
@@ -233,6 +253,14 @@ def _read_unprocessed_events(
                         seen_keys.add(key)
                         out.append(ev)
                 continue
+            if kind == "bot_p2p_message":
+                bpid = int(ev.get("bot_p2p_id") or 0)
+                if bpid > last_processed_bot_p2p_id:
+                    key = ("bot_p2p_message", bpid, str(ev.get("msg_id") or ""))
+                    if key not in seen_keys:
+                        seen_keys.add(key)
+                        out.append(ev)
+                continue
             eid = int(ev.get("id") or 0)
             is_alert = bool(obj.get("system_alert")) or (ev.get("gate") or {}).get("category") == "system_alert"
             if is_alert:
@@ -257,6 +285,7 @@ def _read_unprocessed_events(
             str(e.get("time") or ""),
             0 if str(e.get("event_kind") or "message") != "reaction" else 1,
             int(e.get("id") or 0),
+            int(e.get("bot_p2p_id") or 0),
             int(e.get("reaction_id") or 0),
         )
     )
@@ -478,6 +507,8 @@ def check_event_live_chat_guard(
     if (
         not chat_id
         or direction != "in"
+        or event_kind == "bot_p2p_message"
+        or str(ev.get("channel") or "") == "feishu_bot_p2p"
         or category in ("owner_ai_summon", "owner_ai_topic_followup", "owner_reaction_approval", "system_alert")
         or chat_id in cmd_chats
     ):
@@ -1625,6 +1656,32 @@ def _enrich_events(events: List[Dict[str, Any]], cfg: Dict[str, Any]) -> List[Di
                     bound = short_confirm_hit
 
         item = dict(ev)
+        is_bot_p2p = (
+            str(ev.get("event_kind") or "").strip().lower() == "bot_p2p_message"
+            or str(ev.get("channel") or "").strip() == "feishu_bot_p2p"
+        )
+        if is_bot_p2p:
+            # Strict non-owner isolation for colleague bot P2P DMs
+            item["binding_key"] = ""
+            item["topic_key"] = ""
+            item["bound"] = None
+            item["is_owner"] = False
+            item["owner_ai_summon"] = False
+            item["bot_summon"] = True
+            item["reply_identity"] = "bot"
+            item["project_hint"] = _match_project_hint(ev, cfg)
+            intent_tier, rec_thought = classify_intent_tier(ev, None)
+            item["intent_tier"] = intent_tier
+            item["recommended_thought_level"] = rec_thought
+            item["fast_answer_candidate"] = intent_tier == "l1_master_direct"
+            item["owner_live_chat"] = {"blocked": False}
+            if not isinstance(item.get("recent_chat_context"), list):
+                item["recent_chat_context"] = []
+            item["history_thread_hints"] = _lookup_dispatch_history_hints(
+                dispatch_log, chat_id, sender_name, exclude_threads=exclude_threads, limit=5
+            )
+            enriched.append(item)
+            continue
         item["binding_key"] = (
             bkey
             or (reply_chain_hit.get("binding_key", "") if reply_chain_hit else "")
@@ -1700,26 +1757,39 @@ def cmd_pull(args: argparse.Namespace) -> int:
     cfg = _load_json(Path(args.config).expanduser(), {})
     queue_path, proc_path = _resolve_lane_files(args.lane, cfg)
     last_proc, last_proc_react, last_pulled_react = _read_processed_cursors(proc_path)
+    last_proc_bp, last_pulled_bp = _read_processed_bot_p2p_cursors(proc_path)
     last_proc_alert_ts, last_pulled_alert_ts = _read_processed_alert_ts(proc_path)
     events = _read_unprocessed_events(
         queue_path,
         last_proc,
         last_proc_react,
         last_processed_alert_ts=last_proc_alert_ts,
+        last_processed_bot_p2p_id=last_proc_bp,
     )
     enriched = _enrich_events(events, cfg)
-    msg_ids = [int(e.get("id") or 0) for e in enriched if str(e.get("event_kind") or "message") != "reaction"]
+    msg_ids = [
+        int(e.get("id") or 0)
+        for e in enriched
+        if str(e.get("event_kind") or "message") not in ("reaction", "bot_p2p_message")
+    ]
     react_ids = [int(e.get("reaction_id") or 0) for e in enriched if str(e.get("event_kind") or "message") == "reaction"]
+    bp_ids = [int(e.get("bot_p2p_id") or 0) for e in enriched if str(e.get("event_kind") or "message") == "bot_p2p_message"]
     alert_ts_list = [str(e.get("_alert_ts") or "").strip() for e in enriched if e.get("_alert_ts")]
     max_id = max(msg_ids, default=last_proc)
     max_react_id = max(react_ids, default=last_proc_react)
+    max_bp_id = max(bp_ids, default=last_proc_bp)
     max_alert_ts = max(alert_ts_list, default=last_pulled_alert_ts)
 
     prev_data = _load_json(proc_path, {})
     if not isinstance(prev_data, dict):
         prev_data = {}
     prev_pulled_id = int(prev_data.get("last_pulled_id") or last_proc)
-    if max_id > prev_pulled_id or max_react_id > last_pulled_react or max_alert_ts > last_pulled_alert_ts:
+    if (
+        max_id > prev_pulled_id
+        or max_react_id > last_pulled_react
+        or max_bp_id > last_pulled_bp
+        or max_alert_ts > last_pulled_alert_ts
+    ):
         prev_data["last_processed_id"] = last_proc
         prev_data["last_pulled_id"] = max(prev_pulled_id, max_id)
         prev_data["last_pulled_ts"] = time.time()
@@ -1729,6 +1799,9 @@ def cmd_pull(args: argparse.Namespace) -> int:
             record_span_events("pulled", args.lane, pulled_mids)
         prev_data["last_processed_reaction_id"] = last_proc_react
         prev_data["last_pulled_reaction_id"] = max(last_pulled_react, max_react_id)
+        if last_proc_bp > 0 or max_bp_id > 0:
+            prev_data["last_processed_bot_p2p_id"] = last_proc_bp
+            prev_data["last_pulled_bot_p2p_id"] = max(last_pulled_bp, max_bp_id)
         if last_proc_alert_ts:
             prev_data["last_processed_alert_ts"] = last_proc_alert_ts
         if max_alert_ts:
@@ -1752,6 +1825,10 @@ def cmd_pull(args: argparse.Namespace) -> int:
         "live_chat_guarded_count": guarded_count,
         "events": enriched,
     }
+    if last_proc_bp > 0 or max_bp_id > 0:
+        out_payload["last_processed_bot_p2p_id"] = last_proc_bp
+        out_payload["max_bot_p2p_id"] = max_bp_id
+        out_payload["bot_p2p_count"] = len(bp_ids)
     fp_cfg = cfg.get("fast_path") if isinstance(cfg.get("fast_path"), dict) else {}
     preinject_memory = bool(fp_cfg.get("preinject_memory", True))
     if args.lane == "main_inbox" and enriched:
@@ -2236,10 +2313,13 @@ def _format_bound_topic_dispatch_message(thread_id: str, evs: List[Dict[str, Any
     bound_source = str(bound_info.get("source") or "")
     is_owner_dm_reply = bound_source == "owner_dm_reply_chain"
     is_owner_dm_short_confirm = bound_source == "owner_dm_short_confirm"
+    is_static_lane = bound_source == "static_lane_target"
     any_owner_summon = is_owner_dm_reply or is_owner_dm_short_confirm or any(
         (e.get("gate") or {}).get("category") in ("owner_ai_summon", "owner_ai_topic_followup") for e in evs
     )
     any_media = any(bool(e.get("has_media")) for e in evs)
+    any_instant_ack = any(bool(e.get("instant_ack_dispatched")) for e in evs)
+    delegation_policy = str(bound_info.get("delegation_policy") or "").strip()
     reply_script = str(SCRIPT_DIR / "feishu_reply.py")
     watch_script = str(SCRIPT_DIR / "larkx_watch.py")
 
@@ -2275,6 +2355,18 @@ def _format_bound_topic_dispatch_message(thread_id: str, evs: List[Dict[str, Any
             "- 建议回复身份：`bot`（务必带 `--force-after-owner`）",
             "",
             "【最新短确认指令】",
+        ]
+    elif is_static_lane:
+        lane_label = str(bound_info.get("lane_name") or "direct_lane")
+        ack_note = "已由守护进程发送先导确认，**勿重复发送「收到我马上看下」**" if any_instant_ack else "未发送先导确认"
+        lines = [
+            f"【飞书专线零中转直投（`{lane_label}` · 已自动推进游标，无需再执行 pull/ack）】",
+            f"- 会话：{chat_name}（`chat_id={chat_id}`，`root_id={root_id}`）",
+            f"- 建议回复身份：`{reply_identity}`（`feishu_reply.py` 默认 `--as auto` 会自动匹配）",
+            f"- 先导确认状态：{ack_note}",
+            f"- 包含主人指令/追问：`{'是（发送时请加 --force-after-owner）' if any_owner_summon else '否'}`",
+            "",
+            "【最新来信内容】",
         ]
     else:
         lines = [
@@ -2320,6 +2412,9 @@ def _format_bound_topic_dispatch_message(thread_id: str, evs: List[Dict[str, Any
     )
     if any_media:
         lines.append("4. 本条含图片/文件附件，请先运行上方 `download-media` 命令查看真实附件内容再作答。")
+    if delegation_policy:
+        next_idx = 5 if any_media else 4
+        lines.append(f"{next_idx}. 【专线主控防阻塞规则】{delegation_policy}")
     return "\n".join(lines)
 
 
@@ -2339,6 +2434,7 @@ def _resolve_static_lane_target(lane: str, cfg: Dict[str, Any]) -> Optional[Dict
                     "project_id": str(r.get("target_project_id") or ""),
                     "title": str(r.get("chat_name") or lane),
                     "lane_name": lane,
+                    "delegation_policy": str(r.get("delegation_policy") or "").strip(),
                 }
     return None
 
@@ -2495,6 +2591,7 @@ def cmd_ack(args: argparse.Namespace) -> int:
     cfg = _load_json(Path(args.config).expanduser(), {})
     queue_path, proc_path = _resolve_lane_files(args.lane, cfg)
     prev_id, prev_react, prev_pulled_react = _read_processed_cursors(proc_path)
+    prev_bp, prev_pulled_bp = _read_processed_bot_p2p_cursors(proc_path)
     prev_alert_ts, prev_pulled_alert_ts = _read_processed_alert_ts(proc_path)
     new_id = max(prev_id, int(args.last_id))
     explicit_react = getattr(args, "last_reaction_id", None)
@@ -2504,6 +2601,13 @@ def cmd_ack(args: argparse.Namespace) -> int:
         new_react = prev_pulled_react
     else:
         new_react = prev_react
+    explicit_bp = getattr(args, "last_bot_p2p_id", None)
+    if explicit_bp is not None:
+        new_bp = max(prev_bp, int(explicit_bp))
+    elif int(args.last_id) >= prev_id and prev_pulled_bp > prev_bp:
+        new_bp = prev_pulled_bp
+    else:
+        new_bp = prev_bp
     new_alert_ts = max(prev_alert_ts, prev_pulled_alert_ts)
 
     remaining = _read_unprocessed_events(
@@ -2511,13 +2615,20 @@ def cmd_ack(args: argparse.Namespace) -> int:
         new_id,
         new_react,
         last_processed_alert_ts=new_alert_ts,
+        last_processed_bot_p2p_id=new_bp,
     )
     enriched = _enrich_events(remaining, cfg) if remaining else []
-    rem_msg_ids = [int(e.get("id") or 0) for e in enriched if str(e.get("event_kind") or "message") != "reaction"]
+    rem_msg_ids = [
+        int(e.get("id") or 0)
+        for e in enriched
+        if str(e.get("event_kind") or "message") not in ("reaction", "bot_p2p_message")
+    ]
     rem_react_ids = [int(e.get("reaction_id") or 0) for e in enriched if str(e.get("event_kind") or "message") == "reaction"]
+    rem_bp_ids = [int(e.get("bot_p2p_id") or 0) for e in enriched if str(e.get("event_kind") or "message") == "bot_p2p_message"]
     rem_alert_ts = [str(e.get("_alert_ts") or "").strip() for e in enriched if e.get("_alert_ts")]
     next_pulled_id = max(rem_msg_ids, default=new_id)
     next_pulled_react = max(rem_react_ids, default=new_react)
+    next_pulled_bp = max(rem_bp_ids, default=new_bp)
     next_pulled_alert_ts = max(rem_alert_ts, default=new_alert_ts)
 
     prev_raw_state = _load_json(proc_path, {})
@@ -2536,6 +2647,9 @@ def cmd_ack(args: argparse.Namespace) -> int:
         "last_pulled_reaction_id": max(new_react, next_pulled_react),
         "updated_at": datetime.now().isoformat(timespec="seconds"),
     }
+    if new_bp > 0 or next_pulled_bp > 0:
+        state_payload["last_processed_bot_p2p_id"] = new_bp
+        state_payload["last_pulled_bot_p2p_id"] = max(new_bp, next_pulled_bp)
     if new_alert_ts:
         state_payload["last_processed_alert_ts"] = new_alert_ts
     if next_pulled_alert_ts:
@@ -2546,22 +2660,19 @@ def cmd_ack(args: argparse.Namespace) -> int:
         pulled_mids = [str(e.get("msg_id") or "").strip() for e in enriched if str(e.get("msg_id") or "").strip()]
         record_span_events("pulled", args.lane, pulled_mids)
     guarded_count = sum(1 for e in enriched if (e.get("owner_live_chat") or {}).get("blocked"))
-    print(
-        json.dumps(
-            {
-                "ok": True,
-                "lane": args.lane,
-                "last_processed_id": new_id,
-                "last_processed_reaction_id": new_react,
-                "remaining_count": len(enriched),
-                "remaining_actionable_count": len(enriched) - guarded_count,
-                "remaining_live_chat_guarded_count": guarded_count,
-                "remaining_events": enriched,
-            },
-            ensure_ascii=False,
-            indent=2,
-        )
-    )
+    ack_out: Dict[str, Any] = {
+        "ok": True,
+        "lane": args.lane,
+        "last_processed_id": new_id,
+        "last_processed_reaction_id": new_react,
+        "remaining_count": len(enriched),
+        "remaining_actionable_count": len(enriched) - guarded_count,
+        "remaining_live_chat_guarded_count": guarded_count,
+        "remaining_events": enriched,
+    }
+    if new_bp > 0:
+        ack_out["last_processed_bot_p2p_id"] = new_bp
+    print(json.dumps(ack_out, ensure_ascii=False, indent=2))
     return 0
 
 
@@ -2619,6 +2730,7 @@ def main() -> int:
     p_ack.add_argument("--lane", required=True)
     p_ack.add_argument("--last-id", type=int, required=True)
     p_ack.add_argument("--last-reaction-id", type=int, default=None)
+    p_ack.add_argument("--last-bot-p2p-id", type=int, default=None)
     p_ack.set_defaults(func=cmd_ack)
 
     args = parser.parse_args()
