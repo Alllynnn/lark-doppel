@@ -9,15 +9,18 @@
 
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File deploy\register-windows-task.ps1 -Install
-    powershell -ExecutionPolicy Bypass -File deploy\register-windows-task.ps1 -Status
-    powershell -ExecutionPolicy Bypass -File deploy\register-windows-task.ps1 -Uninstall
+    powershell -ExecutionPolicy Bypass -File deploy\register-windows-task.ps1 -Install -WithCardCallback
+    powershell -ExecutionPolicy Bypass -File deploy\register-windows-task.ps1 -Status -WithCardCallback
+    powershell -ExecutionPolicy Bypass -File deploy\register-windows-task.ps1 -Uninstall -WithCardCallback
 #>
 [CmdletBinding()]
 param(
     [switch]$Install,
     [switch]$Uninstall,
     [switch]$Status,
+    [switch]$WithCardCallback,
     [string]$TaskName = "FeishuAIAvatarDaemon",
+    [string]$CardCallbackTaskName = "FeishuAIAvatarCardCallback",
     [string]$PythonPath = "",
     [string]$StateDir = "",
     [switch]$NoStart,
@@ -28,6 +31,7 @@ $ErrorActionPreference = "Stop"
 
 $RepoDir = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $DaemonScript = Join-Path $RepoDir "scripts\feishu_inbox_daemon.py"
+$CardCallbackScript = Join-Path $RepoDir "scripts\card_action_handler.py"
 
 if ([string]::IsNullOrWhiteSpace($StateDir)) {
     if (-not [string]::IsNullOrWhiteSpace($env:FEISHU_AVATAR_STATE_DIR)) {
@@ -37,6 +41,7 @@ if ([string]::IsNullOrWhiteSpace($StateDir)) {
     }
 }
 $LogFile = Join-Path $StateDir "daemon.log"
+$CardCallbackLogFile = Join-Path $StateDir "card-action-handler.log"
 
 function Test-IsAdministrator {
     try {
@@ -112,103 +117,92 @@ function Resolve-PythonWindowless {
 
 function Show-Usage {
     Write-Host "Usage:"
-    Write-Host "  powershell -ExecutionPolicy Bypass -File deploy\register-windows-task.ps1 -Install"
-    Write-Host "  powershell -ExecutionPolicy Bypass -File deploy\register-windows-task.ps1 -Status"
-    Write-Host "  powershell -ExecutionPolicy Bypass -File deploy\register-windows-task.ps1 -Uninstall"
+    Write-Host "  powershell -ExecutionPolicy Bypass -File deploy\register-windows-task.ps1 -Install [-WithCardCallback]"
+    Write-Host "  powershell -ExecutionPolicy Bypass -File deploy\register-windows-task.ps1 -Status [-WithCardCallback]"
+    Write-Host "  powershell -ExecutionPolicy Bypass -File deploy\register-windows-task.ps1 -Uninstall [-WithCardCallback]"
 }
 
-if (-not ($Install -or $Uninstall -or $Status)) {
-    Show-Usage
-    exit 0
-}
-
-$hasScheduledTasksCmdlet = (-not $UseSchtasks) -and [bool](Get-Command Register-ScheduledTask -ErrorAction SilentlyContinue)
-$SchtasksBin = if (-not [string]::IsNullOrWhiteSpace($env:FEISHU_AVATAR_SCHTASKS_BIN)) {
-    $env:FEISHU_AVATAR_SCHTASKS_BIN
-} else {
-    "schtasks.exe"
-}
-
-if ($Status) {
-    Write-Host "=== Feishu AI Avatar Windows Task Status ($TaskName) ==="
+function Show-TaskStatus {
+    param(
+        [string]$Name,
+        [string]$LogPath
+    )
+    Write-Host "=== Feishu AI Avatar Windows Task Status ($Name) ==="
     if ($hasScheduledTasksCmdlet) {
-        $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+        $task = Get-ScheduledTask -TaskName $Name -ErrorAction SilentlyContinue
         if (-not $task) {
-            Write-Host "[INFO] Task '$TaskName' is not registered."
-            exit 1
+            Write-Host "[INFO] Task '$Name' is not registered."
+            return 1
         }
-        $info = Get-ScheduledTaskInfo -TaskName $TaskName
+        $info = Get-ScheduledTaskInfo -TaskName $Name
         Write-Host ("TaskName       : {0}" -f $task.TaskName)
         Write-Host ("State          : {0}" -f $task.State)
         Write-Host ("LastRunTime    : {0}" -f $info.LastRunTime)
         Write-Host ("LastTaskResult : {0}" -f $info.LastTaskResult)
-        Write-Host ("LogFile        : {0}" -f $LogFile)
+        Write-Host ("LogFile        : {0}" -f $LogPath)
         if ($task.Actions.Count -gt 0) {
             Write-Host ("Execute        : {0} {1}" -f $task.Actions[0].Execute, $task.Actions[0].Arguments)
         }
-        exit 0
+        return 0
     } else {
-        $queryExitCode = Invoke-Schtasks -Arguments @("/Query", "/TN", $TaskName, "/V", "/FO", "LIST")
-        exit $queryExitCode
+        return (Invoke-Schtasks -Arguments @("/Query", "/TN", $Name, "/V", "/FO", "LIST"))
     }
 }
 
-if ($Uninstall) {
-    Write-Host "Removing scheduled task '$TaskName'..."
+function Remove-AvatarTask {
+    param([string]$Name)
+    Write-Host "Removing scheduled task '$Name'..."
     if ($hasScheduledTasksCmdlet) {
-        $existing = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+        $existing = Get-ScheduledTask -TaskName $Name -ErrorAction SilentlyContinue
         if (-not $existing) {
-            Write-Host "[INFO] Task '$TaskName' does not exist."
-            exit 0
+            Write-Host "[INFO] Task '$Name' does not exist."
+            return 0
         }
         try {
-            Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+            Stop-ScheduledTask -TaskName $Name -ErrorAction SilentlyContinue
         } catch {
             # Ignore if task is not currently running
         }
-        Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false
-        Write-Host "[OK]   Unregistered task '$TaskName'."
-        exit 0
+        Unregister-ScheduledTask -TaskName $Name -Confirm:$false
+        Write-Host "[OK]   Unregistered task '$Name'."
+        return 0
     } else {
-        $null = Invoke-Schtasks -Arguments @("/End", "/TN", $TaskName) -Silent
-        $deleteExitCode = Invoke-Schtasks -Arguments @("/Delete", "/TN", $TaskName, "/F")
+        $null = Invoke-Schtasks -Arguments @("/End", "/TN", $Name) -Silent
+        $deleteExitCode = Invoke-Schtasks -Arguments @("/Delete", "/TN", $Name, "/F")
         if ($deleteExitCode -eq 0) {
-            Write-Host "[OK]   Deleted task '$TaskName' via schtasks."
-            exit 0
+            Write-Host "[OK]   Deleted task '$Name' via schtasks."
+            return 0
         }
-        [Console]::Error.WriteLine("[ERROR] Failed to delete task '$TaskName' via schtasks (exit code $deleteExitCode).")
-        exit $deleteExitCode
+        [Console]::Error.WriteLine("[ERROR] Failed to delete task '$Name' via schtasks (exit code $deleteExitCode).")
+        return $deleteExitCode
     }
 }
 
-if ($Install) {
-    if (-not (Test-Path $DaemonScript)) {
-        throw "Daemon script not found at $DaemonScript"
-    }
-    if (-not (Test-Path $StateDir)) {
-        New-Item -ItemType Directory -Path $StateDir -Force | Out-Null
-    }
-
-    $pythonExe = Resolve-PythonWindowless -ExplicitPath $PythonPath
-    $arguments = "-X utf8 -u `"$DaemonScript`" --state-dir `"$StateDir`" --log-file `"$LogFile`""
-    $currentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
-
-    Write-Host "Registering windowless scheduled task '$TaskName'..."
-    Write-Host "  Executable : $pythonExe"
-    Write-Host "  Arguments  : $arguments"
+function Install-AvatarTask {
+    param(
+        [string]$Name,
+        [string]$PythonExe,
+        [string]$Arguments,
+        [string]$Description,
+        [string]$LogPath,
+        [string]$CurrentUser
+    )
+    Write-Host "Registering windowless scheduled task '$Name'..."
+    Write-Host "  Executable : $PythonExe"
+    Write-Host "  Arguments  : $Arguments"
     Write-Host "  WorkDir    : $RepoDir"
     Write-Host "  StateDir   : $StateDir"
-    Write-Host "  User       : $currentUser (Limited / no Admin required)"
-    Write-Host "  LogFile    : $LogFile"
+    Write-Host "  User       : $CurrentUser (Limited / no Admin required)"
+    Write-Host "  LogFile    : $LogPath"
 
     if ($hasScheduledTasksCmdlet) {
         $action = New-ScheduledTaskAction `
-            -Execute $pythonExe `
-            -Argument $arguments `
+            -Execute $PythonExe `
+            -Argument $Arguments `
             -WorkingDirectory $RepoDir
-        $trigger = New-ScheduledTaskTrigger -AtLogOn -User $currentUser
+        $trigger = New-ScheduledTaskTrigger -AtLogOn -User $CurrentUser
         $principal = New-ScheduledTaskPrincipal `
-            -UserId $currentUser `
+            -UserId $CurrentUser `
             -LogonType Interactive `
             -RunLevel Limited
         $settings = New-ScheduledTaskSettingsSet `
@@ -221,30 +215,32 @@ if ($Install) {
             -RestartInterval (New-TimeSpan -Minutes 1)
 
         Register-ScheduledTask `
-            -TaskName $TaskName `
+            -TaskName $Name `
             -Action $action `
             -Trigger $trigger `
             -Principal $principal `
             -Settings $settings `
-            -Description "Feishu AI Avatar multi-lane inbox daemon (windowless pythonw.exe)" `
+            -Description $Description `
             -Force | Out-Null
 
-        Write-Host "[OK]   Registered scheduled task '$TaskName'."
+        Write-Host "[OK]   Registered scheduled task '$Name'."
         if (-not $NoStart) {
-            Start-ScheduledTask -TaskName $TaskName
-            Write-Host "[OK]   Started task '$TaskName'."
+            Start-ScheduledTask -TaskName $Name
+            Write-Host "[OK]   Started task '$Name'."
         }
+        return 0
     } else {
         # Use an XML task definition for schtasks.exe to avoid /TR quote-escaping issues on paths with spaces
-        $xmlUser = [System.Security.SecurityElement]::Escape($currentUser)
-        $xmlCmd = [System.Security.SecurityElement]::Escape($pythonExe)
-        $xmlArgs = [System.Security.SecurityElement]::Escape($arguments)
+        $xmlUser = [System.Security.SecurityElement]::Escape($CurrentUser)
+        $xmlCmd = [System.Security.SecurityElement]::Escape($PythonExe)
+        $xmlArgs = [System.Security.SecurityElement]::Escape($Arguments)
         $xmlWorkDir = [System.Security.SecurityElement]::Escape($RepoDir)
+        $xmlDesc = [System.Security.SecurityElement]::Escape($Description)
         $taskXml = @"
 <?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
-    <Description>Feishu AI Avatar multi-lane inbox daemon (windowless pythonw.exe)</Description>
+    <Description>$xmlDesc</Description>
   </RegistrationInfo>
   <Triggers>
     <LogonTrigger>
@@ -284,24 +280,100 @@ if ($Install) {
         $createExitCode = 0
         try {
             [System.IO.File]::WriteAllText($tmpXml, $taskXml, [System.Text.Encoding]::Unicode)
-            $createExitCode = Invoke-Schtasks -Arguments @("/Create", "/TN", $TaskName, "/XML", $tmpXml, "/F")
+            $createExitCode = Invoke-Schtasks -Arguments @("/Create", "/TN", $Name, "/XML", $tmpXml, "/F")
         } finally {
             if (Test-Path $tmpXml) {
                 Remove-Item -Path $tmpXml -Force -ErrorAction SilentlyContinue
             }
         }
         if ($createExitCode -ne 0) {
-            [Console]::Error.WriteLine("[ERROR] schtasks /Create failed for task '$TaskName' with exit code $createExitCode.")
-            exit $createExitCode
+            [Console]::Error.WriteLine("[ERROR] schtasks /Create failed for task '$Name' with exit code $createExitCode.")
+            return $createExitCode
         }
-        Write-Host "[OK]   Registered scheduled task '$TaskName' via schtasks."
+        Write-Host "[OK]   Registered scheduled task '$Name' via schtasks."
         if (-not $NoStart) {
-            $runExitCode = Invoke-Schtasks -Arguments @("/Run", "/TN", $TaskName)
+            $runExitCode = Invoke-Schtasks -Arguments @("/Run", "/TN", $Name)
             if ($runExitCode -ne 0) {
-                [Console]::Error.WriteLine("[ERROR] schtasks /Run failed for task '$TaskName' with exit code $runExitCode.")
+                [Console]::Error.WriteLine("[ERROR] schtasks /Run failed for task '$Name' with exit code $runExitCode.")
                 exit $runExitCode
             }
-            Write-Host "[OK]   Started task '$TaskName'."
+            Write-Host "[OK]   Started task '$Name'."
+        }
+        return 0
+    }
+}
+
+if (-not ($Install -or $Uninstall -or $Status)) {
+    Show-Usage
+    exit 0
+}
+
+$hasScheduledTasksCmdlet = (-not $UseSchtasks) -and [bool](Get-Command Register-ScheduledTask -ErrorAction SilentlyContinue)
+$SchtasksBin = if (-not [string]::IsNullOrWhiteSpace($env:FEISHU_AVATAR_SCHTASKS_BIN)) {
+    $env:FEISHU_AVATAR_SCHTASKS_BIN
+} else {
+    "schtasks.exe"
+}
+
+if ($Status) {
+    $rc = Show-TaskStatus -Name $TaskName -LogPath $LogFile
+    if ($WithCardCallback) {
+        $cbRc = Show-TaskStatus -Name $CardCallbackTaskName -LogPath $CardCallbackLogFile
+        if ($rc -eq 0 -and $cbRc -ne 0) {
+            $rc = $cbRc
+        }
+    }
+    exit $rc
+}
+
+if ($Uninstall) {
+    $rc = Remove-AvatarTask -Name $TaskName
+    if ($WithCardCallback) {
+        $cbRc = Remove-AvatarTask -Name $CardCallbackTaskName
+        if ($rc -eq 0 -and $cbRc -ne 0) {
+            $rc = $cbRc
+        }
+    }
+    exit $rc
+}
+
+if ($Install) {
+    if (-not (Test-Path $DaemonScript)) {
+        throw "Daemon script not found at $DaemonScript"
+    }
+    if ($WithCardCallback -and -not (Test-Path $CardCallbackScript)) {
+        throw "Card callback script not found at $CardCallbackScript"
+    }
+    if (-not (Test-Path $StateDir)) {
+        New-Item -ItemType Directory -Path $StateDir -Force | Out-Null
+    }
+
+    $pythonExe = Resolve-PythonWindowless -ExplicitPath $PythonPath
+    $arguments = "-X utf8 -u `"$DaemonScript`" --state-dir `"$StateDir`" --log-file `"$LogFile`""
+    $currentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+
+    $installRc = Install-AvatarTask `
+        -Name $TaskName `
+        -PythonExe $pythonExe `
+        -Arguments $arguments `
+        -Description "Feishu AI Avatar multi-lane inbox daemon (windowless pythonw.exe)" `
+        -LogPath $LogFile `
+        -CurrentUser $currentUser
+    if ($installRc -ne 0) {
+        exit $installRc
+    }
+
+    if ($WithCardCallback) {
+        $cbArgs = "-X utf8 -u `"$CardCallbackScript`" --supervise --state-dir `"$StateDir`" --log-file `"$CardCallbackLogFile`""
+        $cbInstallRc = Install-AvatarTask `
+            -Name $CardCallbackTaskName `
+            -PythonExe $pythonExe `
+            -Arguments $cbArgs `
+            -Description "Feishu AI Avatar interactive card callback handler (card.action.trigger via lark-cli)" `
+            -LogPath $CardCallbackLogFile `
+            -CurrentUser $currentUser
+        if ($cbInstallRc -ne 0) {
+            exit $cbInstallRc
         }
     }
 
@@ -309,6 +381,9 @@ if ($Install) {
     Write-Host "Useful commands:"
     Write-Host "  Check status : powershell -ExecutionPolicy Bypass -File deploy\register-windows-task.ps1 -Status"
     Write-Host "  Tail logs    : Get-Content -Path `"$LogFile`" -Encoding UTF8 -Wait"
+    if ($WithCardCallback) {
+        Write-Host "  Card CB log  : Get-Content -Path `"$CardCallbackLogFile`" -Encoding UTF8 -Wait"
+    }
     Write-Host "  Uninstall    : powershell -ExecutionPolicy Bypass -File deploy\register-windows-task.ps1 -Uninstall"
     exit 0
 }

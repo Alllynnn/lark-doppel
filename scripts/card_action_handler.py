@@ -10,12 +10,15 @@ and updates the card in-place so buttons cannot be double-clicked.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
+import os
 import signal
 import subprocess
 import sys
 import threading
 import time
+import traceback
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional, Set, Tuple
@@ -24,6 +27,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+import avatar_paths  # noqa: E402
 import feishu_reply  # noqa: E402
 import platform_compat  # noqa: E402
 import router_state  # noqa: E402
@@ -342,9 +346,11 @@ def handle_card_action_event(
     action_fallback = raw_action.get("value") if isinstance(raw_action, dict) else None
     val = _parse_action_value(event.get("action_value") or action_fallback)
     target_tid = str(val.get("source_thread") or val.get("thread_id") or "").strip()
-    action_code = str(val.get("action") or event.get("action_name") or "").strip()
-    label = str(val.get("label") or action_code or "确认").strip()
-    prompt_text = str(val.get("prompt") or label).strip()
+    decision_id = str(val.get("decision_id") or "").strip()
+    choice = str(val.get("choice") or "").strip()
+    action_code = str(val.get("action") or val.get("kind") or event.get("action_name") or "").strip()
+    label = str(val.get("label") or choice or action_code or "确认").strip()
+    prompt_text = str(val.get("prompt") or choice or label).strip()
     owner_dm_chat = str(((cfg.get("owner_bot_dm") or {}).get("chat_id")) or "").strip()
     chat_id = str(val.get("chat_id") or event.get("chat_id") or owner_dm_chat).strip()
     message_id = str(event.get("message_id") or event.get("open_message_id") or "").strip()
@@ -373,11 +379,15 @@ def handle_card_action_event(
 
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     if custom_opinion:
-        dispatch_msg = "\n".join(
+        dispatch_lines = [
+            "【飞书卡片自定义意见 · 零中转直投】",
+            f"- 操作时间：{now_str}",
+            f"- 会话：`chat_id={chat_id}`，原卡片：`{message_id or 'unknown'}`",
+        ]
+        if decision_id:
+            dispatch_lines.append(f"- 决策编号：`{decision_id}`")
+        dispatch_lines.extend(
             [
-                "【飞书卡片自定义意见 · 零中转直投】",
-                f"- 操作时间：{now_str}",
-                f"- 会话：`chat_id={chat_id}`，原卡片：`{message_id or 'unknown'}`",
                 f"- 主人提交的其他意见：{custom_opinion}",
                 "",
                 "【执行要求】",
@@ -385,12 +395,17 @@ def handle_card_action_event(
                 "2. 完成后直接调用 `feishu_reply.py`（带 `--force-after-owner`）汇报，或使用 `--update-message-id` 原地刷新进度卡片（勿回传总控）。",
             ]
         )
+        dispatch_msg = "\n".join(dispatch_lines)
     else:
-        dispatch_msg = "\n".join(
+        dispatch_lines = [
+            "【飞书卡片按钮一键审批 · 零中转直投】",
+            f"- 操作时间：{now_str}",
+            f"- 会话：`chat_id={chat_id}`，原卡片：`{message_id or 'unknown'}`",
+        ]
+        if decision_id:
+            dispatch_lines.append(f"- 决策编号：`{decision_id}`")
+        dispatch_lines.extend(
             [
-                "【飞书卡片按钮一键审批 · 零中转直投】",
-                f"- 操作时间：{now_str}",
-                f"- 会话：`chat_id={chat_id}`，原卡片：`{message_id or 'unknown'}`",
                 f"- 点击按钮：**{label}**（`action={action_code}`）",
                 f"- 指令内容：{prompt_text}",
                 "",
@@ -399,6 +414,7 @@ def handle_card_action_event(
                 "2. 完成后直接调用 `feishu_reply.py`（带 `--force-after-owner`）汇报，或使用 `--update-message-id` 原地刷新进度卡片（勿回传总控）。",
             ]
         )
+        dispatch_msg = "\n".join(dispatch_lines)
 
     if send_fn is None:
         t3_bin = router_state._resolve_t3_bin(cfg)
@@ -458,6 +474,8 @@ def handle_card_action_event(
     }
     if custom_opinion:
         out_res["custom_opinion"] = custom_opinion
+    if decision_id:
+        out_res["decision_id"] = decision_id
     return out_res
 
 
@@ -530,20 +548,26 @@ def consume_loop(
     log_fn: Optional[Callable[[str], None]] = None,
     graceful_timeout: float = 5.0,
     terminate_timeout: float = 3.0,
+    stop_state: Optional[Dict[str, bool]] = None,
 ) -> int:
     """Long-running consumer attached to `lark-cli event consume card.action.trigger --as bot`."""
     logger = log_fn or _log
     spawn = popen_fn or subprocess.Popen
     lark_cli = feishu_reply._find_lark_cli()
     cmd = [lark_cli, "event", "consume", "card.action.trigger", "--as", "bot"]
-    proc = spawn(
-        cmd,
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        bufsize=1,
-    )
+    popen_kwargs: Dict[str, Any] = {
+        "stdin": subprocess.PIPE,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "bufsize": 1,
+    }
+    if popen_fn is None:
+        popen_kwargs["env"] = platform_compat.utf8_env()
+        popen_kwargs.update(platform_compat.subprocess_hidden_kwargs())
+    proc = spawn(cmd, **popen_kwargs)
     seen: Set[str] = set()
     stop_requested = False
     processing_event = False
@@ -569,7 +593,10 @@ def consume_loop(
             raise _GracefulStop(signum)
 
     if is_main_thread:
-        for sig in (signal.SIGTERM, signal.SIGINT):
+        for sig_name in ("SIGTERM", "SIGINT", "SIGBREAK"):
+            sig = getattr(signal, sig_name, None)
+            if sig is None:
+                continue
             try:
                 prev_handlers[sig] = signal.getsignal(sig)
                 signal.signal(sig, _on_signal)
@@ -626,29 +653,124 @@ def consume_loop(
                     pass
 
     if stop_requested:
+        if stop_state is not None:
+            stop_state["stopped_by_signal"] = True
         return 0
     return rc if isinstance(rc, int) else 1
+
+
+def supervise_consume_loop(
+    cfg_path: Path,
+    *,
+    lock_file: Optional[Path] = None,
+    min_backoff: float = 3.0,
+    max_backoff: float = 30.0,
+    consume_fn: Optional[Callable[..., int]] = None,
+    sleep_fn: Optional[Callable[[float], None]] = None,
+    log_fn: Optional[Callable[[str], None]] = None,
+) -> int:
+    """Supervise `consume_loop` with single-instance lock & reconnect backoff for background services."""
+    logger = log_fn or _log
+    runner = consume_fn or consume_loop
+    sleeper = sleep_fn or time.sleep
+    stop_flag = False
+
+    def _on_stop(_signum: int, _frame: Any) -> None:
+        nonlocal stop_flag
+        stop_flag = True
+
+    with contextlib.ExitStack() as stack:
+        if lock_file is not None:
+            lock_file.parent.mkdir(parents=True, exist_ok=True)
+            lock_fh = stack.enter_context(open(lock_file, "a+", encoding="utf-8"))
+            try:
+                stack.enter_context(platform_compat.file_lock(lock_fh, exclusive=True, non_blocking=True))
+            except BlockingIOError:
+                logger("Another card_action_handler instance is already running; exiting.")
+                return 0
+            try:
+                lock_fh.seek(0)
+                lock_fh.truncate()
+                lock_fh.write(f"{os.getpid()}\n")
+                lock_fh.flush()
+            except OSError:
+                pass
+
+        logger(f"starting supervised card.action.trigger consumer pid={os.getpid()} config={cfg_path}")
+        backoff = max(0.05, float(min_backoff))
+        while not stop_flag:
+            started = time.monotonic()
+            stop_state: Dict[str, bool] = {"stopped_by_signal": False}
+            try:
+                rc = runner(cfg_path, log_fn=logger, stop_state=stop_state)
+            except Exception as exc:
+                logger(f"consume_loop raised unhandled error: {exc}\n{traceback.format_exc()}")
+                rc = 1
+            elapsed = time.monotonic() - started
+            if stop_state.get("stopped_by_signal"):
+                logger(f"consume_loop stopped by signal (rc={rc}, ran {elapsed:.1f}s); stopping supervisor")
+                return 0
+            if elapsed >= 60.0:
+                backoff = max(0.05, float(min_backoff))
+            logger(f"consume_loop exited (rc={rc}, ran {elapsed:.1f}s); reconnecting in {backoff:.1f}s")
+            platform_compat.register_shutdown_signals(_on_stop)
+            deadline = time.monotonic() + backoff
+            while not stop_flag and time.monotonic() < deadline:
+                sleeper(min(0.5, max(0.01, deadline - time.monotonic())))
+            backoff = min(float(max_backoff), backoff * 2.0)
+        return 0
 
 
 def main() -> int:
     platform_compat.ensure_utf8_stdio()
     parser = argparse.ArgumentParser(description="Feishu interactive card button callback handler")
     parser.add_argument("--config", default=str(DEFAULT_CONFIG_PATH))
+    parser.add_argument("--state-dir", default=None, help="Override state directory for config/lock/logs")
     parser.add_argument("--consume", action="store_true", help="Attach to `lark-cli event consume card.action.trigger --as bot`")
+    parser.add_argument("--supervise", action="store_true", help="Run `--consume` in a single-instance auto-reconnect loop (for background tasks)")
+    parser.add_argument("--log-file", default=None, help="Optional UTF-8 log file (auto-used under pythonw.exe)")
     parser.add_argument("--event-json", default="", help="Process a single event JSON payload (for testing)")
     args = parser.parse_args()
 
-    cfg_path = Path(args.config).expanduser()
-    if args.consume:
-        return consume_loop(cfg_path)
-    if args.event_json:
-        ev = json.loads(args.event_json)
-        cfg = router_state._load_json(cfg_path, {})
-        res = handle_card_action_event(ev, cfg)
-        print(json.dumps(res, ensure_ascii=False, indent=2))
-        return 0 if res.get("ok") else 1
-    parser.print_help()
-    return 0
+    if args.state_dir:
+        state_dir = Path(args.state_dir).expanduser()
+        state_dir.mkdir(parents=True, exist_ok=True)
+        os.environ["FEISHU_AVATAR_STATE_DIR"] = str(state_dir)
+        cfg_path = (state_dir / "config.json") if args.config == str(DEFAULT_CONFIG_PATH) else Path(args.config).expanduser()
+    else:
+        cfg_path = Path(args.config).expanduser()
+        state_dir = avatar_paths.get_state_dir()
+
+    with contextlib.ExitStack() as stack:
+        log_file_arg = args.log_file
+        if not log_file_arg and (sys.stdout is None or sys.stderr is None):
+            log_file_arg = str(state_dir / "card-action-handler.log")
+        if log_file_arg:
+            log_dest = Path(log_file_arg).expanduser()
+            log_dest.parent.mkdir(parents=True, exist_ok=True)
+            log_fh = stack.enter_context(open(log_dest, "a", encoding="utf-8", buffering=1))
+            orig_out, orig_err = sys.stdout, sys.stderr
+            sys.stdout = log_fh
+            sys.stderr = log_fh
+
+            def _restore_stdio() -> None:
+                sys.stdout = orig_out
+                sys.stderr = orig_err
+
+            stack.callback(_restore_stdio)
+
+        if args.supervise:
+            return supervise_consume_loop(cfg_path, lock_file=state_dir / "card-action-handler.lock")
+        if args.consume:
+            return consume_loop(cfg_path)
+        if args.event_json:
+            ev = json.loads(args.event_json)
+            cfg = router_state._load_json(cfg_path, {})
+            res = handle_card_action_event(ev, cfg)
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0 if res.get("ok") else 1
+        parser.print_help()
+        return 0
 
 
 if __name__ == "__main__":

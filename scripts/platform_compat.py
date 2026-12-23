@@ -334,7 +334,11 @@ def find_pythonw(python_exe: Optional[Union[Path, str]] = None) -> Path:
 
 
 def find_lark_cli(extra_candidates: Sequence[Union[str, Path]] = ()) -> Optional[str]:
-    """Locate the official `lark-cli` executable across PATH and common platform install directories."""
+    """Locate the official `lark-cli` executable across LARK_CLI_BIN, PATH, and common platform install directories."""
+    env_bin = os.environ.get("LARK_CLI_BIN", "").strip()
+    if env_bin and Path(env_bin).is_file():
+        return env_bin
+
     if IS_WINDOWS:
         for name in ("lark-cli.exe", "lark-cli.cmd", "lark-cli.bat", "lark-cli"):
             found = shutil.which(name)

@@ -131,6 +131,97 @@ class TestDecisionCardEnhancements(unittest.TestCase):
         self.assertIn("已提交意见", updated[0][0])
         self.assertIn("发布请示", updated[0][1])
 
+    def test_card_action_handler_supports_decision_options_choice_and_empty_custom_reject(self) -> None:
+        cfg = {
+            "owner_bot_dm": {"owner_open_id": "ou_owner_1", "chat_id": "1001"},
+            "interactive_cards": {"authorized_open_ids": ["ou_owner_1"]},
+        }
+        dispatched = []
+        updated = []
+
+        ev_choice = {
+            "event_id": "ev-dec-choice-1",
+            "operator_id": "ou_owner_1",
+            "message_id": "om_card_dec_1",
+            "token": "tok_dec_1",
+            "action_value": json.dumps(
+                {
+                    "kind": "avatar_decision",
+                    "decision_id": "dec_100",
+                    "choice": "我亲自回复",
+                    "source_thread": "mcp:worker-99",
+                },
+                ensure_ascii=False,
+            ),
+        }
+        res_choice = card_action_handler.handle_card_action_event(
+            ev_choice,
+            cfg,
+            send_fn=lambda tid, msg: (dispatched.append((tid, msg)) or (True, {"runId": "r2"}, "")),
+            update_card_fn=lambda tok, mid, body, title: (updated.append((title, body)) or (True, "ok")),
+        )
+        self.assertTrue(res_choice["ok"])
+        self.assertEqual(res_choice["label"], "我亲自回复")
+        self.assertEqual(res_choice["decision_id"], "dec_100")
+        self.assertIn("我亲自回复", dispatched[-1][1])
+        self.assertIn("dec_100", dispatched[-1][1])
+        self.assertIn("我亲自回复", updated[-1][0])
+
+        ev_empty_custom = {
+            "event_id": "ev-dec-custom-empty-1",
+            "operator_id": "ou_owner_1",
+            "message_id": "om_card_dec_2",
+            "token": "tok_dec_2",
+            "action_value": json.dumps(
+                {
+                    "kind": "avatar_decision_custom",
+                    "decision_id": "dec_101",
+                    "source_thread": "mcp:worker-99",
+                },
+                ensure_ascii=False,
+            ),
+            "form_value": json.dumps({"custom_reply": "   "}),
+        }
+        res_empty = card_action_handler.handle_card_action_event(
+            ev_empty_custom,
+            cfg,
+            send_fn=lambda tid, msg: (dispatched.append((tid, msg)) or (True, {"runId": "r3"}, "")),
+            update_card_fn=lambda tok, mid, body, title: (updated.append((title, body)) or (True, "ok")),
+        )
+        self.assertFalse(res_empty["ok"])
+        self.assertEqual(res_empty["reason"], "empty_custom_opinion")
+        self.assertEqual(len(dispatched), 1)
+
+    def test_supervise_consume_loop_reconnects_then_exits_on_signal_state(self) -> None:
+        import tempfile
+
+        calls = {"n": 0}
+        logs = []
+
+        def _fake_consume(_cfg_path, *, log_fn=None, stop_state=None):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return 1
+            if stop_state is not None:
+                stop_state["stopped_by_signal"] = True
+            return 0
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            rc = card_action_handler.supervise_consume_loop(
+                td_path / "config.json",
+                lock_file=td_path / "card-action-handler.lock",
+                min_backoff=0.01,
+                max_backoff=0.02,
+                consume_fn=_fake_consume,
+                sleep_fn=lambda _s: None,
+                log_fn=logs.append,
+            )
+            self.assertEqual(rc, 0)
+            self.assertEqual(calls["n"], 2)
+            self.assertTrue(any("reconnecting" in line for line in logs))
+            self.assertTrue(any("stopped by signal" in line for line in logs))
+
 
 if __name__ == "__main__":
     unittest.main()
