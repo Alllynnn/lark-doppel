@@ -32,8 +32,10 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 import avatar_paths  # noqa: E402
+import channel_adapter  # noqa: E402
 import decision_gate  # noqa: E402
 import larkx_watch  # noqa: E402
+import memory_provider  # noqa: E402
 import platform_compat  # noqa: E402
 
 STATE_DIR = avatar_paths.get_state_dir()
@@ -1746,11 +1748,80 @@ def _enrich_events(events: List[Dict[str, Any]], cfg: Dict[str, Any]) -> List[Di
         if is_fast and not (item.get("owner_live_chat") or {}).get("blocked"):
             q = _extract_memory_search_query(str(ev.get("content") or ""))
             if len(q) >= 2:
-                hits = _search_ai_memory_fts(q, limit=3, timeout=1.2)
+                provider = memory_provider.build_memory_provider(
+                    cfg,
+                    data_dir_override=AI_MEMORY_DATA_DIR if not (cfg.get("memory") or {}).get("local_wiki", {}).get("data_dir") else None,
+                )
+                hits = provider.search(q, limit=3, timeout=1.8)
                 if hits:
                     item["memory_hints"] = hits
         enriched.append(item)
     return enriched
+
+
+def _enrich_external_channel_events(
+    adapter: channel_adapter.ChannelAdapter,
+    events: List[Dict[str, Any]],
+    cfg: Dict[str, Any],
+) -> List[Dict[str, Any]]:
+    """Enrich normalized events from any external ChannelAdapter with routing, guard, context, and memory hints."""
+    if not events:
+        return []
+    perms = cfg.get("permissions") or {}
+    live_guard_cfg = perms.get("live_chat_guard") or {}
+    live_guard_enabled = bool(live_guard_cfg.get("enabled", True))
+    live_guard_secs = int(live_guard_cfg.get("window_secs") or 180)
+    pmo_cfg = cfg.get("pmo_collaboration") or {}
+    dispatch_log = Path(str(pmo_cfg.get("dispatch_log_file") or DISPATCH_LOG_FILE)).expanduser()
+    exclude_threads = {
+        str(cfg.get("master_thread_id") or "").strip(),
+        str(cfg.get("legacy_master_thread_id") or "").strip(),
+        LEGACY_MASTER_THREAD_ID,
+    }
+    ctx_cfg = cfg.get("context") if isinstance(cfg.get("context"), dict) else {}
+    ctx_limit = min(int(ctx_cfg.get("recent_limit") or 8), 16)
+    mem_provider = memory_provider.build_memory_provider(
+        cfg,
+        data_dir_override=AI_MEMORY_DATA_DIR if not (cfg.get("memory") or {}).get("local_wiki", {}).get("data_dir") else None,
+    )
+
+    out: List[Dict[str, Any]] = []
+    for ev in events:
+        item = dict(ev)
+        chat_id = str(ev.get("chat_id") or "")
+        sender_name = str(ev.get("sender_name") or "")
+        item.setdefault("channel", adapter.channel_name)
+        item["binding_key"] = ""
+        item["topic_key"] = ""
+        item["bound"] = None
+        item["project_hint"] = _match_project_hint(ev, cfg)
+        item["bot_summon"] = bool((ev.get("gate") or {}).get("category") == "owner_ai_summon")
+        item.setdefault("reply_identity", adapter.channel_name)
+        if live_guard_enabled:
+            lcg = adapter.check_live_chat_guard(ev, live_guard_secs=live_guard_secs)
+        else:
+            lcg = {"blocked": False}
+        item["owner_live_chat"] = lcg
+        if lcg.get("blocked"):
+            item["skip_recommended"] = True
+        if not isinstance(item.get("recent_chat_context"), list) or not item.get("recent_chat_context"):
+            item["recent_chat_context"] = adapter.fetch_recent_context(ev, limit=ctx_limit)
+        item["history_thread_hints"] = _lookup_dispatch_history_hints(
+            dispatch_log, chat_id, sender_name, exclude_threads=exclude_threads, limit=5
+        )
+        is_fast = _is_fast_answer_candidate(ev, None)
+        intent_tier, rec_thought = classify_intent_tier(ev, None)
+        item["fast_answer_candidate"] = is_fast
+        item["intent_tier"] = intent_tier
+        item["recommended_thought_level"] = rec_thought
+        if is_fast and not (item.get("owner_live_chat") or {}).get("blocked"):
+            q = _extract_memory_search_query(str(ev.get("content") or ""))
+            if len(q) >= 2:
+                hits = mem_provider.search(q, limit=3, timeout=1.8)
+                if hits:
+                    item["memory_hints"] = hits
+        out.append(item)
+    return out
 
 
 def cmd_pull(args: argparse.Namespace) -> int:
@@ -1767,10 +1838,42 @@ def cmd_pull(args: argparse.Namespace) -> int:
         last_processed_bot_p2p_id=last_proc_bp,
     )
     enriched = _enrich_events(events, cfg)
+
+    # Merge unprocessed events from enabled external ChannelAdapters targeting this lane
+    ext_adapters = channel_adapter.load_external_channel_adapters(cfg, lane=args.lane)
+    ext_channels_meta: Dict[str, Dict[str, Any]] = {}
+    for adapter in ext_adapters:
+        ext_proc, ext_pulled = adapter.read_cursors()
+        ext_raw = adapter.pull_events(ext_proc)
+        ext_enriched = _enrich_external_channel_events(adapter, ext_raw, cfg)
+        ext_ids = [int(e.get("channel_event_id") or 0) for e in ext_enriched]
+        ext_max = max(ext_ids, default=ext_proc)
+        if ext_max > ext_pulled:
+            adapter.mark_pulled(ext_proc, ext_max)
+        ext_channels_meta[adapter.channel_name] = {
+            "last_processed_id": ext_proc,
+            "max_event_id": ext_max,
+            "count": len(ext_enriched),
+        }
+        if ext_enriched:
+            enriched.extend(ext_enriched)
+    if ext_channels_meta and enriched:
+        enriched.sort(
+            key=lambda e: (
+                str(e.get("time") or ""),
+                0 if str(e.get("event_kind") or "message") != "reaction" else 1,
+                int(e.get("id") or 0),
+                int(e.get("channel_event_id") or 0),
+                int(e.get("bot_p2p_id") or 0),
+                int(e.get("reaction_id") or 0),
+            )
+        )
+
     msg_ids = [
         int(e.get("id") or 0)
         for e in enriched
         if str(e.get("event_kind") or "message") not in ("reaction", "bot_p2p_message")
+        and str(e.get("channel") or "feishu") in ("feishu", "")
     ]
     react_ids = [int(e.get("reaction_id") or 0) for e in enriched if str(e.get("event_kind") or "message") == "reaction"]
     bp_ids = [int(e.get("bot_p2p_id") or 0) for e in enriched if str(e.get("event_kind") or "message") == "bot_p2p_message"]
@@ -1793,7 +1896,11 @@ def cmd_pull(args: argparse.Namespace) -> int:
         prev_data["last_processed_id"] = last_proc
         prev_data["last_pulled_id"] = max(prev_pulled_id, max_id)
         prev_data["last_pulled_ts"] = time.time()
-        pulled_mids = [str(e.get("msg_id") or "").strip() for e in enriched if str(e.get("msg_id") or "").strip()]
+        pulled_mids = [
+            str(e.get("msg_id") or "").strip()
+            for e in enriched
+            if str(e.get("msg_id") or "").strip() and str(e.get("channel") or "feishu") in ("feishu", "feishu_bot_p2p", "")
+        ]
         if pulled_mids:
             prev_data["last_pulled_msg_ids"] = pulled_mids[-40:]
             record_span_events("pulled", args.lane, pulled_mids)
@@ -1809,7 +1916,11 @@ def cmd_pull(args: argparse.Namespace) -> int:
         prev_data["updated_at"] = datetime.now().isoformat(timespec="seconds")
         _save_json_atomic(proc_path, prev_data)
     elif enriched:
-        pulled_mids = [str(e.get("msg_id") or "").strip() for e in enriched if str(e.get("msg_id") or "").strip()]
+        pulled_mids = [
+            str(e.get("msg_id") or "").strip()
+            for e in enriched
+            if str(e.get("msg_id") or "").strip() and str(e.get("channel") or "feishu") in ("feishu", "feishu_bot_p2p", "")
+        ]
         if pulled_mids:
             record_span_events("pulled", args.lane, pulled_mids)
 
@@ -1823,18 +1934,27 @@ def cmd_pull(args: argparse.Namespace) -> int:
         "count": len(enriched),
         "actionable_count": len(enriched) - guarded_count,
         "live_chat_guarded_count": guarded_count,
+        "memory_provider_mode": memory_provider.resolve_memory_mode(cfg),
         "events": enriched,
     }
     if last_proc_bp > 0 or max_bp_id > 0:
         out_payload["last_processed_bot_p2p_id"] = last_proc_bp
         out_payload["max_bot_p2p_id"] = max_bp_id
         out_payload["bot_p2p_count"] = len(bp_ids)
+    if ext_channels_meta:
+        out_payload["external_channels"] = ext_channels_meta
     fp_cfg = cfg.get("fast_path") if isinstance(cfg.get("fast_path"), dict) else {}
     preinject_memory = bool(fp_cfg.get("preinject_memory", True))
     if args.lane == "main_inbox" and enriched:
         out_payload["recent_active_threads"] = build_recent_active_threads(cfg, hours=48, limit=10)
         if preinject_memory and (len(enriched) - guarded_count) > 0:
-            mem_summary = _load_memory_md_summary(MEMORY_MD_FILE, max_chars=1600)
+            lw_cfg = (cfg.get("memory") or {}).get("local_wiki") if isinstance(cfg.get("memory"), dict) else {}
+            md_path = (
+                Path(str(lw_cfg.get("memory_md_file"))).expanduser()
+                if isinstance(lw_cfg, dict) and str(lw_cfg.get("memory_md_file") or "").strip()
+                else MEMORY_MD_FILE
+            )
+            mem_summary = _load_memory_md_summary(md_path, max_chars=1600)
             if mem_summary:
                 out_payload["memory_summary"] = mem_summary
             cards_summary = _load_open_task_cards_summary(TASK_CARDS_FILE, limit=10)
@@ -2659,6 +2779,38 @@ def cmd_ack(args: argparse.Namespace) -> int:
     if enriched:
         pulled_mids = [str(e.get("msg_id") or "").strip() for e in enriched if str(e.get("msg_id") or "").strip()]
         record_span_events("pulled", args.lane, pulled_mids)
+
+    # Advance & tail-check enabled external ChannelAdapters targeting this lane
+    explicit_channel_cursors: Dict[str, int] = {}
+    for raw_pair in (getattr(args, "channel_cursor", None) or []):
+        s = str(raw_pair or "").strip()
+        if "=" in s:
+            cname, cval = s.split("=", 1)
+            cname = cname.strip()
+            cval = cval.strip()
+            if cname and cval.isdigit():
+                explicit_channel_cursors[cname] = int(cval)
+
+    ext_adapters = channel_adapter.load_external_channel_adapters(cfg, lane=args.lane)
+    ext_ack_meta: Dict[str, Dict[str, Any]] = {}
+    for adapter in ext_adapters:
+        ext_prev_proc, ext_prev_pulled = adapter.read_cursors()
+        if adapter.channel_name in explicit_channel_cursors:
+            target_ext_id = max(ext_prev_proc, explicit_channel_cursors[adapter.channel_name])
+        elif int(args.last_id) >= prev_id and ext_prev_pulled > ext_prev_proc:
+            target_ext_id = ext_prev_pulled
+        else:
+            target_ext_id = ext_prev_proc
+        ack_res = adapter.ack(target_ext_id)
+        ext_rem_raw = ack_res.get("remaining_events") or []
+        ext_rem_enriched = _enrich_external_channel_events(adapter, ext_rem_raw, cfg) if ext_rem_raw else []
+        ext_ack_meta[adapter.channel_name] = {
+            "last_processed_id": int(ack_res.get("last_processed_id") or target_ext_id),
+            "remaining_count": len(ext_rem_enriched),
+        }
+        if ext_rem_enriched:
+            enriched.extend(ext_rem_enriched)
+
     guarded_count = sum(1 for e in enriched if (e.get("owner_live_chat") or {}).get("blocked"))
     ack_out: Dict[str, Any] = {
         "ok": True,
@@ -2672,6 +2824,8 @@ def cmd_ack(args: argparse.Namespace) -> int:
     }
     if new_bp > 0:
         ack_out["last_processed_bot_p2p_id"] = new_bp
+    if ext_ack_meta:
+        ack_out["external_channels"] = ext_ack_meta
     print(json.dumps(ack_out, ensure_ascii=False, indent=2))
     return 0
 
@@ -2731,6 +2885,12 @@ def main() -> int:
     p_ack.add_argument("--last-id", type=int, required=True)
     p_ack.add_argument("--last-reaction-id", type=int, default=None)
     p_ack.add_argument("--last-bot-p2p-id", type=int, default=None)
+    p_ack.add_argument(
+        "--channel-cursor",
+        action="append",
+        default=[],
+        help="Optional external channel cursor in `<channel>=<id>` format (repeatable)",
+    )
     p_ack.set_defaults(func=cmd_ack)
 
     args = parser.parse_args()

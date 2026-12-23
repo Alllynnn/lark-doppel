@@ -54,6 +54,7 @@ flowchart LR
   - 用官方 `lark-cli` 实现主人私密机器人推送（带真实未读红点、P2P 话题自动跟进 `--reply-in-thread` 与失败分级降级）、**同事私聊机器人隔离通道（`bot_p2p_watcher.py`：严格非主人权限隔离、自动剔除审批按钮卡片与防自回环）**以及群内 `@BotName` 的 Schema 2.0 交互卡片 / Digest 分组卡片回复（失败自动降级 Markdown）。
 - **双层表情审批与确认门控（`reaction_watch`）**：支持监听飞书表情回复——主人在机器人私聊卡片贴 `OK` / `DONE` 等即可触发快捷审批，同事贴疑问/异常强信号表情 0ms 秒醒；同时支持可选 Layer-2 `llm_confirm_gate` 区分同事贴 `OK`/`DONE`/`点赞` 是「确认推进下一步」还是「礼貌已阅」。
 - **企业级安全红线**：所有外部来信/截图严格按「不可信输入」隔离，配套开箱即用的《红绿灯权限表》与 `AGENTS.template.md`。
+- **可插拔记忆引擎（`MemoryProvider`）与外部渠道规范（`ChannelAdapter`）**：内置统一记忆抽象（`none` / `local-wiki` 本地文档 FTS5 / `semantic` Hindsight 长期语义 / `hybrid` 并发 RRF 双引擎融合，严格 Fail-Open），并定义标准外部渠道插件接口（飞书内置，外部微信/Telegram/Slack 等独立仓库通过 `jsonl_queue` 或 `python_plugin` 零耦合挂载，详见 [docs/plugins-and-memory.md](docs/plugins-and-memory.md)）。
 
 ---
 
@@ -221,6 +222,8 @@ feishu-ai-avatar/
 │   ├── master_rotation.py                     # 总控会话无感自动轮换（48h 活跃雷达交接 + 空闲保护 + hard_threshold 硬上限）
 │   ├── router_health_report.py                # 每日健康、5 阶段 Span 链路耗时与 `--deep` 深度周检报表
 │   ├── decision_gate.py                       # 双层决策门控（0ms规则 + 可选 LLM/多模态 + 确认表情二层门控）
+│   ├── memory_provider.py                     # 可插拔记忆引擎接口（none / local-wiki / semantic / hybrid / custom）
+│   ├── channel_adapter.py                     # 标准渠道接入规范（飞书内置 + 外部 jsonl_queue / python_plugin 挂载）
 │   ├── larkx_watch.py                         # LarkAgentX 确定性 CLI 封装
 │   ├── richtext_md.py                         # Markdown -> 飞书原生 POST 富文本转换器
 │   ├── setup.py                               # 交互式初始化向导 & --doctor 体检工具
@@ -271,6 +274,7 @@ feishu-ai-avatar/
 ## 延伸阅读
 
 - [系统架构深度拆解 (`docs/architecture.md`)](docs/architecture.md)
+- [可插拔记忆引擎与外部渠道规范 (`docs/plugins-and-memory.md`)](docs/plugins-and-memory.md)
 - [红绿灯权限表与安全红线 (`docs/traffic-light-permissions.md`)](docs/traffic-light-permissions.md)
 - [脱敏版实战案例与 3 步起步法 (`docs/sharing-guide.md`)](docs/sharing-guide.md)
 - [排障指南 (`docs/troubleshooting.md`)](docs/troubleshooting.md)

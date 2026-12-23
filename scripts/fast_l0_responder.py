@@ -27,6 +27,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+import memory_provider  # noqa: E402
 import router_state  # noqa: E402
 
 FEISHU_REPLY_PY = SCRIPT_DIR / "feishu_reply.py"
@@ -207,8 +208,14 @@ def _format_memory_search_reply(
     query: str,
     memory_md_path: Path = router_state.MEMORY_MD_FILE,
     ai_memory_data_dir: Path = router_state.AI_MEMORY_DATA_DIR,
+    cfg: Optional[Dict[str, Any]] = None,
 ) -> Optional[Tuple[str, str]]:
-    hits = router_state._search_ai_memory_fts(query, limit=5, timeout=2.0, data_dir=ai_memory_data_dir)
+    provider = memory_provider.build_memory_provider(
+        cfg or {},
+        data_dir_override=ai_memory_data_dir if not ((cfg or {}).get("memory") or {}).get("local_wiki", {}).get("data_dir") else None,
+        memory_md_override=memory_md_path,
+    )
+    hits = provider.search(query, limit=5, timeout=2.5)
     md_matches: List[str] = []
     if memory_md_path.is_file():
         try:
@@ -223,18 +230,26 @@ def _format_memory_search_reply(
             pass
     if not hits and not md_matches:
         return None
-    lines = [f"本地记忆库关于「**{query}**」的快速检索结果：", ""]
+    mode_label = provider.mode
+    lines = [f"记忆库（模式：`{mode_label}`）关于「**{query}**」的快速检索结果：", ""]
     if md_matches:
         lines.append("### 长期记忆命中")
         for m in md_matches:
             lines.append(f"- {m}")
         lines.append("")
     if hits:
-        lines.append("### 知识库命中")
+        lines.append("### 知识库 / 语义记忆命中")
+        source_labels = {
+            "local-wiki": "本地文档",
+            "semantic": "语义记忆",
+            "hybrid": "双引擎融合",
+        }
         for idx, h in enumerate(hits, 1):
             title = h.get("title") or h.get("path") or "记忆条目"
             snippet = h.get("snippet") or ""
-            lines.append(f"{idx}. **{title}**")
+            src_tag = source_labels.get(str(h.get("source") or ""), "")
+            prefix = f"[{src_tag}] " if src_tag else ""
+            lines.append(f"{idx}. **{prefix}{title}**")
             if snippet:
                 lines.append(f"   > {snippet[:180]}")
     lines.append("")
@@ -440,7 +455,8 @@ def _call_fast_llm_qa(
 
     content = str(ev.get("content") or "").strip()
     query = router_state._extract_memory_search_query(content)
-    fts_hits = router_state._search_ai_memory_fts(query, limit=3, timeout=1.2) if len(query) >= 2 else []
+    provider = memory_provider.build_memory_provider(cfg)
+    fts_hits = provider.search(query, limit=4, timeout=1.8) if len(query) >= 2 else []
     mem_md = router_state._load_memory_md_summary(router_state.MEMORY_MD_FILE, max_chars=1200)
     cards = router_state._load_open_task_cards_summary(router_state.TASK_CARDS_FILE, limit=8)
 
@@ -619,6 +635,7 @@ def try_handle_event(
                     arg,
                     memory_md_path=memory_md_path,
                     ai_memory_data_dir=ai_memory_data_dir,
+                    cfg=cfg,
                 )
             if rendered is not None:
                 title, body = rendered

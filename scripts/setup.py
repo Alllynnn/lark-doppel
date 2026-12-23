@@ -632,6 +632,43 @@ def run_doctor(state_dir: Path, config_path: Path, env_path: Path) -> int:
         warn_only=True,
     )
 
+    try:
+        import memory_provider  # noqa: WPS433
+
+        mp = memory_provider.build_memory_provider(cfg_data if cfg_exists else {})
+        mp_h = mp.health_check(timeout=1.5)
+        check(
+            f"MemoryProvider plugin ({mp.mode})",
+            bool(mp_h.get("ok")),
+            str(mp_h.get("detail") or mp.mode),
+            warn_only=True,
+        )
+    except Exception as exc:
+        check("MemoryProvider plugin", False, f"load error: {exc}", warn_only=True)
+
+    try:
+        import channel_adapter  # noqa: WPS433
+
+        ext_adapters = channel_adapter.load_external_channel_adapters(cfg_data if cfg_exists else {})
+        if ext_adapters:
+            for ad in ext_adapters:
+                ah = ad.health_check()
+                check(
+                    f"External ChannelAdapter ({ad.channel_name})",
+                    bool(ah.get("ok")),
+                    f"lane={ad.merge_into_lane}, queue={'ok' if ah.get('queue_exists') else 'missing'}",
+                    warn_only=True,
+                )
+        else:
+            check(
+                "External ChannelAdapter plugins",
+                True,
+                "Feishu built-in active; 0 external channel plugins enabled (optional via channels.external)",
+                warn_only=True,
+            )
+    except Exception as exc:
+        check("External ChannelAdapter plugins", False, f"load error: {exc}", warn_only=True)
+
     legacy_automations = detect_conflicting_automations()
     if legacy_automations:
         formatted = []

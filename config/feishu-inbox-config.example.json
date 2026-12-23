@@ -218,6 +218,60 @@
     "preinject_memory": true,
     "provider_cache_ttl_secs": 300
   },
+  "memory": {
+    "mode": "local-wiki",
+    "note": "Pluggable MemoryProvider mode: none | local-wiki | semantic | hybrid | custom. All backends are strictly fail-open.",
+    "local_wiki": {
+      "bin": "ai-memory",
+      "data_dir": "~/.ai-memory/data",
+      "memory_md_file": "~/.config/feishu-ai-avatar/MEMORY.md",
+      "timeout_secs": 1.5,
+      "include_memory_md_fallback": true
+    },
+    "semantic": {
+      "provider": "hindsight",
+      "base_url": "http://127.0.0.1:8888",
+      "bank_id": "personal",
+      "api_token_env": "HINDSIGHT_API_TOKEN",
+      "budget": "low",
+      "max_tokens": 1024,
+      "timeout_secs": 2.5
+    },
+    "hybrid": {
+      "local_weight": 1.0,
+      "semantic_weight": 1.0,
+      "rrf_k": 30
+    }
+  },
+  "channels": {
+    "builtin": [
+      "feishu"
+    ],
+    "note": "Feishu is built-in. Optional external IM plugins (e.g. an independent WeChat bridge repo, Telegram, Slack) attach via `external[]` using the standard `jsonl_queue` or `python_plugin` ChannelAdapter contract.",
+    "external": [
+      {
+        "name": "wechat",
+        "enabled": false,
+        "kind": "jsonl_queue",
+        "merge_into_lane": "main_inbox",
+        "state_dir": "~/.config/wechat-inbox-daemon",
+        "queue_file": "inbox-queue.jsonl",
+        "cursor_file": "processed_cursor.json",
+        "ai_sent_file": "ai_sent.jsonl",
+        "context_db_file": "",
+        "context_table": "inbox_events",
+        "reply_identity": "wechat",
+        "default_auto_reply_allowed": false,
+        "reply_cmd_template": "wx send \"{chat_id}\" \"<reply>\"",
+        "reply_quote_cmd_template": "wx reply \"{chat_id}\" \"{msg_id}\" \"<reply>\"",
+        "send_file_cmd_template": "wx send-file \"{chat_id}\" \"<local_file_path>\"",
+        "media_cmd_template": "wx fetch-file --message-id \"{msg_id}\" --chat \"{chat_id}\" --out-dir /tmp/wx-media",
+        "group_id_suffixes": [
+          "@chatroom"
+        ]
+      }
+    ]
+  },
   "auto_rotation": {
     "enabled": false,
     "threshold": 90,
