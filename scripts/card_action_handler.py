@@ -46,9 +46,28 @@ def _authorized_operator_ids(cfg: Dict[str, Any]) -> Set[str]:
     return out
 
 
+def _make_logger(log_file: Optional[Path] = None) -> Callable[[str], None]:
+    def _emit(msg: str) -> None:
+        ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        line = f"[{ts}] [card_action_handler] {msg}"
+        if sys.stderr is not None:
+            try:
+                print(line, file=sys.stderr, flush=True)
+            except Exception:
+                pass
+        if log_file is not None:
+            try:
+                log_file.parent.mkdir(parents=True, exist_ok=True)
+                with log_file.open("a", encoding="utf-8") as fh:
+                    fh.write(line + "\n")
+            except Exception:
+                pass
+
+    return _emit
+
+
 def _log(msg: str) -> None:
-    ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    print(f"[{ts}] [card_action_handler] {msg}", file=sys.stderr, flush=True)
+    _make_logger()(msg)
 
 
 class _GracefulStop(BaseException):
@@ -341,13 +360,19 @@ def handle_card_action_event(
     raw_action = event.get("action")
     action_fallback = raw_action.get("value") if isinstance(raw_action, dict) else None
     val = _parse_action_value(event.get("action_value") or action_fallback)
+    ctx = event.get("context") if isinstance(event.get("context"), dict) else {}
     target_tid = str(val.get("source_thread") or val.get("thread_id") or "").strip()
-    action_code = str(val.get("action") or event.get("action_name") or "").strip()
-    label = str(val.get("label") or action_code or "确认").strip()
-    prompt_text = str(val.get("prompt") or label).strip()
+    kind = str(val.get("kind") or "").strip()
+    choice = str(val.get("choice") or "").strip()
+    decision_id = str(val.get("decision_id") or "").strip()
+    action_code = str(val.get("action") or kind or choice or event.get("action_name") or "").strip()
+    label = str(val.get("label") or choice or action_code or "确认").strip()
+    prompt_text = str(val.get("prompt") or choice or label).strip()
     owner_dm_chat = str(((cfg.get("owner_bot_dm") or {}).get("chat_id")) or "").strip()
-    chat_id = str(val.get("chat_id") or event.get("chat_id") or owner_dm_chat).strip()
-    message_id = str(event.get("message_id") or event.get("open_message_id") or "").strip()
+    chat_id = str(val.get("chat_id") or event.get("chat_id") or ctx.get("open_chat_id") or owner_dm_chat).strip()
+    message_id = str(
+        event.get("message_id") or event.get("open_message_id") or ctx.get("open_message_id") or ""
+    ).strip()
     token = str(event.get("token") or "").strip()
 
     excluded = router_state._excluded_master_threads(cfg)
@@ -361,7 +386,11 @@ def handle_card_action_event(
         }
 
     custom_opinion = _extract_form_opinion(event)
-    is_custom_submit = action_code.lower() in ("custom_opinion", "custom_reply", "avatar_decision_custom") or bool(custom_opinion)
+    is_custom_submit = (
+        action_code.lower() in ("custom_opinion", "custom_reply", "avatar_decision_custom")
+        or kind.lower() == "avatar_decision_custom"
+        or bool(custom_opinion)
+    )
     if is_custom_submit and not custom_opinion:
         return {
             "ok": False,
@@ -372,12 +401,14 @@ def handle_card_action_event(
         }
 
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    decision_line = [f"- 决策编号：`{decision_id}`"] if decision_id else []
     if custom_opinion:
         dispatch_msg = "\n".join(
             [
                 "【飞书卡片自定义意见 · 零中转直投】",
                 f"- 操作时间：{now_str}",
                 f"- 会话：`chat_id={chat_id}`，原卡片：`{message_id or 'unknown'}`",
+                *decision_line,
                 f"- 主人提交的其他意见：{custom_opinion}",
                 "",
                 "【执行要求】",
@@ -391,6 +422,7 @@ def handle_card_action_event(
                 "【飞书卡片按钮一键审批 · 零中转直投】",
                 f"- 操作时间：{now_str}",
                 f"- 会话：`chat_id={chat_id}`，原卡片：`{message_id or 'unknown'}`",
+                *decision_line,
                 f"- 点击按钮：**{label}**（`action={action_code}`）",
                 f"- 指令内容：{prompt_text}",
                 "",
@@ -458,6 +490,10 @@ def handle_card_action_event(
     }
     if custom_opinion:
         out_res["custom_opinion"] = custom_opinion
+    if choice:
+        out_res["choice"] = choice
+    if decision_id:
+        out_res["decision_id"] = decision_id
     return out_res
 
 
@@ -530,33 +566,20 @@ def consume_loop(
     log_fn: Optional[Callable[[str], None]] = None,
     graceful_timeout: float = 5.0,
     terminate_timeout: float = 3.0,
+    reconnect: bool = False,
+    reconnect_delay: float = 3.0,
+    max_reconnect_delay: float = 30.0,
+    sleep_fn: Optional[Callable[[float], None]] = None,
 ) -> int:
     """Long-running consumer attached to `lark-cli event consume card.action.trigger --as bot`."""
     logger = log_fn or _log
     spawn = popen_fn or subprocess.Popen
-    lark_cli = feishu_reply._find_lark_cli()
-    cmd = [lark_cli, "event", "consume", "card.action.trigger", "--as", "bot"]
-    proc = spawn(
-        cmd,
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        bufsize=1,
-    )
+    sleeper = sleep_fn or time.sleep
     seen: Set[str] = set()
     stop_requested = False
     processing_event = False
     shutting_down = False
     received_signal: Optional[int] = None
-
-    stderr_thread = threading.Thread(
-        target=_drain_stderr,
-        args=(getattr(proc, "stderr", None), logger),
-        name="card-action-stderr-drain",
-        daemon=True,
-    )
-    stderr_thread.start()
 
     prev_handlers: Dict[int, Any] = {}
     is_main_thread = threading.current_thread() is threading.main_thread()
@@ -577,47 +600,106 @@ def consume_loop(
                 pass
 
     rc: Optional[int] = None
+    backoff = max(0.1, float(reconnect_delay))
+    max_backoff = max(backoff, float(max_reconnect_delay))
     try:
-        stdout = getattr(proc, "stdout", None)
-        assert stdout is not None
-        for line in stdout:
-            if stop_requested:
-                break
-            raw = line.strip()
-            if not raw or not raw.startswith("{"):
-                continue
+        while not stop_requested:
+            lark_cli = feishu_reply._find_lark_cli()
+            cmd = [lark_cli, "event", "consume", "card.action.trigger", "--as", "bot"]
+            popen_kwargs: Dict[str, Any] = {
+                "stdin": subprocess.PIPE,
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.PIPE,
+                "text": True,
+                "encoding": "utf-8",
+                "errors": "replace",
+                "bufsize": 1,
+                "env": platform_compat.utf8_env(),
+                **platform_compat.subprocess_hidden_kwargs(),
+            }
+            started_at = time.monotonic()
+            proc = None
+            stderr_thread = None
             try:
-                ev = json.loads(raw)
-            except Exception:
-                continue
-            if not isinstance(ev, dict):
-                continue
-            processing_event = True
-            try:
-                cfg = router_state._load_json(cfg_path, {})
-                res = handle_card_action_event(ev, cfg, seen_event_ids=seen)
-                print(json.dumps(res, ensure_ascii=False), flush=True)
+                proc = spawn(cmd, **popen_kwargs)
+                stderr_thread = threading.Thread(
+                    target=_drain_stderr,
+                    args=(getattr(proc, "stderr", None), logger),
+                    name="card-action-stderr-drain",
+                    daemon=True,
+                )
+                stderr_thread.start()
+
+                stdout = getattr(proc, "stdout", None)
+                assert stdout is not None
+                for line in stdout:
+                    if stop_requested:
+                        break
+                    raw = line.strip()
+                    if not raw or not raw.startswith("{"):
+                        continue
+                    try:
+                        ev = json.loads(raw)
+                    except Exception:
+                        continue
+                    if not isinstance(ev, dict):
+                        continue
+                    processing_event = True
+                    try:
+                        cfg = router_state._load_json(cfg_path, {})
+                        res = handle_card_action_event(ev, cfg, seen_event_ids=seen)
+                        res_json = json.dumps(res, ensure_ascii=False)
+                        if sys.stdout is not None:
+                            try:
+                                print(res_json, flush=True)
+                            except Exception:
+                                pass
+                        if log_fn is not None:
+                            logger(f"event_result={res_json}")
+                    except Exception as exc:
+                        logger(f"error handling card action event: {exc}")
+                    finally:
+                        processing_event = False
+                    if stop_requested:
+                        break
+            except (_GracefulStop, KeyboardInterrupt) as exc:
+                stop_requested = True
+                sig_label = getattr(exc, "signum", "SIGINT")
+                logger(f"received shutdown signal ({sig_label}); initiating graceful shutdown")
             except Exception as exc:
-                logger(f"error handling card action event: {exc}")
+                rc = 1
+                logger(f"consumer process error: {exc}")
             finally:
-                processing_event = False
-            if stop_requested:
+                if proc is not None:
+                    shutting_down = True
+                    if stop_requested and received_signal is not None:
+                        logger(f"closing child stdin for graceful unsubscribe (signal={received_signal})")
+                    rc = _graceful_shutdown_proc(
+                        proc,
+                        graceful_timeout=graceful_timeout,
+                        terminate_timeout=terminate_timeout,
+                        logger=logger,
+                    )
+                    if stderr_thread is not None:
+                        stderr_thread.join(timeout=1.0)
+                    shutting_down = False
+
+            if stop_requested or not reconnect:
                 break
-    except (_GracefulStop, KeyboardInterrupt) as exc:
-        stop_requested = True
-        sig_label = getattr(exc, "signum", "SIGINT")
-        logger(f"received shutdown signal ({sig_label}); initiating graceful shutdown")
+
+            lived_secs = time.monotonic() - started_at
+            if lived_secs >= 30.0:
+                backoff = max(0.1, float(reconnect_delay))
+            logger(f"card callback stream ended (rc={rc}, lived={lived_secs:.1f}s); reconnecting in {backoff:.1f}s")
+            try:
+                sleeper(backoff)
+            except (_GracefulStop, KeyboardInterrupt) as exc:
+                stop_requested = True
+                sig_label = getattr(exc, "signum", "SIGINT")
+                logger(f"received shutdown signal ({sig_label}) during reconnect backoff; exiting")
+                break
+            backoff = min(max_backoff, backoff * 2.0)
     finally:
-        shutting_down = True
-        if stop_requested and received_signal is not None:
-            logger(f"closing child stdin for graceful unsubscribe (signal={received_signal})")
-        rc = _graceful_shutdown_proc(
-            proc,
-            graceful_timeout=graceful_timeout,
-            terminate_timeout=terminate_timeout,
-            logger=logger,
-        )
-        stderr_thread.join(timeout=1.0)
         if is_main_thread:
             for sig, prev in prev_handlers.items():
                 try:
@@ -635,12 +717,24 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Feishu interactive card button callback handler")
     parser.add_argument("--config", default=str(DEFAULT_CONFIG_PATH))
     parser.add_argument("--consume", action="store_true", help="Attach to `lark-cli event consume card.action.trigger --as bot`")
+    parser.add_argument("--reconnect", action="store_true", help="Auto-reconnect with exponential backoff when the consumer exits unexpectedly")
+    parser.add_argument("--reconnect-delay", type=float, default=3.0, help="Initial reconnect backoff delay in seconds (default: 3.0)")
+    parser.add_argument("--log-file", default="", help="Optional UTF-8 log file path (recommended under Windows pythonw.exe)")
     parser.add_argument("--event-json", default="", help="Process a single event JSON payload (for testing)")
     args = parser.parse_args()
 
     cfg_path = Path(args.config).expanduser()
+    log_path = Path(args.log_file).expanduser() if str(args.log_file or "").strip() else None
+    logger = _make_logger(log_path) if log_path is not None else None
     if args.consume:
-        return consume_loop(cfg_path)
+        if logger is not None:
+            logger(f"starting card callback consumer config={cfg_path} reconnect={bool(args.reconnect)}")
+        return consume_loop(
+            cfg_path,
+            log_fn=logger,
+            reconnect=bool(args.reconnect),
+            reconnect_delay=float(args.reconnect_delay),
+        )
     if args.event_json:
         ev = json.loads(args.event_json)
         cfg = router_state._load_json(cfg_path, {})

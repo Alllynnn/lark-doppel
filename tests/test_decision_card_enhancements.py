@@ -4,10 +4,13 @@
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
@@ -130,6 +133,164 @@ class TestDecisionCardEnhancements(unittest.TestCase):
         self.assertEqual(len(updated), 1)
         self.assertIn("已提交意见", updated[0][0])
         self.assertIn("发布请示", updated[0][1])
+
+    def test_card_action_handler_supports_avatar_decision_choice_and_custom_reply_payloads(self) -> None:
+        cfg = {
+            "owner_bot_dm": {"owner_open_id": "ou_owner_1", "chat_id": "1001"},
+            "interactive_cards": {"authorized_open_ids": ["ou_owner_1"]},
+        }
+        dispatched = []
+        updated = []
+
+        # 1) Choice button payload from --decision-options (`kind=avatar_decision`, `choice=...`)
+        ev_choice = {
+            "event_id": "ev-choice-1",
+            "operator": {"open_id": "ou_owner_1"},
+            "context": {"open_message_id": "om_card_choice_1", "open_chat_id": "oc_dm_1"},
+            "token": "tok_choice_1",
+            "action": {
+                "value": {
+                    "kind": "avatar_decision",
+                    "decision_id": "dec_901",
+                    "choice": "我亲自回复",
+                    "source_thread": "mcp:worker-901",
+                }
+            },
+        }
+        res_choice = card_action_handler.handle_card_action_event(
+            ev_choice,
+            cfg,
+            send_fn=lambda tid, msg: (dispatched.append((tid, msg)) or (True, {"runId": "r-choice"}, "")),
+            update_card_fn=lambda tok, mid, body, title: (updated.append((tok, mid, title, body)) or (True, "ok")),
+        )
+        self.assertTrue(res_choice["ok"])
+        self.assertEqual(res_choice["label"], "我亲自回复")
+        self.assertEqual(res_choice["choice"], "我亲自回复")
+        self.assertEqual(res_choice["decision_id"], "dec_901")
+        self.assertIn("我亲自回复", dispatched[0][1])
+        self.assertIn("dec_901", dispatched[0][1])
+        self.assertEqual(updated[0][1], "om_card_choice_1")
+        self.assertIn("我亲自回复", updated[0][2])
+
+        # 2) Custom reply form payload (`kind=avatar_decision_custom`, `form_value.custom_reply`)
+        ev_custom = {
+            "event_id": "ev-custom-reply-1",
+            "operator": {"open_id": "ou_owner_1"},
+            "context": {"open_message_id": "om_card_choice_2", "open_chat_id": "oc_dm_1"},
+            "token": "tok_choice_2",
+            "action": {
+                "value": {
+                    "kind": "avatar_decision_custom",
+                    "decision_id": "dec_902",
+                    "source_thread": "mcp:worker-902",
+                },
+                "form_value": {"custom_reply": "先暂缓合并，等我晚点看下 diff"},
+            },
+        }
+        res_custom = card_action_handler.handle_card_action_event(
+            ev_custom,
+            cfg,
+            send_fn=lambda tid, msg: (dispatched.append((tid, msg)) or (True, {"runId": "r-custom"}, "")),
+            update_card_fn=lambda tok, mid, body, title: (updated.append((tok, mid, title, body)) or (True, "ok")),
+        )
+        self.assertTrue(res_custom["ok"])
+        self.assertEqual(res_custom["custom_opinion"], "先暂缓合并，等我晚点看下 diff")
+        self.assertIn("先暂缓合并，等我晚点看下 diff", dispatched[1][1])
+        self.assertIn("已提交意见", updated[1][2])
+
+    def test_consume_loop_utf8_kwargs_and_auto_reconnect_backoff(self) -> None:
+        class _FakeProc:
+            def __init__(self, lines: list[str], rc: int = 0) -> None:
+                self.stdin = io.StringIO()
+                self.stdout = io.StringIO("".join(lines))
+                self.stderr = io.StringIO("[event] ready\n")
+                self._rc = rc
+                self.pid = 4321
+
+            def wait(self, timeout=None):
+                return self._rc
+
+            def poll(self):
+                return self._rc
+
+            def terminate(self):
+                pass
+
+        seen_kwargs: list[dict] = []
+        sleeps: list[float] = []
+        logs: list[str] = []
+        handled: list[str] = []
+
+        ev1 = json.dumps(
+            {
+                "event_id": "ev-rec-1",
+                "operator_id": "ou_owner_1",
+                "action_value": json.dumps({"kind": "avatar_decision", "choice": "批准", "source_thread": "mcp:w1"}),
+            },
+            ensure_ascii=False,
+        ) + "\n"
+        ev2 = json.dumps(
+            {
+                "event_id": "ev-rec-2",
+                "operator_id": "ou_owner_1",
+                "action_value": json.dumps({"kind": "avatar_decision", "choice": "暂缓", "source_thread": "mcp:w2"}),
+            },
+            ensure_ascii=False,
+        ) + "\n"
+
+        procs = [_FakeProc([ev1], rc=1), _FakeProc([ev2], rc=0)]
+
+        def _fake_popen(cmd, **kwargs):
+            seen_kwargs.append({"cmd": cmd, **kwargs})
+            return procs.pop(0)
+
+        def _fake_sleep(delay: float) -> None:
+            sleeps.append(delay)
+            if len(sleeps) >= 2:
+                raise KeyboardInterrupt()
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg_file = Path(td) / "config.json"
+            cfg_file.write_text("{}", encoding="utf-8")
+            with (
+                mock.patch.object(feishu_reply, "_find_lark_cli", return_value="/usr/local/bin/lark-cli"),
+                mock.patch.object(
+                    card_action_handler,
+                    "handle_card_action_event",
+                    side_effect=lambda ev, cfg, seen_event_ids=None: (
+                        handled.append(str(ev.get("event_id") or "")) or {"ok": True}
+                    ),
+                ),
+            ):
+                rc = card_action_handler.consume_loop(
+                    cfg_file,
+                    popen_fn=_fake_popen,
+                    log_fn=logs.append,
+                    reconnect=True,
+                    reconnect_delay=1.5,
+                    max_reconnect_delay=6.0,
+                    sleep_fn=_fake_sleep,
+                )
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(handled, ["ev-rec-1", "ev-rec-2"])
+        self.assertEqual(len(seen_kwargs), 2)
+        self.assertEqual(seen_kwargs[0].get("encoding"), "utf-8")
+        self.assertEqual(seen_kwargs[0].get("errors"), "replace")
+        self.assertEqual((seen_kwargs[0].get("env") or {}).get("PYTHONUTF8"), "1")
+        self.assertEqual(sleeps, [1.5, 3.0])
+        self.assertTrue(any("reconnecting in 1.5s" in line for line in logs))
+
+    def test_register_windows_task_registers_card_callback_listener(self) -> None:
+        task_ps1 = (Path(__file__).resolve().parent.parent / "deploy" / "register-windows-task.ps1").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("FeishuAIAvatarCardCallback", task_ps1)
+        self.assertIn("card_action_handler.py", task_ps1)
+        self.assertIn("--consume --reconnect", task_ps1)
+        self.assertIn("card-action.log", task_ps1)
+        self.assertIn("-SkipCardCallback", task_ps1)
+        self.assertNotIn("Write-Error", task_ps1)
 
 
 if __name__ == "__main__":
