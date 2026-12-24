@@ -1731,13 +1731,16 @@ def _send_owner_bot_dm(
             "source_thread": args.source_thread,
             "summary": summary,
         }
-        if effective_actions:
+        if effective_actions or _has_decision(args):
             log_rec["has_actions"] = True
             if title and title.strip():
                 log_rec["card_title"] = title.strip()[:100]
             brief = _extract_card_brief_summary(text, title, max_chars=360)
             if brief:
                 log_rec["card_brief"] = brief
+            full_body = (text or "").strip()
+            if full_body:
+                log_rec["card_body"] = full_body[:16000]
             if auto_actions_applied:
                 log_rec["auto_actions"] = True
                 log_rec["auto_actions_reason"] = auto_actions_reason

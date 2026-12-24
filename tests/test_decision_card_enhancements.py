@@ -188,6 +188,69 @@ class TestDecisionCardEnhancements(unittest.TestCase):
         self.assertIn("已提交意见", updated[0][0])
         self.assertIn("发布请示", updated[0][1])
 
+    def test_confirmed_card_preserves_full_card_body_without_truncation(self) -> None:
+        long_body = "\n".join(
+            [
+                "### 1. 变更核查",
+                "- 完整保留原文测试：" + "详细说明内容" * 60,
+                "",
+                "### 2. 验证结果",
+                "- 全部 158 项单元测试通过，尾部标识 `FULL_CONTENT_TAIL_OK` 必须完整保留。",
+            ]
+        )
+        with tempfile.TemporaryDirectory() as td:
+            log_path = Path(td) / "dispatch.jsonl"
+            log_path.write_text(
+                json.dumps(
+                    {
+                        "sent_msg_id": "om_full_card_1",
+                        "card_title": "PR #4 Review 请示",
+                        "card_brief": "截断摘要...",
+                        "card_body": long_body,
+                    },
+                    ensure_ascii=False,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            cfg = {
+                "owner_bot_dm": {"owner_open_id": "ou_owner_1", "chat_id": "1001"},
+                "interactive_cards": {"authorized_open_ids": ["ou_owner_1"]},
+                "pmo_collaboration": {"dispatch_log_file": str(log_path)},
+            }
+            updated = []
+            res = card_action_handler.handle_card_action_event(
+                {
+                    "event_id": "ev-full-body-1",
+                    "operator_id": "ou_owner_1",
+                    "message_id": "om_full_card_1",
+                    "token": "tok_full_1",
+                    "action": {
+                        "value": {
+                            "action": "approve",
+                            "label": "同意执行",
+                            "source_thread": "mcp:worker-full",
+                            "card_title": "PR #4 Review 请示",
+                            "card_summary": "截断摘要...",
+                        }
+                    },
+                },
+                cfg,
+                send_fn=lambda tid, msg: (True, {"runId": "r-full"}, ""),
+                update_card_fn=lambda tok, mid, body, title: (updated.append((title, body)) or (True, "ok")),
+            )
+            self.assertTrue(res["ok"])
+            self.assertEqual(len(updated), 1)
+            self.assertIn(long_body, updated[0][1])
+            self.assertIn("FULL_CONTENT_TAIL_OK", updated[0][1])
+            self.assertNotIn("**原内容简要**：", updated[0][1])
+            self.assertIn("**审批记录**：", updated[0][1])
+
+        huge = ("超长卡片正文内容用于验证字节上限裁剪逻辑。\n") * 600
+        trimmed = card_action_handler._truncate_utf8_markdown(huge, max_bytes=22000)
+        self.assertLessEqual(len(trimmed.encode("utf-8")), 22000)
+        self.assertIn("已按飞书卡片体积上限截断", trimmed)
+
     def test_card_action_handler_supports_avatar_decision_choice_and_custom_reply_payloads(self) -> None:
         cfg = {
             "owner_bot_dm": {"owner_open_id": "ou_owner_1", "chat_id": "1001"},

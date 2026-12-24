@@ -238,20 +238,37 @@ def _default_update_card(
     return False, last_err or "no token or message_id"
 
 
-def _lookup_dispatch_card_context(message_id: str, cfg: Dict[str, Any]) -> Tuple[str, str]:
-    """Look up original card title & brief from dispatch log by `sent_msg_id`."""
+def _truncate_utf8_markdown(text: str, max_bytes: int = 22000) -> str:
+    """Keep full markdown verbatim unless it risks exceeding Feishu's 30KB interactive card limit."""
+    raw = str(text or "").strip()
+    if not raw:
+        return ""
+    encoded = raw.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return raw
+    suffix = "\n\n…（内容较长，已按飞书卡片体积上限截断）"
+    budget = max(256, max_bytes - len(suffix.encode("utf-8")))
+    cut = encoded[:budget].decode("utf-8", errors="ignore")
+    last_nl = cut.rfind("\n")
+    if last_nl > len(cut) // 2:
+        cut = cut[:last_nl]
+    return cut.rstrip() + suffix
+
+
+def _lookup_dispatch_card_record(message_id: str, cfg: Dict[str, Any]) -> Tuple[str, str, str]:
+    """Look up original card `(title, brief, full_body)` from dispatch log by `sent_msg_id`."""
     mid = str(message_id or "").strip()
     if not mid:
-        return "", ""
+        return "", "", ""
     pmo_cfg = cfg.get("pmo_collaboration") if isinstance(cfg.get("pmo_collaboration"), dict) else {}
     log_path = Path(str(pmo_cfg.get("dispatch_log_file") or router_state.DISPATCH_LOG_FILE)).expanduser()
     if not log_path.is_file():
-        return "", ""
+        return "", "", ""
     try:
         size = log_path.stat().st_size
         with open(log_path, "rb") as f:
-            if size > 131072:
-                f.seek(size - 131072)
+            if size > 1048576:
+                f.seek(size - 1048576)
                 f.readline()
             chunk = f.read().decode("utf-8", errors="ignore")
         for line in reversed(chunk.splitlines()):
@@ -266,13 +283,20 @@ def _lookup_dispatch_card_context(message_id: str, cfg: Dict[str, Any]) -> Tuple
                 continue
             ct = str(rec.get("card_title") or "").strip()
             cb = str(rec.get("card_brief") or "").strip()
+            cbody = str(rec.get("card_body") or "").strip()
             summary = str(rec.get("summary") or "").strip()
             if not ct and summary:
                 ct = summary
-            return ct, cb
+            return ct, cb, cbody
     except Exception:
-        return "", ""
-    return "", ""
+        return "", "", ""
+    return "", "", ""
+
+
+def _lookup_dispatch_card_context(message_id: str, cfg: Dict[str, Any]) -> Tuple[str, str]:
+    """Look up original card `(title, body_or_brief)` from dispatch log by `sent_msg_id`."""
+    ct, cb, cbody = _lookup_dispatch_card_record(message_id, cfg)
+    return ct, (cbody or cb)
 
 
 def _build_confirmed_card_content(
@@ -284,10 +308,12 @@ def _build_confirmed_card_content(
     prompt_text: str,
     now_str: str,
     custom_opinion: str = "",
+    card_body: str = "",
 ) -> Tuple[str, str]:
-    """Compose post-click card `(title, markdown_body)` retaining original approval context for review."""
+    """Compose post-click card `(title, markdown_body)` retaining full original content when available."""
     clean_title = str(card_title or "").strip()
     clean_summary = str(card_summary or "").strip()
+    clean_body = str(card_body or "").strip()
     clean_label = str(label or "确认").strip()
     clean_action = str(action_code or "").strip().lower()
     clean_prompt = str(prompt_text or "").strip()
@@ -317,12 +343,15 @@ def _build_confirmed_card_content(
         updated_title = status_verb if is_custom else f"{status_verb} · {clean_label}"
 
     parts: list[str] = []
-    if clean_title:
-        parts.append(f"**原请示事项**：{clean_title}")
-    if clean_summary and clean_summary != clean_title:
-        parts.append(f"**原内容简要**：\n{clean_summary}")
-    elif not clean_title and clean_prompt and clean_prompt != clean_label and not is_custom:
-        parts.append(f"**决策内容**：{clean_prompt}")
+    if clean_body:
+        parts.append(_truncate_utf8_markdown(clean_body))
+    else:
+        if clean_title:
+            parts.append(f"**原请示事项**：{clean_title}")
+        if clean_summary and clean_summary != clean_title:
+            parts.append(f"**原内容简要**：\n{clean_summary}")
+        elif not clean_title and clean_prompt and clean_prompt != clean_label and not is_custom:
+            parts.append(f"**决策内容**：{clean_prompt}")
     if parts:
         parts.append("---")
     if clean_opinion:
@@ -460,12 +489,13 @@ def handle_card_action_event(
 
     val_title = str(val.get("card_title") or "").strip()
     val_summary = str(val.get("card_summary") or "").strip()
-    log_title, log_brief = _lookup_dispatch_card_context(message_id, cfg)
+    log_title, log_brief, log_body = _lookup_dispatch_card_record(message_id, cfg)
     orig_title = val_title or log_title
     orig_summary = log_brief or val_summary
     updated_title, updated_body = _build_confirmed_card_content(
         card_title=orig_title,
         card_summary=orig_summary,
+        card_body=log_body,
         label=label,
         action_code=action_code,
         prompt_text=prompt_text,
