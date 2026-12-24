@@ -49,6 +49,7 @@ import decision_gate  # noqa: E402
 import larkx_watch  # noqa: E402
 import platform_compat  # noqa: E402
 import richtext_md  # noqa: E402
+import router_state  # noqa: E402
 
 LARKX_WATCH_PY = SCRIPT_DIR / "larkx_watch.py"
 DEFAULT_CONFIG_PATH = avatar_paths.get_config_path()
@@ -885,26 +886,37 @@ _AUTO_ACTION_EXTERNAL_PORTAL_RE = re.compile(
 
 
 def _is_valid_decision_source_thread(source_thread: str, cfg_data: Dict[str, Any]) -> bool:
-    """Return True iff `source_thread` is a real worker thread accepted by `card_action_handler`."""
+    """Apply the callback handler's local exclusions without contacting T3."""
     tid = str(source_thread or "").strip()
-    if not tid:
+    return not router_state._is_non_worker_source_thread(tid, router_state._excluded_master_threads(cfg_data))
+
+
+def _has_decision(args: argparse.Namespace) -> bool:
+    return bool(
+        str(getattr(args, "decision_id", "") or "").strip()
+        or _parse_decision_options(getattr(args, "decision_options", None))
+    )
+
+
+def _check_card_target(args: argparse.Namespace, cfg_data: Dict[str, Any], actions: str) -> bool:
+    """Never publish callback controls that cannot route back to a worker."""
+    decision = _has_decision(args)
+    if not actions and not decision:
+        return True
+    if actions and decision:
+        print("Error: use either --actions or --decision-id/--decision-options, not both.", file=sys.stderr)
         return False
-    low = tid.lower()
-    if low in ("master", "l0", "l0_local", "none", "unknown"):
+    tid = str(getattr(args, "source_thread", "") or "").strip()
+    if not _is_valid_decision_source_thread(tid, cfg_data):
+        print("Error: interactive cards require a worker --source-thread.", file=sys.stderr)
         return False
-    if low.startswith(("daemon:", "fast_l0:", "moment:", "instant_ack")):
-        return False
-    excluded: set[str] = set()
-    master_tid = str(cfg_data.get("master_thread_id") or "").strip()
-    if master_tid:
-        excluded.add(master_tid)
-    for r in (cfg_data.get("direct_webhook_routes") or []):
-        if isinstance(r, dict):
-            dtid = str(r.get("dispatcher_thread_id") or "").strip()
-            ttid = str(r.get("target_thread_id") or "").strip()
-            if dtid and dtid != ttid:
-                excluded.add(dtid)
-    return tid not in excluded
+    if args.execute:
+        ok, info, _ = router_state.t3_cli_thread_show(tid, t3_bin=router_state._resolve_t3_bin(cfg_data))
+        thread = info.get("thread") or {}
+        if not ok or thread.get("archived") or thread.get("readOnly") or thread.get("threadId") != tid:
+            print("Error: cannot verify an active T3 worker for --source-thread. Card not sent.", file=sys.stderr)
+            return False
+    return True
 
 
 def _infer_auto_decision_actions(
@@ -916,6 +928,8 @@ def _infer_auto_decision_actions(
     """Auto-inject default approval buttons for owner-DM approval prompts when `--actions` is omitted."""
     if str(getattr(args, "actions", "") or "").strip():
         return "", "explicit_actions"
+    if _has_decision(args):
+        return "", "explicit_decision"
     if bool(getattr(args, "no_auto_actions", False)):
         return "", "opt_out"
     if getattr(args, "format", "auto") == "plain":
@@ -1237,7 +1251,7 @@ def _build_bot_card_json(
                                         {
                                             "tag": "button",
                                             "name": "submit_custom_reply",
-                                            "text": {"tag": "plain_text", "content": "发送"},
+                                            "text": {"tag": "plain_text", "content": "提交意见"},
                                             "type": "default",
                                             "form_action_type": "submit",
                                             "behaviors": [
@@ -1326,6 +1340,8 @@ def _patch_bot_card(
     mid = str(message_id or "").strip()
     if not mid:
         print("Error: --update-message-id is empty.", file=sys.stderr)
+        return 1
+    if not _check_card_target(args, cfg_data, str(getattr(args, "actions", "") or "").strip()):
         return 1
     card_json = _build_bot_card_json(
         text,
@@ -1453,14 +1469,8 @@ def _send_owner_bot_dm(
         auto_actions, auto_actions_reason = _infer_auto_decision_actions(text, title, args, cfg_data)
     effective_actions = explicit_actions or auto_actions
     auto_actions_applied = bool(auto_actions and not explicit_actions)
-    if explicit_actions and not _is_valid_decision_source_thread(
-        str(getattr(args, "source_thread", "") or ""), cfg_data
-    ):
-        print(
-            "WARN feishu_reply: --actions specified without a valid worker --source-thread; "
-            "button clicks will be rejected by card_action_handler",
-            file=sys.stderr,
-        )
+    if not _check_card_target(args, cfg_data, effective_actions):
+        return 1
     use_card = _should_use_bot_card(text, title, args, is_group=False) or bool(effective_actions)
     lark_cli = _find_lark_cli()
 
@@ -2135,6 +2145,8 @@ def _send_group_bot_reply(
 
     bi = cfg_data.get("bot_identity") if isinstance(cfg_data.get("bot_identity"), dict) else {}
     default_group_card = bool(bi.get("default_group_card", True))
+    if not _check_card_target(args, cfg_data, str(getattr(args, "actions", "") or "").strip()):
+        return 1
     use_card = _should_use_bot_card(
         text, title, args, is_group=True, default_group_card=default_group_card
     )
@@ -2559,7 +2571,7 @@ def main() -> int:
     parser.add_argument("--force-after-owner", action="store_true", help="Bypass live_chat_guard ONLY for owner_ai_summon")
     parser.add_argument("--live-guard-secs", type=int, default=None, help="Override live_chat_guard window_secs (default from config.json or 180)")
     parser.add_argument("--after-ts", type=float, default=None, help="Unix timestamp (seconds or ms) of trigger event for live_chat_guard strict-after check")
-    parser.add_argument("--source-thread", default="", help="Caller T3 thread_id for audit log")
+    parser.add_argument("--source-thread", default="", help="Caller T3 thread ID for audit and interactive callbacks (active worker required for buttons)")
     parser.add_argument("--summary", default="", help="Short summary for dispatch log")
     parser.add_argument("--kind", default="direct_reply", help="Audit log action kind (e.g. direct_reply, instant_ack)")
     parser.add_argument("--config", default=str(DEFAULT_CONFIG_PATH))

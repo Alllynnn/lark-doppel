@@ -651,6 +651,8 @@ def _is_non_worker_source_thread(tid: str, excluded: Set[str]) -> bool:
     if not s or s in excluded:
         return True
     low = s.lower()
+    if low in ("master", "main-router", "l0", "l0_local", "none", "unknown"):
+        return True
     if low.startswith(("daemon:", "fast_l0:", "moment:", "instant_ack")):
         return True
     return False

@@ -82,7 +82,7 @@ class TestContextAndDecisionCard(unittest.TestCase):
         self.assertEqual(form_cols[0]["elements"][0]["tag"], "input")
         self.assertEqual(form_cols[0]["elements"][0]["name"], "custom_reply")
         self.assertEqual(form_cols[1]["elements"][0]["form_action_type"], "submit")
-        self.assertEqual(form_cols[1]["elements"][0]["text"]["content"], "发送")
+        self.assertEqual(form_cols[1]["elements"][0]["text"]["content"], "提交意见")
 
     def test_decision_card_long_labels_stack_vertically(self) -> None:
         raw = feishu_reply._build_bot_card_json(
