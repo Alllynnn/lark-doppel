@@ -43,6 +43,11 @@ def get_state_dir() -> Path:
     raw = os.environ.get("FEISHU_AVATAR_STATE_DIR", "").strip()
     if raw:
         return Path(raw).expanduser()
+    # Bootstrap directly: get_env_values() needs the state directory itself.
+    raw = load_dotenv_file(REPO_ROOT / ".env").get("FEISHU_AVATAR_STATE_DIR", "").strip()
+    if raw:
+        path = Path(raw).expanduser()
+        return path if path.is_absolute() else REPO_ROOT / path
     return Path.home() / DEFAULT_STATE_DIR_REL
 
 
