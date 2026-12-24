@@ -21,6 +21,60 @@ import feishu_reply  # noqa: E402
 
 
 class TestDecisionCardEnhancements(unittest.TestCase):
+    def test_explicit_decision_suppresses_fallback_buttons_and_second_form(self) -> None:
+        for decision_id, options in (("d1", None), (None, "选项 A,选项 B,我亲自回"), ("d2", "甲,乙")):
+            with self.subTest(decision_id=decision_id, options=options):
+                args = argparse.Namespace(
+                    source_thread="worker", decision_id=decision_id, decision_options=options,
+                    execute=False, format="auto", kind="direct_reply",
+                )
+                actions, reason = feishu_reply._infer_auto_decision_actions("请您拍板", "发布请示", args, {})
+                self.assertEqual((actions, reason), ("", "explicit_decision"))
+                card = json.loads(feishu_reply._build_bot_card_json(
+                    "请您拍板", "发布请示", decision_id=decision_id,
+                    decision_options=feishu_reply._parse_decision_options(options),
+                    actions_raw=actions, source_thread=args.source_thread,
+                ))
+                elements = card["body"]["elements"]
+                self.assertEqual(sum(el["tag"] == "form" for el in elements), 1)
+                self.assertNotIn("同意执行", str(elements))
+                self.assertIn("提交意见", str(elements))
+
+    def test_mixed_controls_and_non_worker_targets_fail_before_send_or_patch(self) -> None:
+        cfg = {"master_thread_id": "configured-master"}
+        for tid, actions in (("worker", "批准=approve"), ("", ""), ("main-router", ""), ("configured-master", "")):
+            args = argparse.Namespace(source_thread=tid, actions=actions, decision_id="d1", execute=True)
+            with (
+                self.subTest(tid=tid),
+                mock.patch.object(sys, "stderr", new_callable=io.StringIO),
+                mock.patch.object(feishu_reply.router_state, "t3_cli_thread_show") as show,
+                mock.patch.object(feishu_reply, "_find_lark_cli") as cli,
+            ):
+                self.assertEqual(feishu_reply._send_owner_bot_dm({}, "请确认", "发布请示", args, cfg), 1)
+                self.assertEqual(feishu_reply._patch_bot_card("om_1", "请确认", "发布请示", args, cfg), 1)
+                show.assert_not_called()
+                cli.assert_not_called()
+
+    def test_live_controls_require_a_resolvable_worker_but_previews_and_reports_are_offline(self) -> None:
+        args = argparse.Namespace(source_thread="worker", execute=False)
+        with (
+            mock.patch.object(feishu_reply.router_state, "t3_cli_thread_show") as show,
+            mock.patch.object(sys, "stderr", new_callable=io.StringIO),
+        ):
+            self.assertTrue(feishu_reply._check_card_target(args, {}, "批准=approve"))
+            args.execute = True
+            self.assertTrue(feishu_reply._check_card_target(args, {}, ""))
+            show.assert_not_called()
+            show.return_value = (False, {}, "not found")
+            self.assertFalse(feishu_reply._check_card_target(args, {}, "批准=approve"))
+            args.decision_options = "甲,乙"
+            for thread in ({}, {"threadId": "other"}, {"threadId": "worker", "archived": True},
+                           {"threadId": "worker", "readOnly": True}):
+                show.return_value = (True, {"thread": thread}, "")
+                self.assertFalse(feishu_reply._check_card_target(args, {}, ""))
+            show.return_value = (True, {"thread": {"threadId": "worker"}}, "")
+            self.assertTrue(feishu_reply._check_card_target(args, {}, ""))
+
     def test_long_action_labels_stack_full_width_vertically(self) -> None:
         actions = [
             {"label": "现在补齐模板并推送 GitHub", "action": "push", "type": "primary", "prompt": "push"},
