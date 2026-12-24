@@ -2190,6 +2190,15 @@ DEFAULT_REACTION_CONFIRM_EMOJIS: Set[str] = {
     "PLUSONE",
 }
 
+DEFAULT_REACTION_OWNER_COLLEAGUE_EXTRA_EMOJIS: Set[str] = {
+    "CLAP",
+    "APPLAUSE",
+    "GET",
+    "ONIT",
+    "RECEIVED",
+    "ROGER",
+}
+
 DEFAULT_REACTION_WEAK_EMOJIS: Set[str] = {
     "GET",
     "YES",
@@ -2259,13 +2268,29 @@ def get_reaction_watch_config(cfg: Optional[Dict[str, Any]] = None) -> Dict[str,
         for x in confirm_src
         if str(x).strip()
     }
+    raw_owner_colleague = raw.get("owner_colleague_emojis")
+    if isinstance(raw_owner_colleague, list):
+        owner_colleague_emojis = {
+            str(x).strip().upper()
+            for x in raw_owner_colleague
+            if str(x).strip()
+        }
+    else:
+        owner_colleague_emojis = (
+            owner_approval
+            | strong
+            | confirm_emojis
+            | DEFAULT_REACTION_OWNER_COLLEAGUE_EXTRA_EMOJIS
+        )
     return {
         "enabled": bool(raw.get("enabled", True)),
         "strong_emojis": strong,
         "owner_approval_emojis": owner_approval,
+        "owner_colleague_emojis": owner_colleague_emojis,
         "weak_emojis": weak,
         "notify_on_remove": bool(raw.get("notify_on_remove", False)),
         "owner_bot_dm_approvals_enabled": bool(raw.get("owner_bot_dm_approvals_enabled", True)),
+        "owner_colleague_reactions_enabled": bool(raw.get("owner_colleague_reactions_enabled", True)),
         "group_only_on_our_messages_or_active_topics": bool(
             raw.get("group_only_on_our_messages_or_active_topics", True)
         ),
@@ -2482,6 +2507,73 @@ def _call_reaction_decision_model(
     }
 
 
+def _collect_owner_reaction_monitored_chats(cfg_dict: Dict[str, Any]) -> Set[str]:
+    """Collect chat_ids of dedicated/monitored direct lanes for high-SNR owner colleague reactions."""
+    chats: Set[str] = set()
+    for key in ("direct_webhook_routes", "direct_lanes", "route_rules"):
+        routes = cfg_dict.get(key)
+        if isinstance(routes, list):
+            for r in routes:
+                if not isinstance(r, dict) or not r.get("enabled", True):
+                    continue
+                for cid in (r.get("chat_ids") or []):
+                    cs = str(cid).strip()
+                    if cs:
+                        chats.add(cs)
+                single_cid = str(r.get("chat_id") or "").strip()
+                if single_cid:
+                    chats.add(single_cid)
+        elif isinstance(routes, dict):
+            for r in routes.values():
+                if isinstance(r, dict) and r.get("enabled", True):
+                    for cid in (r.get("chat_ids") or []):
+                        cs = str(cid).strip()
+                        if cs:
+                            chats.add(cs)
+                    single_cid = str(r.get("chat_id") or "").strip()
+                    if single_cid:
+                        chats.add(single_cid)
+    static_chats = cfg_dict.get("chat_thread_bindings")
+    if isinstance(static_chats, dict):
+        for cid in static_chats.keys():
+            cs = str(cid).strip()
+            if cs:
+                chats.add(cs)
+    listener = cfg_dict.get("listener") if isinstance(cfg_dict.get("listener"), dict) else {}
+    for cid in (listener.get("always_watch_chat_ids") or []):
+        cs = str(cid).strip()
+        if cs:
+            chats.add(cs)
+    rw_raw = cfg_dict.get("reaction_watch") if isinstance(cfg_dict.get("reaction_watch"), dict) else {}
+    for cid in (rw_raw.get("owner_watch_chat_ids") or []):
+        cs = str(cid).strip()
+        if cs:
+            chats.add(cs)
+    return chats
+
+
+def _collect_owner_mention_names(cfg_dict: Dict[str, Any], op_name: str = "") -> List[str]:
+    names: List[str] = []
+
+    def _add(val: Any) -> None:
+        s = str(val or "").strip()
+        if s and s not in ("我", "YourName") and not s.isdigit() and s not in names:
+            names.append(s)
+
+    listener = cfg_dict.get("listener") if isinstance(cfg_dict.get("listener"), dict) else {}
+    for nm in (listener.get("mention_names") or []):
+        _add(nm)
+    _add(listener.get("owner_name"))
+    rw_raw = cfg_dict.get("reaction_watch") if isinstance(cfg_dict.get("reaction_watch"), dict) else {}
+    for nm in (rw_raw.get("owner_mention_names") or []):
+        _add(nm)
+    dg_raw = cfg_dict.get("decision_gate") if isinstance(cfg_dict.get("decision_gate"), dict) else {}
+    for nm in (dg_raw.get("owner_mention_names") or []):
+        _add(nm)
+    _add(op_name)
+    return names
+
+
 def evaluate_reaction_row(
     row: Any,
     db_path: Path,
@@ -2498,7 +2590,7 @@ def evaluate_reaction_row(
     decision model for colleague confirmation emojis such as OK/DONE/THUMBSUP on our messages).
     """
     r = dict(row) if not isinstance(row, dict) else dict(row)
-    cfg_dict = cfg if isinstance(cfg, dict) else (_load_config(config_path) if config_path else {})
+    cfg_dict = cfg if isinstance(cfg, dict) else (_load_gate_config(config_path) if config_path else {})
     rw_cfg = get_reaction_watch_config(cfg_dict)
     gate_cfg = cfg_dict.get("decision_gate") if isinstance(cfg_dict.get("decision_gate"), dict) else {}
     log_path = Path(str(gate_cfg.get("log_file") or DEFAULT_LOG_PATH)).expanduser()
@@ -2590,6 +2682,95 @@ def evaluate_reaction_row(
         or target_is_bot_msg
     )
 
+    def _is_reaction_in_active_topic() -> bool:
+        eff_topic_root = str(r.get("root_id") or r.get("anchor") or msg_id or "").strip()
+        topic_row = {
+            "id": 0,
+            "msg_id": f"react:{r.get('id')}",
+            "chat_id": chat_id,
+            "root_id": eff_topic_root,
+            "parent_id": str(r.get("parent_id") or msg_id or ""),
+            "anchor": str(r.get("anchor") or eff_topic_root),
+            "scope": str(r.get("scope") or "topic"),
+            "position": int(r.get("position") or 0),
+            "create_time": action_time or int(r.get("target_create_time") or 0),
+        }
+        tinfo = is_ai_or_bot_active_topic(
+            db_path,
+            topic_row,
+            cfg=cfg_dict,
+            bindings_file=bindings_file,
+            ai_sent_ids=sent_ids,
+        )
+        return bool(tinfo.get("active"))
+
+    def _is_p2p_ai_active_chat() -> bool:
+        """Return True only when this P2P chat has active AI collaboration/monitoring
+        (active topic, active binding in bindings_file, or recent AI/bot messages in DB).
+        Prevents unrelated personal P2P chats where the owner clicks OK from waking AI.
+        """
+        if not chat_id:
+            return False
+        if _is_reaction_in_active_topic():
+            return True
+        eff_ttl = int(gate_cfg.get("ai_topic_followup_ttl_secs") or DEFAULT_AI_TOPIC_TTL_SECS)
+        now_ref = action_time if action_time > 0 else int(now)
+
+        # Check active bindings_file entries for this P2P chat
+        bpath = bindings_file or Path(
+            str((cfg_dict.get("auto_shard_pool") or {}).get("auto_bindings_file") or DEFAULT_BINDINGS_FILE)
+        ).expanduser()
+        auto_bindings = _load_auto_bindings(bpath)
+        for bkey, ent in auto_bindings.items():
+            if not isinstance(ent, dict) or not ent.get("thread_id"):
+                continue
+            ent_cid = str(ent.get("chat_id") or "").strip()
+            key_matches = (
+                bkey in (chat_id, f"chat:{chat_id}", f"p2p:{chat_id}")
+                or bkey.startswith(f"topic:{chat_id}:")
+                or ent_cid == chat_id
+            )
+            if not key_matches:
+                continue
+            upd_ts = int(ent.get("updated_ts") or 0)
+            if eff_ttl <= 0 or upd_ts <= 0 or (now_ref - upd_ts) <= eff_ttl:
+                return True
+
+        # Check recent messages in this P2P chat for AI-sent (ai_sent_ids / sender_name=='我') or bot replies
+        if db_path.is_file():
+            con: Optional[sqlite3.Connection] = None
+            try:
+                con = sqlite3.connect(platform_compat.sqlite_ro_uri(db_path), uri=True, timeout=3.0)
+                con.row_factory = sqlite3.Row
+                hist = con.execute(
+                    "SELECT msg_id, sender_id, sender_name, direction, create_time "
+                    "FROM messages WHERE chat_id = ? ORDER BY id DESC LIMIT 30",
+                    (chat_id,),
+                ).fetchall()
+                for hr in hist:
+                    ct = int(hr["create_time"] or 0)
+                    if ct > 10_000_000_000:
+                        ct //= 1000
+                    if eff_ttl > 0 and now_ref > 0 and ct > 0 and (now_ref - ct) > eff_ttl:
+                        continue
+                    hr_mid = str(hr["msg_id"] or "").strip()
+                    hs_id = str(hr["sender_id"] or "").strip()
+                    hs_name = str(hr["sender_name"] or "").strip()
+                    hdir = str(hr["direction"] or "").strip().lower()
+                    if (
+                        (hr_mid and hr_mid in sent_ids)
+                        or (hdir == "out" and hs_name == "我")
+                        or (hs_id and hs_id in bot_ids)
+                        or (hs_name and hs_name in bot_names)
+                    ):
+                        return True
+            except Exception:
+                pass
+            finally:
+                if con is not None:
+                    con.close()
+        return False
+
     # Case 1: Owner reacts to bot DM or bot-authored message -> quick approval!
     if is_owner:
         if (
@@ -2604,6 +2785,57 @@ def evaluate_reaction_row(
                 "route_hint": "",
                 "reason": f"主人对机器人消息贴快捷审批表情({emoji_raw})",
             })
+
+        # Case 1b: Owner reacts with confirmation/signal emoji to a colleague's message in high-SNR scope
+        target_is_colleague_msg = bool(
+            not target_is_our_msg
+            and (target_dir == "in" or (target_dir == "" and bool(target_sender_id)))
+        )
+        is_owner_colleague_signal = bool(
+            is_owner_approval
+            or is_strong
+            or (emoji_up in llm_cfg["confirm_emojis"])
+            or (emoji_up in rw_cfg["owner_colleague_emojis"])
+        )
+        if (
+            rw_cfg["owner_colleague_reactions_enabled"]
+            and action == "add"
+            and target_is_colleague_msg
+            and is_owner_colleague_signal
+            and chat_id not in owner_dm_chats
+        ):
+            monitored_chats = _collect_owner_reaction_monitored_chats(cfg_dict)
+            target_content_raw = str(r.get("target_content") or "")
+            owner_mention_names = _collect_owner_mention_names(cfg_dict, op_name=op_name)
+            in_monitored_chat = bool(chat_id and chat_id in monitored_chats)
+            in_p2p_inbound = bool(
+                chat_type == 1
+                and not in_monitored_chat
+                and _is_p2p_ai_active_chat()
+            )
+            mentions_owner_in_group = bool(
+                chat_type in (2, 3)
+                and target_content_raw
+                and (
+                    any(f"@{nm}" in target_content_raw for nm in owner_mention_names)
+                    or (my_uid and f"@{my_uid}" in target_content_raw)
+                )
+            )
+            in_active_group_topic = bool(
+                chat_type in (2, 3)
+                and not in_monitored_chat
+                and not mentions_owner_in_group
+                and _is_reaction_in_active_topic()
+            )
+            if in_monitored_chat or in_p2p_inbound or mentions_owner_in_group or in_active_group_topic:
+                return _finish({
+                    "action": "WAKE",
+                    "layer": "reaction_rule",
+                    "category": "owner_colleague_reaction",
+                    "route_hint": "",
+                    "reason": f"主人对同事消息贴表态表情({emoji_raw})",
+                })
+
         return _finish({"action": "IGNORE", "layer": "reaction_rule", "category": "reaction_owner_self", "route_hint": "", "reason": f"忽略主人本人在普通会话贴表情({emoji_raw})"})
 
     # From here on, operator is an external colleague.
@@ -2621,26 +2853,7 @@ def evaluate_reaction_row(
         if rw_cfg["group_only_on_our_messages_or_active_topics"]:
             in_active_topic = False
             if not target_is_our_msg:
-                eff_topic_root = str(r.get("root_id") or r.get("anchor") or msg_id or "").strip()
-                topic_row = {
-                    "id": 0,
-                    "msg_id": f"react:{r.get('id')}",
-                    "chat_id": chat_id,
-                    "root_id": eff_topic_root,
-                    "parent_id": str(r.get("parent_id") or msg_id or ""),
-                    "anchor": str(r.get("anchor") or eff_topic_root),
-                    "scope": str(r.get("scope") or "topic"),
-                    "position": int(r.get("position") or 0),
-                    "create_time": action_time or int(r.get("target_create_time") or 0),
-                }
-                tinfo = is_ai_or_bot_active_topic(
-                    db_path,
-                    topic_row,
-                    cfg=cfg_dict,
-                    bindings_file=bindings_file,
-                    ai_sent_ids=sent_ids,
-                )
-                in_active_topic = bool(tinfo.get("active"))
+                in_active_topic = _is_reaction_in_active_topic()
             if not target_is_our_msg and not in_active_topic:
                 return _finish({"action": "IGNORE", "layer": "reaction_rule", "category": "reaction_group_unrelated", "route_hint": "", "reason": "群聊无关消息表情静默留库"})
         scope_kind = "group"

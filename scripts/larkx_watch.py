@@ -415,7 +415,143 @@ def has_media(msg_type_name: str, content: str) -> bool:
     return False
 
 
-def format_event_line(row: sqlite3.Row, max_chars: int = 400) -> str:
+def fetch_active_reactions_map(
+    con: sqlite3.Connection,
+    msg_ids: List[str],
+    *,
+    operator_id: Optional[str] = None,
+) -> Dict[str, List[Dict[str, Any]]]:
+    """Batch-fetch active (non-removed) reactions for a list of msg_ids.
+
+    Resolves add/remove pairs by keeping the latest event per
+    (msg_id, operator_id, emoji_type.upper()) ordered by (action_time_s, nano_time, id),
+    retaining only entries whose latest action == 'add'.
+    Safe on older DBs that do not have the `message_reactions` table.
+    """
+    clean_ids = [str(m).strip() for m in (msg_ids or []) if str(m or "").strip()]
+    if not clean_ids:
+        return {}
+    unique_ids = list(dict.fromkeys(clean_ids))
+    op_filter = str(operator_id).strip() if operator_id is not None and str(operator_id).strip() else ""
+    rows: List[sqlite3.Row] = []
+    try:
+        tbl = con.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='message_reactions'"
+        ).fetchone()
+        if tbl is None:
+            return {}
+        # Chunk IN (...) queries to 500 ids per batch to stay well below SQLite's variable limit.
+        chunk_size = 500
+        op_clause = " AND operator_id = ?" if op_filter else ""
+        for idx in range(0, len(unique_ids), chunk_size):
+            batch = unique_ids[idx : idx + chunk_size]
+            placeholders = ",".join("?" for _ in batch)
+            params: List[Any] = list(batch)
+            if op_filter:
+                params.append(op_filter)
+            rows.extend(
+                con.execute(
+                    f"""
+                    SELECT id, msg_id, emoji_type, operator_id, operator_name, action, action_time, nano_time
+                    FROM message_reactions
+                    WHERE msg_id IN ({placeholders}){op_clause}
+                    """,
+                    params,
+                ).fetchall()
+            )
+    except sqlite3.Error:
+        return {}
+
+    if not rows:
+        return {}
+
+    # Track best known non-empty operator_name per (msg_id, operator_id)
+    op_names: Dict[Tuple[str, str], str] = {}
+    latest_by_key: Dict[Tuple[str, str, str], Tuple[Tuple[int, int, int], Dict[str, Any]]] = {}
+    for r in rows:
+        mid = str(r["msg_id"] or "").strip()
+        op_id = str(r["operator_id"] or "").strip()
+        emoji_raw = str(r["emoji_type"] or "").strip()
+        emoji_up = emoji_raw.upper()
+        if not mid or not emoji_up:
+            continue
+        op_name = str(r["operator_name"] or "").strip()
+        if op_id and op_name:
+            op_names[(mid, op_id)] = op_name
+        act = str(r["action"] or "add").strip().lower()
+        act_ts = int(_norm_epoch_secs(r["action_time"]))
+        try:
+            nano_ts = int(r["nano_time"] or 0)
+        except Exception:
+            nano_ts = 0
+        try:
+            rid = int(r["id"] or 0)
+        except Exception:
+            rid = 0
+        order_key = (act_ts, nano_ts, rid)
+        dedup_key = (mid, op_id, emoji_up)
+        prev = latest_by_key.get(dedup_key)
+        if prev is None or order_key >= prev[0]:
+            latest_by_key[dedup_key] = (
+                order_key,
+                {
+                    "id": rid,
+                    "msg_id": mid,
+                    "emoji_type": emoji_raw,
+                    "operator_id": op_id,
+                    "operator_name": op_name,
+                    "action": act,
+                    "action_time": act_ts,
+                },
+            )
+
+    grouped: Dict[str, List[Tuple[Tuple[int, int], Dict[str, Any]]]] = {}
+    for (mid, op_id, _emoji_up), (_okey, item) in latest_by_key.items():
+        if item["action"] != "add":
+            continue
+        eff_name = item["operator_name"] or op_names.get((mid, op_id), "")
+        grouped.setdefault(mid, []).append(
+            (
+                (int(item["action_time"] or 0), int(item["id"] or 0)),
+                {
+                    "emoji_type": item["emoji_type"],
+                    "operator_id": op_id,
+                    "operator_name": eff_name,
+                    "action_time": int(item["action_time"] or 0),
+                },
+            )
+        )
+
+    out: Dict[str, List[Dict[str, Any]]] = {}
+    for mid, items in grouped.items():
+        items.sort(key=lambda x: x[0])
+        out[mid] = [it for _, it in items]
+    return out
+
+
+def format_reactions_tag(reactions: Optional[List[Dict[str, Any]]]) -> str:
+    """Format active reactions into a concise suffix tag, e.g. `[表情: Alice:OK, Bob:Get]`."""
+    if not reactions:
+        return ""
+    parts: List[str] = []
+    for r in reactions:
+        if not isinstance(r, dict):
+            continue
+        emoji = str(r.get("emoji_type") or "").strip()
+        if not emoji:
+            continue
+        who = str(r.get("operator_name") or r.get("operator_id") or "").strip()
+        parts.append(f"{who}:{emoji}" if who else emoji)
+    if not parts:
+        return ""
+    return f"[表情: {', '.join(parts)}]"
+
+
+def format_event_line(
+    row: sqlite3.Row,
+    max_chars: int = 400,
+    reactions: Optional[List[Dict[str, Any]]] = None,
+) -> str:
     ts = format_ts(row["create_time"]) or str(row["stored_at"] or "")[:19]
     chat_label = f"{row['chat_id']}({row['chat_name']})" if row["chat_name"] else str(row["chat_id"])
     sender = row["sender_name"] or row["sender_id"] or "?"
@@ -433,9 +569,11 @@ def format_event_line(row: sqlite3.Row, max_chars: int = 400) -> str:
     if has_media(mtype, row["content"] or ""):
         extras.append("[HAS_MEDIA]")
     extra_str = (" " + " ".join(extras)) if extras else ""
+    rtag = format_reactions_tag(reactions)
+    react_suffix = f" {rtag}" if rtag else ""
     return (
         f"[id={row['id']} msg_id={row['msg_id']} {ts}] "
-        f"chat={chat_label} sender={sender} dir={row['direction']} type={mtype}{extra_str} | {content}"
+        f"chat={chat_label} sender={sender} dir={row['direction']} type={mtype}{extra_str} | {content}{react_suffix}"
     )
 
 
@@ -1259,6 +1397,8 @@ def cmd_recent(cfg: EnvConfig, args: argparse.Namespace) -> int:
                 (chat_id, args.limit),
             ).fetchall()
             rows = list(reversed(rows))
+        mids = [str(r["msg_id"] or "").strip() for r in rows if str(r["msg_id"] or "").strip()]
+        reactions_map = fetch_active_reactions_map(con, mids) if mids else {}
     finally:
         con.close()
 
@@ -1268,11 +1408,16 @@ def cmd_recent(cfg: EnvConfig, args: argparse.Namespace) -> int:
             d = dict(r)
             d["local_time"] = format_ts(r["create_time"])
             d["has_media"] = has_media(r["msg_type_name"] or "", r["content"] or "")
+            mid = str(r["msg_id"] or "").strip()
+            reacts = reactions_map.get(mid)
+            if reacts:
+                d["reactions"] = reacts
             items.append(d)
         print(json.dumps(items, ensure_ascii=False, indent=2))
     else:
         for r in rows:
-            print(format_event_line(r, max_chars=0))
+            mid = str(r["msg_id"] or "").strip()
+            print(format_event_line(r, max_chars=0, reactions=reactions_map.get(mid)))
     return 0
 
 
@@ -2052,20 +2197,31 @@ max_messages = max(1, min(100, int(payload.get("max_messages") or 30)))
 ignore_chat_ids = {str(x) for x in (payload.get("ignore_chat_ids") or []) if str(x).strip()}
 bot_ids = {str(x) for x in (payload.get("bot_numeric_ids") or []) if str(x).strip()}
 owner_dm_chats = {str(x) for x in (payload.get("owner_dm_chat_ids") or []) if str(x).strip()}
+watch_chat_ids = {str(x) for x in (payload.get("watch_chat_ids") or []) if str(x).strip()}
+mention_names = [str(x).strip() for x in (payload.get("mention_names") or []) if str(x).strip()]
 dry_run = bool(payload.get("dry_run"))
 
 now_s = int(time.time())
 cutoff_s = now_s - lookback_secs
 
-# Select candidate recent messages:
-# 1) All recent outgoing P2P/group messages (our own / AI replies)
-# 2) Recent bot-authored messages in owner_bot_dm or groups (for quick approval reactions)
+# Two-tier candidate selection (single batch pull_reactions API call):
+# - Tier 1 (Primary): outgoing messages (`direction == "out"`), bot-authored messages (`sid in bot_ids`),
+#   or messages in `owner_dm_chats`. Guaranteed up to `max_messages` (e.g. 30) with ZERO eviction by
+#   colleague messages.
+# - Tier 2 (Secondary): inbound colleague messages in `watch_chat_ids` or group messages @mentioning owner.
+#   Fills any remaining slots below `max_messages`, plus a lightweight extra budget `secondary_extra`
+#   (default min(10, max_messages)) when Tier 1 is full, so 100% of Tier 1 is preserved while
+#   high-priority colleague messages stay covered within `max_messages + secondary_extra` in one API call.
+raw_sec = payload.get("secondary_max_messages")
+default_sec = min(10, max_messages)
+secondary_extra = max(0, min(20, int(raw_sec) if raw_sec is not None else default_sec))
+
 con = sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True, timeout=5.0)
 con.row_factory = sqlite3.Row
 try:
     rows = con.execute(
         '''
-        SELECT id, msg_id, chat_id, chat_name, chat_type, sender_id, sender_name, direction, create_time
+        SELECT id, msg_id, chat_id, chat_name, chat_type, sender_id, sender_name, direction, create_time, content
         FROM messages
         WHERE msg_id IS NOT NULL AND msg_id != ''
           AND (
@@ -2080,34 +2236,67 @@ try:
 finally:
     con.close()
 
-candidates = []
+primary_candidates = []
+secondary_pool = []
+seen_mids = set()
 meta_by_mid = {}
 for r in rows:
     cid = str(r["chat_id"] or "").strip()
     mid = str(r["msg_id"] or "").strip()
-    if not cid or not mid or cid in ignore_chat_ids or mid in meta_by_mid:
+    if not cid or not mid or cid in ignore_chat_ids or mid in seen_mids:
         continue
     direction = str(r["direction"] or "").lower()
     sid = str(r["sender_id"] or "").strip()
     ctype = int(r["chat_type"] or 0)
-    is_target = (
+    content = str(r["content"] or "")
+    is_primary = bool(
         direction == "out"
         or sid in bot_ids
         or cid in owner_dm_chats
     )
-    if not is_target:
+    mentions_owner = bool(
+        not is_primary
+        and direction == "in"
+        and ctype in (2, 3)
+        and mention_names
+        and any(f"@{nm}" in content for nm in mention_names)
+    )
+    is_secondary = bool(
+        not is_primary
+        and ((direction == "in" and cid in watch_chat_ids) or mentions_owner)
+    )
+    if not is_primary and not is_secondary:
         continue
-    meta_by_mid[mid] = {
+    seen_mids.add(mid)
+    meta = {
         "chat_id": cid,
         "chat_name": str(r["chat_name"] or ""),
         "chat_type": ctype,
     }
-    candidates.append(mid)
-    if len(candidates) >= max_messages:
-        break
+    if is_primary:
+        if len(primary_candidates) < max_messages:
+            primary_candidates.append(mid)
+            meta_by_mid[mid] = meta
+    else:
+        secondary_pool.append((mid, meta))
+
+secondary_budget = max(secondary_extra, max_messages - len(primary_candidates))
+secondary_candidates = []
+for mid, meta in secondary_pool[:secondary_budget]:
+    secondary_candidates.append(mid)
+    meta_by_mid[mid] = meta
+
+candidates = primary_candidates + secondary_candidates
 
 if not candidates:
-    print(json.dumps({"ok": True, "checked_messages": 0, "inserted": 0, "api_calls": 0}, ensure_ascii=False))
+    print(json.dumps({
+        "ok": True,
+        "checked_messages": 0,
+        "primary_checked": 0,
+        "secondary_checked": 0,
+        "inserted": 0,
+        "api_calls": 0,
+    }, ensure_ascii=False))
     sys.exit(0)
 
 try:
@@ -2169,6 +2358,8 @@ for rev in revs:
 print(json.dumps({
     "ok": True,
     "checked_messages": len(candidates),
+    "primary_checked": len(primary_candidates),
+    "secondary_checked": len(secondary_candidates),
     "fetched_reactions": len(revs),
     "inserted": inserted,
     "api_calls": api_calls,
@@ -2183,25 +2374,32 @@ def sync_recent_reactions(
     *,
     lookback_secs: int = 86400,
     max_messages: int = 30,
+    secondary_max_messages: Optional[int] = None,
     ignore_chat_ids: Optional[List[str]] = None,
     bot_numeric_ids: Optional[List[str]] = None,
     owner_dm_chat_ids: Optional[List[str]] = None,
+    watch_chat_ids: Optional[List[str]] = None,
+    mention_names: Optional[List[str]] = None,
     dry_run: bool = False,
     timeout: int = 30,
 ) -> Dict[str, Any]:
-    """Batch-poll reactions for recent outgoing/bot messages as a low-frequency fallback to WS push."""
+    """Batch-poll reactions for recent outgoing/bot/monitored-colleague messages as a low-frequency fallback to WS push."""
     if not cfg.db_path.is_file():
         return {"ok": False, "error": f"messages.db not found at {cfg.db_path}"}
 
-    payload = {
+    payload: Dict[str, Any] = {
         "db_path": str(cfg.db_path),
         "lookback_secs": int(lookback_secs),
         "max_messages": int(max_messages),
         "ignore_chat_ids": list(ignore_chat_ids or []),
         "bot_numeric_ids": list(bot_numeric_ids or []),
         "owner_dm_chat_ids": list(owner_dm_chat_ids or []),
+        "watch_chat_ids": list(watch_chat_ids or []),
+        "mention_names": list(mention_names or []),
         "dry_run": bool(dry_run),
     }
+    if secondary_max_messages is not None:
+        payload["secondary_max_messages"] = int(secondary_max_messages)
     try:
         rc, out, err = run_larkx_py(cfg, SYNC_REACTIONS_LARKX_PY, payload=payload, timeout=timeout)
     except subprocess.TimeoutExpired:
@@ -2784,6 +2982,59 @@ _OWNER_AI_PREFIX_GUARD_RE = re.compile(
 _OWNER_BOT_SUMMON_SEP_CLASS = r"[\s，,：:、!！?？~～]"
 DEFAULT_BOT_SENDER_IDS: Set[str] = set()
 DEFAULT_BOT_SENDER_NAMES: Set[str] = set()
+OWNER_GUARD_REACTION_EMOJIS: Set[str] = {
+    "OK",
+    "GET",
+    "DONE",
+    "THUMBSUP",
+    "YES",
+    "APPROVE",
+    "CHECK",
+    "CHECKMARK",
+    "ONIT",
+    "RECEIVED",
+    "ROGER",
+    "JIAYI",
+    "PLUSONE",
+    "CLAP",
+    "APPLAUSE",
+    "CROSS",
+    "CROSSMARK",
+    "NO",
+    "DENY",
+    "QUESTION",
+    "CONFUSED",
+    "ERROR",
+    "WARN",
+    "SOS",
+    "URGENT",
+}
+
+
+def _get_owner_guard_reaction_emojis(gate_cfg: Optional[Dict[str, Any]] = None) -> Set[str]:
+    """Read unified owner_colleague_emojis from decision_gate.get_reaction_watch_config(),
+    falling back to OWNER_GUARD_REACTION_EMOJIS if import or config lookup fails.
+    """
+    try:
+        scripts_dir = str(Path(__file__).resolve().parent)
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        import decision_gate
+
+        cfg_dict = gate_cfg
+        if cfg_dict is None:
+            cfg_path = avatar_paths.get_config_path()
+            if cfg_path.is_file():
+                cfg_dict = decision_gate._load_gate_config(cfg_path)
+        rw_cfg = decision_gate.get_reaction_watch_config(cfg_dict)
+        emojis = rw_cfg.get("owner_colleague_emojis") if isinstance(rw_cfg, dict) else None
+        if isinstance(emojis, (set, list, tuple)):
+            cleaned = {str(x).strip().upper() for x in emojis if str(x).strip()}
+            if cleaned:
+                return cleaned
+    except Exception:
+        pass
+    return set(OWNER_GUARD_REACTION_EMOJIS)
 
 
 def _is_owner_summon_for_guard(text: str, bot_names: Optional[Set[str]] = None) -> bool:
@@ -2832,6 +3083,8 @@ def _check_owner_live_chat_guard(
     reply_to_msg_id: Optional[str] = None,
     bot_sender_ids: Optional[Set[str]] = None,
     bot_sender_names: Optional[Set[str]] = None,
+    owner_user_id: Optional[str] = None,
+    gate_cfg: Optional[Dict[str, Any]] = None,
     *,
     only_block_after_message: bool = True,
     after_ts: Optional[float] = None,
@@ -2840,8 +3093,13 @@ def _check_owner_live_chat_guard(
 ) -> Optional[Dict[str, Any]]:
     """Pre-send hard guard against interrupting the owner's live manual chat.
 
-    Checks `messages.db` at send time for any human-sent (`direction='out'` and NOT
-    recorded in `AI_SENT_IDS_FILE`) reply in a P2P chat (or same topic/quote in group chats).
+    Checks `messages.db` at send time for:
+    1) Any human-sent (`direction='out'` and NOT recorded in `AI_SENT_IDS_FILE`) reply
+       in a P2P chat (or same topic/quote in group chats).
+    2) Any active owner (`operator_id == my_uid`) confirmation/signal reaction in
+       `message_reactions` (`action == 'add'` and not cancelled by a later `remove`) on
+       `reply_to_msg_id`/`quote_id` or a recent colleague message in the same topic/P2P
+       chat (never blocking reactions on bot-authored approval messages).
 
     When `only_block_after_message=True` (default) and a target message reference is available
     (`reply_to_msg_id` / `quote_id` / `after_msg_id` / `after_db_id` / `after_ts`):
@@ -2860,27 +3118,47 @@ def _check_owner_live_chat_guard(
       treated as manual human takeover.
     - When replying directly to an owner message (`q_direction == 'out'`), that target
       message itself does not block its own reply (only a *newer* manual owner message blocks).
-    - An earlier owner message inside a topic that AI/bot has ALREADY replied after
+    - An earlier owner message/reaction inside a topic that AI/bot has ALREADY replied after
       (`latest_ai_topic_id > r_id` and `q_db_id > r_id`) does not falsely block a later
       colleague follow-up in that topic.
     """
     if not chat_id or not cfg.db_path.is_file() or live_guard_secs <= 0:
         return None
     ai_sent_ids = _load_ai_sent_ids()
-    b_sids = bot_sender_ids if bot_sender_ids is not None else DEFAULT_BOT_SENDER_IDS
-    b_snames = bot_sender_names if bot_sender_names is not None else DEFAULT_BOT_SENDER_NAMES
+    b_sids: Set[str] = set(bot_sender_ids) if bot_sender_ids is not None else set(DEFAULT_BOT_SENDER_IDS)
+    b_snames: Set[str] = set(bot_sender_names) if bot_sender_names is not None else set(DEFAULT_BOT_SENDER_NAMES)
+    if isinstance(gate_cfg, dict) and (bot_sender_ids is None or bot_sender_names is None):
+        try:
+            scripts_dir = str(Path(__file__).resolve().parent)
+            if scripts_dir not in sys.path:
+                sys.path.insert(0, scripts_dir)
+            import decision_gate
+
+            binfo = decision_gate.get_bot_identity(gate_cfg)
+            if bot_sender_ids is None:
+                b_sids |= set(binfo.get("bot_numeric_ids") or set())
+            if bot_sender_names is None:
+                b_snames |= set(binfo.get("bot_names") or set())
+        except Exception:
+            pass
+    my_uid = str(owner_user_id if owner_user_id is not None else (cfg.my_user_id() or "")).strip()
     now_ts = time.time()
     target_mid = str(after_msg_id or reply_to_msg_id or quote_id or "").strip() or None
+    direct_target_mids: Set[str] = {
+        str(m).strip() for m in (reply_to_msg_id, quote_id) if m and str(m).strip()
+    }
     explicit_after_ts = _norm_epoch_secs(after_ts)
     con = open_ro_db(cfg.db_path)
+    owner_reactions_by_mid: Dict[str, List[Dict[str, Any]]] = {}
     try:
         db_q_id: Optional[int] = None
         db_q_ts = 0.0
         q_direction = ""
+        q_is_bot_or_our = False
         chat_type = 0
         if target_mid:
             qrow = con.execute(
-                "SELECT id, chat_type, direction, create_time FROM messages WHERE msg_id = ? LIMIT 1",
+                "SELECT id, chat_type, direction, sender_id, sender_name, create_time FROM messages WHERE msg_id = ? LIMIT 1",
                 (target_mid,),
             ).fetchone()
             if qrow is not None:
@@ -2888,6 +3166,14 @@ def _check_owner_live_chat_guard(
                 chat_type = int(qrow["chat_type"] or 0)
                 q_direction = str(qrow["direction"] or "").strip().lower()
                 db_q_ts = _norm_epoch_secs(qrow["create_time"])
+                q_sid = str(qrow["sender_id"] or "").strip()
+                q_sname = str(qrow["sender_name"] or "").strip()
+                q_is_bot_or_our = bool(
+                    q_direction == "out"
+                    or (my_uid and q_sid == my_uid)
+                    or (q_sid and q_sid in b_sids)
+                    or (q_sname and q_sname in b_snames)
+                )
         if chat_type == 0:
             crow = con.execute(
                 "SELECT chat_type FROM messages WHERE chat_id = ? AND chat_type > 0 ORDER BY id DESC LIMIT 1",
@@ -2905,26 +3191,79 @@ def _check_owner_live_chat_guard(
         ).fetchall()
 
         latest_ai_topic_id = 0
-        if chat_type in (2, 3) and reply_in_thread and effective_root_id:
+        latest_ai_topic_ts = 0.0
+        topic_colleague_mids: List[str] = []
+        if chat_type in (2, 3) and effective_root_id:
             topic_rows = con.execute(
-                "SELECT id, msg_id, sender_id, sender_name, direction "
-                "FROM messages WHERE chat_id = ? AND root_id = ? "
+                "SELECT id, msg_id, root_id, sender_id, sender_name, direction, create_time "
+                "FROM messages WHERE chat_id = ? AND (root_id = ? OR msg_id = ?) "
                 "ORDER BY id DESC LIMIT 40",
-                (str(chat_id), str(effective_root_id)),
+                (str(chat_id), str(effective_root_id), str(effective_root_id)),
             ).fetchall()
             for tr in topic_rows:
                 tmid = str(tr["msg_id"] or "").strip()
                 tsid = str(tr["sender_id"] or "").strip()
                 tsname = str(tr["sender_name"] or "").strip()
                 tdir = str(tr["direction"] or "").strip().lower()
+                troot = str(tr["root_id"] or "").strip()
                 is_ai_or_bot = (
                     (tdir == "out" and (tsname == "我" or (tmid and tmid in ai_sent_ids)))
                     or (tsid and tsid in b_sids)
                     or (tsname and tsname in b_snames)
                 )
-                if is_ai_or_bot:
+                if reply_in_thread and latest_ai_topic_id == 0 and troot == str(effective_root_id) and is_ai_or_bot:
                     latest_ai_topic_id = int(tr["id"])
-                    break
+                    latest_ai_topic_ts = _norm_epoch_secs(tr["create_time"])
+                if tmid and tdir == "in" and not is_ai_or_bot and (not my_uid or tsid != my_uid):
+                    topic_colleague_mids.append(tmid)
+
+        if my_uid:
+            react_cand_mids: List[str] = []
+            if target_mid and not q_is_bot_or_our:
+                react_cand_mids.append(target_mid)
+            for dm in direct_target_mids:
+                if dm and dm != target_mid:
+                    drow = con.execute(
+                        "SELECT direction, sender_id, sender_name FROM messages WHERE msg_id = ? LIMIT 1",
+                        (dm,),
+                    ).fetchone()
+                    if drow is not None:
+                        ddir = str(drow["direction"] or "").strip().lower()
+                        dsid = str(drow["sender_id"] or "").strip()
+                        dsname = str(drow["sender_name"] or "").strip()
+                        is_bot_or_our = bool(
+                            ddir == "out"
+                            or (my_uid and dsid == my_uid)
+                            or (dsid and dsid in b_sids)
+                            or (dsname and dsname in b_snames)
+                        )
+                        if not is_bot_or_our:
+                            react_cand_mids.append(dm)
+                    else:
+                        react_cand_mids.append(dm)
+            if chat_type in (2, 3) and reply_in_thread and effective_root_id:
+                react_cand_mids.extend(topic_colleague_mids)
+            elif chat_type in (0, 1):
+                p2p_in_rows = con.execute(
+                    "SELECT msg_id, sender_id, sender_name FROM messages "
+                    "WHERE chat_id = ? AND direction = 'in' ORDER BY id DESC LIMIT 15",
+                    (str(chat_id),),
+                ).fetchall()
+                for pr in p2p_in_rows:
+                    pmid = str(pr["msg_id"] or "").strip()
+                    psid = str(pr["sender_id"] or "").strip()
+                    psname = str(pr["sender_name"] or "").strip()
+                    if (
+                        pmid
+                        and (not my_uid or psid != my_uid)
+                        and psid not in b_sids
+                        and psname not in b_snames
+                    ):
+                        react_cand_mids.append(pmid)
+            if react_cand_mids:
+                owner_reactions_by_mid = fetch_active_reactions_map(
+                    con, react_cand_mids, operator_id=my_uid
+                )
     finally:
         con.close()
 
@@ -3029,6 +3368,52 @@ def _check_owner_live_chat_guard(
                     "age_secs": age_secs,
                     "reason": matched_reason,
                     "snippet": str(r["snippet"] or ""),
+                }
+            )
+
+    guard_reaction_emojis = _get_owner_guard_reaction_emojis(gate_cfg)
+    react_target_ts = ref_ts if ref_ts > 0.0 else db_q_ts
+    for rmid, react_list in owner_reactions_by_mid.items():
+        is_direct = rmid in direct_target_mids
+        for react in react_list:
+            emoji_raw = str(react.get("emoji_type") or "").strip()
+            if emoji_raw.upper() not in guard_reaction_emojis:
+                continue
+            r_ts = _norm_epoch_secs(react.get("action_time"))
+            if r_ts <= 0.0:
+                continue
+            age_secs = max(0, int(now_ts - r_ts))
+            after_target = bool(react_target_ts > 0.0 and r_ts >= react_target_ts)
+            within_window = bool(age_secs <= live_guard_secs)
+            if is_direct:
+                # Directly reacting with a confirmation/signal emoji on the target message means
+                # the owner already responded (no time-window cutoff unless removed or --force-after-owner).
+                pass
+            else:
+                # Non-direct colleague message in the same topic or P2P chat:
+                # When target timestamp is known, require the reaction to occur at/after the target
+                # message so an earlier OK on message A never falsely blocks a newer question B.
+                if react_target_ts > 0.0:
+                    if not after_target:
+                        continue
+                elif not within_window:
+                    continue
+            if not is_direct and chat_type in (2, 3) and reply_in_thread:
+                # Same multi-turn guard as owner text messages: skip earlier reactions already followed by AI reply
+                if latest_ai_topic_ts > r_ts and (react_target_ts <= 0.0 or react_target_ts > r_ts):
+                    continue
+            matched_reason = (
+                "owner_reacted_to_target_msg" if is_direct else "owner_reacted_in_same_topic"
+            )
+            blocking.append(
+                {
+                    "id": 0,
+                    "msg_id": rmid,
+                    "create_time": r_ts,
+                    "time": format_ts(r_ts),
+                    "age_secs": age_secs,
+                    "reason": matched_reason,
+                    "snippet": f"[表情: {emoji_raw}]",
                 }
             )
 

@@ -859,6 +859,8 @@ class ReactionBackfillRunner:
         owner_dm_chats = sorted(
             {str(x).strip() for x in (dm_cfg.get("chat_ids") or []) if str(x).strip()}
         )
+        watch_chat_ids = sorted(decision_gate._collect_owner_reaction_monitored_chats(gate_cfg))
+        mention_names = _resolve_mention_names([], gate_cfg)
         interval = max(30.0, float(fb_cfg.get("interval_secs") or 90.0))
         max_backoff = max(interval, float(fb_cfg.get("error_backoff_max_secs") or 600.0))
 
@@ -872,6 +874,8 @@ class ReactionBackfillRunner:
                     ignore_chat_ids=ignore_ids,
                     bot_numeric_ids=sorted(bot_info["bot_numeric_ids"]),
                     owner_dm_chat_ids=owner_dm_chats,
+                    watch_chat_ids=watch_chat_ids,
+                    mention_names=mention_names,
                 )
             except Exception as e:
                 res = {"ok": False, "error": f"exception:{e}"}
@@ -1298,11 +1302,24 @@ def _serialize_reaction_event(r: Dict[str, Any], dec: Dict[str, Any], my_uid: st
     target_content = str(r.get("target_content") or "").replace("\n", " ").strip()
     target_preview = target_content[:200] + ("…" if len(target_content) > 200 else "")
     cat = str(dec.get("category") or "")
-    direction = "out" if (cat == "owner_reaction_approval" or (my_uid and op_id == str(my_uid))) else "in"
-    verb = "贴了表情" if action == "add" else "取消了表情"
-    content = (
-        f"[表情回复 {emoji}] {op_name} 对消息「{target_preview or r.get('msg_id', '')}」{verb} {emoji}"
+    direction = (
+        "out"
+        if (cat in ("owner_reaction_approval", "owner_colleague_reaction") or (my_uid and op_id == str(my_uid)))
+        else "in"
     )
+    verb = "贴了表情" if action == "add" else "取消了表情"
+    if cat == "owner_colleague_reaction":
+        t_sender = str(r.get("target_sender_name") or r.get("target_sender_id") or "同事").strip()
+        t_mid = str(r.get("msg_id") or "").strip()
+        preview_note = f"；原消息：「{target_preview}」" if target_preview else ""
+        content = (
+            f"[主人表情表态] {op_name} 对 {t_sender} 的消息(msg_id={t_mid}) "
+            f"贴了 {emoji} 表情（说明主人本人已通过表情回应，请结合上下文决策，勿重复向主人请示{preview_note}）"
+        )
+    else:
+        content = (
+            f"[表情回复 {emoji}] {op_name} 对消息「{target_preview or r.get('msg_id', '')}」{verb} {emoji}"
+        )
     gate_payload = {
         "layer": str(dec.get("layer") or "reaction_rule"),
         "category": cat,
@@ -1539,7 +1556,13 @@ def _maybe_dispatch_instant_ack(lane: Dict[str, Any], ev: Dict[str, Any]) -> boo
     gate = ev.get("gate") or {}
     gate_cat = str(gate.get("category") or "")
     is_owner_summon = gate_cat == "owner_ai_summon"
-    if gate_cat in ("owner_ai_topic_followup", "system_alert", "fyi_notice"):
+    if gate_cat in (
+        "owner_ai_topic_followup",
+        "owner_reaction_approval",
+        "owner_colleague_reaction",
+        "system_alert",
+        "fyi_notice",
+    ):
         return False
     if is_owner_summon:
         if not ack_cfg.get("include_owner_summon", False):

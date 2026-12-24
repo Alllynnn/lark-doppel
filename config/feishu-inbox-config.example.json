@@ -169,6 +169,8 @@
     ],
     "notify_on_remove": false,
     "owner_bot_dm_approvals_enabled": true,
+    "owner_colleague_reactions_enabled": true,
+    "owner_watch_chat_ids": [],
     "group_only_on_our_messages_or_active_topics": true,
     "max_event_age_secs": 3600,
     "fallback_poll": {

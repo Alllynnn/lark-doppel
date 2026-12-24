@@ -404,7 +404,15 @@ def _fetch_recent_chat_context(
                 merged[int(r["id"])] = _row_to_item(r, "chat")
 
         ordered = [merged[k] for k in sorted(merged.keys())]
-        return ordered[-lim:]
+        trimmed = ordered[-lim:]
+        mids = [str(it.get("msg_id") or "").strip() for it in trimmed if str(it.get("msg_id") or "").strip()]
+        reactions_map = larkx_watch.fetch_active_reactions_map(con, mids) if mids else {}
+        if reactions_map:
+            for it in trimmed:
+                reacts = reactions_map.get(str(it.get("msg_id") or "").strip())
+                if reacts:
+                    it["reactions"] = reacts
+        return trimmed
     except Exception:
         return []
     finally:
@@ -511,7 +519,13 @@ def check_event_live_chat_guard(
         or direction != "in"
         or event_kind == "bot_p2p_message"
         or str(ev.get("channel") or "") == "feishu_bot_p2p"
-        or category in ("owner_ai_summon", "owner_ai_topic_followup", "owner_reaction_approval", "system_alert")
+        or category in (
+            "owner_ai_summon",
+            "owner_ai_topic_followup",
+            "owner_reaction_approval",
+            "owner_colleague_reaction",
+            "system_alert",
+        )
         or chat_id in cmd_chats
     ):
         return {"blocked": False}
@@ -568,6 +582,7 @@ def check_event_live_chat_guard(
             m
             for m in owner_msgs
             if _is_owner_msg_after_event(m, ev_ts=ev_ts, ev_msg_id=msg_id, ev_db_id=ev_id)
+            or str(m.get("reason") or "") in ("owner_reacted_to_target_msg", "owner_reacted_in_same_topic")
         ]
         if not after_msgs:
             return {"blocked": False, "bypassed_for": f"{category}_owner_prior_only"}
@@ -2439,6 +2454,11 @@ def _format_bound_topic_dispatch_message(thread_id: str, evs: List[Dict[str, Any
     any_owner_summon = is_owner_dm_reply or is_owner_dm_short_confirm or any(
         (e.get("gate") or {}).get("category") in ("owner_ai_summon", "owner_ai_topic_followup") for e in evs
     )
+    any_owner_colleague_reaction = any(
+        str(e.get("event_kind") or "message") == "reaction"
+        and (e.get("gate") or {}).get("category") == "owner_colleague_reaction"
+        for e in evs
+    )
     any_media = any(bool(e.get("has_media")) for e in evs)
     any_instant_ack = any(bool(e.get("instant_ack_dispatched")) for e in evs)
     delegation_policy = str(bound_info.get("delegation_policy") or "").strip()
@@ -2487,20 +2507,41 @@ def _format_bound_topic_dispatch_message(thread_id: str, evs: List[Dict[str, Any
             f"- 建议回复身份：`{reply_identity}`（`feishu_reply.py` 默认 `--as auto` 会自动匹配）",
             f"- 先导确认状态：{ack_note}",
             f"- 包含主人指令/追问：`{'是（发送时请加 --force-after-owner）' if any_owner_summon else '否'}`",
-            "",
-            "【最新来信内容】",
         ]
+        if any_owner_colleague_reaction:
+            lines.append(
+                "- 包含主人表情表态：是（主人本人已通过表情回应同事消息，请结合上下文决策，勿重复向主人发请示卡片，也勿在群里越俎代庖）"
+            )
+        lines.extend(["", "【最新来信内容】"])
     else:
         lines = [
             "【飞书已绑定话题直投（绕过总控 · 双轨直连）】",
             f"- 群聊：{chat_name}（`chat_id={chat_id}`，`root_id={root_id}`）",
             f"- 建议回复身份：`{reply_identity}`（`feishu_reply.py` 默认 `--as auto` 会自动匹配）",
             f"- 包含主人指令/追问：`{'是（发送时请加 --force-after-owner）' if any_owner_summon else '否'}`",
-            "",
-            "【最新话题追问】",
         ]
+        if any_owner_colleague_reaction:
+            lines.append(
+                "- 包含主人表情表态：是（主人本人已通过表情回应同事消息，请结合上下文决策，勿重复向主人发请示卡片，也勿在群里越俎代庖）"
+            )
+        lines.extend(["", "【最新话题追问】"])
     for e in evs:
         kind = str(e.get("event_kind") or "message")
+        ecat = str((e.get("gate") or {}).get("category") or "")
+        if kind == "reaction" and ecat == "owner_colleague_reaction":
+            rmeta = e.get("reaction") if isinstance(e.get("reaction"), dict) else {}
+            op_name = str(rmeta.get("operator_name") or e.get("sender_name") or "主人").strip()
+            t_sender = str(rmeta.get("target_sender_name") or rmeta.get("target_sender_id") or "同事").strip()
+            t_mid = str(rmeta.get("target_msg_id") or e.get("msg_id") or "").strip()
+            emoji = str(rmeta.get("emoji_type") or "").strip()
+            t_preview = str(rmeta.get("target_content") or "").replace("\n", " ").strip()[:160]
+            preview_note = f"；原消息：「{t_preview}」" if t_preview else ""
+            lines.append(
+                f"- [reaction_id={e.get('reaction_id')} {e.get('time', '')}] "
+                f"[主人表情表态] {op_name} 对 {t_sender} 的消息(msg_id={t_mid}) 贴了 {emoji} 表情"
+                f"（说明主人本人已通过表情回应，请结合上下文决策，勿重复向主人请示{preview_note}）"
+            )
+            continue
         tag = f"reaction_id={e.get('reaction_id')}" if kind == "reaction" else f"id={e.get('id')} msg_id={e.get('msg_id')}"
         media_flag = " [HAS_MEDIA]" if e.get("has_media") else ""
         lines.append(f"- [{tag} {e.get('time', '')}] {e.get('sender_name', '')}{media_flag}：{e.get('content', '')}")
@@ -2513,7 +2554,9 @@ def _format_bound_topic_dispatch_message(thread_id: str, evs: List[Dict[str, Any
     if ctx:
         lines.extend(["", "【近期话题前文（recent_chat_context）】"])
         for c in ctx[-6:]:
-            lines.append(f"- [{c.get('time', '')}] {c.get('sender', '')}：{str(c.get('content') or '')[:200]}")
+            rtag = larkx_watch.format_reactions_tag(c.get("reactions"))
+            r_suffix = f" {rtag}" if rtag else ""
+            lines.append(f"- [{c.get('time', '')}] {c.get('sender', '')}：{str(c.get('content') or '')[:200]}{r_suffix}")
 
     force_flag = " --force-after-owner" if any_owner_summon else ""
     lines.extend(

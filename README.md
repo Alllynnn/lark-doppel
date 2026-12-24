@@ -156,15 +156,15 @@ flowchart TB
 ## 核心架构与六大护城河
 
 <details open>
-<summary><strong>1. 🛡️ 三道 <code>live_chat_guard</code> —— 真人开口零秒闭嘴</strong></summary>
+<summary><strong>1. 🛡️ 三道 <code>live_chat_guard</code> —— 真人开口或贴表情，零秒闭嘴</strong></summary>
 
-在 **守护进程入队 → 总控分诊 → `feishu_reply.py` 发前最后一毫秒** 共设三道拦截：只要检测到主人本人刚在同一私聊或同一话题发过消息，AI 立刻以退出码 `2` 静默退场，绝不在真人对话中间插嘴社死。
+在 **守护进程入队 → 总控分诊 → `feishu_reply.py` 发前最后一毫秒** 共设三道拦截：只要检测到主人本人刚在同一私聊或同一话题发过消息，或直接对同事消息贴了确认/表态表情（如 `OK`/`DONE`/`Get`），AI 立刻以退出码 `2` 静默退场（取消表情或话题后续新问题自动放行），绝不在真人对话中间插嘴社死。
 </details>
 
 <details>
 <summary><strong>2. 🧠 双层决策门控 + 严格 Fail-Open（<code>decision_gate.py</code>）</strong></summary>
 
-- **Layer 1（0ms 确定性规则）**：过滤系统通知、机器人回声、纯表情、话题内纯致谢；支持动态识别配置的机器人名唤醒词（无需 `@` 且带标点边界防误触）；核心专线支持 24h 离线未读补录与自动合并。
+- **Layer 1（0ms 确定性规则）**：过滤系统通知、机器人回声、纯表情、话题内纯致谢；支持动态识别配置的机器人名唤醒词（无需 `@` 且带标点边界防误触）；核心专线支持 24h 离线未读补录与自动合并；支持感知主人在监控专线/活跃话题/P2P 协作中对同事消息贴的表态表情（`owner_colleague_reaction`）并同步进前文上下文与零中转直投。
 - **Layer 2（可选 LLM / 多模态）**：支持任意 OpenAI 兼容接口以及图片/语音/视频/PDF 原生多模态判定，自动识别群内单向通告（`fyi_notice`）静默留库不打扰；并内置可选 `llm_confirm_gate` 区分同事贴 `OK`/`点赞` 是“确认推进”还是“礼貌已阅”。任何异常/超时/低置信度严格 Fail-Open 防漏单。
 </details>
 

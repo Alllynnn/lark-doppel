@@ -90,7 +90,10 @@ flowchart LR
   - 飞书「当前版本不支持查看此消息」降级占位 → 先自动补拉原文，失败仍 `WAKE` 防误杀
   - 纯表情 / 活跃话题内纯致谢（「谢谢」「收到」「OK」）→ `IGNORE`
   - 明确 `@BotName`、配置机器人名句首触发词（如 `AvatarBot，帮我查下`，带标点边界避免正文误触发）、`@主人 ai ...`、`ai ...`、AI/机器人活跃话题内追问 → `WAKE`
-  - 表情回复（`reaction_watch`）：主人对机器人卡片贴 `owner_approval_emojis`（`OK`/`DONE`/`THUMBSUP` 等）→ 快捷审批 0ms `WAKE`；同事对我方消息/活跃话题贴强异常/疑问信号表情（`QUESTION`/`CROSS`/`URGENT` 等）→ 0ms `WAKE`；同事贴确认类表情（`OK`/`DONE`/`THUMBSUP` 等）默认静默留库，开启可选 Layer-2 `reaction_watch.llm_confirm_gate` 后由快速决策模型结合原消息与上下文区分「确认推进下一步」（`WAKE`）与「礼貌已阅/致谢」（`IGNORE`）。
+  - 表情回复（`reaction_watch`）：
+    - 主人对机器人卡片贴 `owner_approval_emojis`（`OK`/`DONE`/`THUMBSUP` 等）→ 快捷审批 0ms `WAKE`；
+    - 主人在高信噪比范围（监控专线、活跃 AI 话题、`@主人` 群消息、或有 AI 协作的 P2P 私聊）对同事消息贴 `owner_colleague_emojis` 表态表情 → `owner_colleague_reaction` 0ms `WAKE`（免先导确认、免 `live_chat_guard` 误拦，提醒执行线程勿重复向主人请示），同时 `larkx_watch.py recent` 与 `recent_chat_context` 自动附带 `[表情: ...]` 活跃表情标签，轮询兜底采用双层候选预算（Tier 1 100% 保留我方/机器人/私密通道消息，Tier 2 覆盖监控群与 `@主人` 同事消息）；
+    - 同事对我方消息/活跃话题贴强异常/疑问信号表情（`QUESTION`/`CROSS`/`URGENT` 等）→ 0ms `WAKE`；同事贴确认类表情（`OK`/`DONE`/`THUMBSUP` 等）默认静默留库，开启可选 Layer-2 `reaction_watch.llm_confirm_gate` 后由快速决策模型结合原消息与上下文区分「确认推进下一步」（`WAKE`）与「礼貌已阅/致谢」（`IGNORE`）。
 - **Layer 2（可选 LLM / 多模态门控）**：
   - 支持任意 OpenAI 兼容 `/chat/completions` 接口（如 `gpt-4o-mini`、`gemini-2.5-flash` 等），或支持原生多模态图片/语音/视频/PDF 文档的 `/decisions` 端点，并区分需跟进工作请求与单向知会公告（`fyi_notice`）。
   - **严格 Fail-Open**：超时、网络异常、未配 Key、文件超限或低置信度 `IGNORE` 一律安全放行，宁可多唤醒一次，绝不漏掉工作求助。
@@ -98,9 +101,9 @@ flowchart LR
 ### 3. 三道 `live_chat_guard`（真人开口，AI 零秒闭嘴）
 
 自动化最怕「主人本人正在群里或私聊里打字沟通，AI 却在几秒后突然插嘴」。本框架在 3 个时间点做硬拦截：
-1. **入队拦截（`feishu_inbox_daemon.py`）**：准备入队唤醒前检查 `messages.db`，若主人刚在当前私聊/同话题发出人工消息，直接静默不唤醒。
+1. **入队拦截（`feishu_inbox_daemon.py`）**：准备入队唤醒前检查 `messages.db` 与 `message_reactions`，若主人刚在当前私聊/同话题发出人工消息，或已对该同事消息贴出确认/表态表情，直接静默不唤醒。
 2. **分诊拦截（`router_state.py pull`）**：每条事件附带 `owner_live_chat.blocked` 字段，总控看到 `true` 直接跳过不派发。
-3. **发前零秒拦截（`feishu_reply.py` / `larkx_watch.py send`）**：即使执行线程已经查了 2 分钟正准备发出回复，发送前最后一毫秒再次只读扫描 `messages.db`；若主人已人工介入，**直接返回退出码 `2` 静默中止发送**（绝不覆写或打断真人对话）。
+3. **发前零秒拦截（`feishu_reply.py` / `larkx_watch.py send`）**：即使执行线程已经查了 2 分钟正准备发出回复，发送前最后一毫秒再次只读扫描 `messages.db` 与活跃 `message_reactions`；若主人已人工介入或已对目标消息贴表态表情（不含机器人审批卡，且已撤回或更早话题表情不误拦新提问），**直接返回退出码 `2` 静默中止发送**（绝不覆写或打断真人对话）。
 
 > **如何区分 AI 自己发的消息与主人人工发的消息？**
 > 每次通过 `larkx_watch.py send` 发出的消息 `msg_id` 都会原子登记到 `ai_sent_msg_ids.txt`；同时识别机器人身份（`bot_identity`）与主人主动点名（`owner_ai_summon`），保证多轮 AI 话题不被误伤，真人接管立刻生效。

@@ -2111,6 +2111,7 @@ def _send_group_bot_reply(
             reply_to_msg_id=args.reply_to or resolved.get("quote"),
             bot_sender_ids=bot_info["bot_numeric_ids"],
             bot_sender_names=bot_info["bot_names"],
+            gate_cfg=cfg_data,
             only_block_after_message=lcg_policy["only_block_after_message"],
             after_ts=getattr(args, "after_ts", None),
         )
