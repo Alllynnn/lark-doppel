@@ -847,6 +847,46 @@ def _build_progress_banner(progress_stage: str, progress_steps_raw: str = "") ->
     return "<font color='grey'>进度：</font>" + " → ".join(parts)
 
 
+_ACTION_TYPE_SUFFIX_RE = re.compile(r"\|\s*(primary|default|danger)\s*$", re.IGNORECASE)
+_THOUSANDS_COMMA_RE = re.compile(r"(?<=\d),(?=\d{3}(?!\d))")
+_COMMA_TOKEN_PLACEHOLDER = "\x00COMMA\x00"
+_SEMI_TOKEN_PLACEHOLDER = "\x00SEMI\x00"
+
+
+def _split_top_level_preserving_delims(text: str, sep_chars: str) -> List[str]:
+    """Split `text` on `sep_chars` outside parentheses/brackets while preserving delimiters."""
+    tokens: List[str] = []
+    buf: List[str] = []
+    depth = 0
+    openers = "（([【"
+    closers = "）)]】"
+    for ch in text:
+        if ch in openers:
+            depth += 1
+            buf.append(ch)
+        elif ch in closers:
+            depth = max(0, depth - 1)
+            buf.append(ch)
+        elif depth == 0 and ch in sep_chars:
+            tokens.append("".join(buf))
+            tokens.append(ch)
+            buf = []
+        else:
+            buf.append(ch)
+    tokens.append("".join(buf))
+    return tokens
+
+
+def _is_structured_action_segment(seg: str) -> bool:
+    """Return True if segment terminates an explicit `label=action` or `label|type` button spec."""
+    s = seg.strip()
+    if not s:
+        return False
+    if "=" in s:
+        return True
+    return bool(_ACTION_TYPE_SUFFIX_RE.search(s))
+
+
 def _parse_card_actions(actions_raw: str) -> List[Dict[str, str]]:
     raw = str(actions_raw or "").strip()
     if not raw:
@@ -877,16 +917,78 @@ def _parse_card_actions(actions_raw: str) -> List[Dict[str, str]]:
             return out
         except Exception:
             return []
+
+    # Protect escaped separators and numeric thousands commas (e.g. "+1,000", "$12,345.67")
+    # so they never split a single button label into broken fragments.
+    protected = (
+        raw.replace("\\,", _COMMA_TOKEN_PLACEHOLDER)
+        .replace("\\;", _SEMI_TOKEN_PLACEHOLDER)
+    )
+    protected = _THOUSANDS_COMMA_RE.sub(_COMMA_TOKEN_PLACEHOLDER, protected)
+
+    # 1) Split on top-level semicolons first (unambiguous button separators outside brackets).
+    semi_tokens = _split_top_level_preserving_delims(protected, ";；")
+    semi_groups = [p.strip() for p in semi_tokens[0::2] if p.strip()]
+
+    segments: List[str] = []
+    for group in semi_groups:
+        tokens = _split_top_level_preserving_delims(group, ",，")
+        pieces = tokens[0::2]
+        delims = tokens[1::2]
+        pending_parts: List[str] = []
+        for idx, piece in enumerate(pieces):
+            trimmed = piece.strip()
+            has_more_structured = any(
+                _is_structured_action_segment(p) for p in pieces[idx + 1 :]
+            )
+            if _is_structured_action_segment(piece):
+                if pending_parts:
+                    combined = "".join(pending_parts) + piece
+                    pending_parts = []
+                else:
+                    combined = piece
+                combined_clean = (
+                    combined.replace(_COMMA_TOKEN_PLACEHOLDER, ",")
+                    .replace(_SEMI_TOKEN_PLACEHOLDER, ";")
+                    .strip()
+                )
+                if combined_clean:
+                    segments.append(combined_clean)
+            elif has_more_structured:
+                if pending_parts or trimmed:
+                    pending_parts.append(piece)
+                    if idx < len(delims):
+                        pending_parts.append(delims[idx])
+            else:
+                if pending_parts:
+                    flushed = (
+                        "".join(pending_parts)
+                        .replace(_COMMA_TOKEN_PLACEHOLDER, ",")
+                        .replace(_SEMI_TOKEN_PLACEHOLDER, ";")
+                        .strip(" ,，")
+                    )
+                    if flushed:
+                        segments.append(flushed)
+                    pending_parts = []
+                standalone = (
+                    piece.replace(_COMMA_TOKEN_PLACEHOLDER, ",")
+                    .replace(_SEMI_TOKEN_PLACEHOLDER, ";")
+                    .strip()
+                )
+                if standalone:
+                    segments.append(standalone)
+
     out = []
-    for seg in [s.strip() for s in re.split(r"[,，;；]+", raw) if s.strip()][:5]:
+    for seg in segments[:5]:
         btn_type = "default"
         if "|" in seg:
-            seg, maybe_type = seg.rsplit("|", 1)
+            left, maybe_type = seg.rsplit("|", 1)
             t = maybe_type.strip().lower()
             if t in ("primary", "default", "danger"):
+                seg = left
                 btn_type = t
         if "=" in seg:
-            label, act = seg.split("=", 1)
+            label, act = seg.rsplit("=", 1)
         else:
             label, act = seg, seg
         label = label.strip()
@@ -1224,10 +1326,19 @@ def _check_card_target(args: argparse.Namespace, cfg_data: Dict[str, Any], actio
         print("Error: interactive cards require a worker --source-thread.", file=sys.stderr)
         return False
     if args.execute:
-        ok, info, _ = router_state.t3_cli_thread_show(tid, t3_bin=router_state._resolve_t3_bin(cfg_data))
-        thread = info.get("thread") or {}
+        ok, info, err = router_state.t3_cli_thread_show(tid, t3_bin=router_state._resolve_t3_bin(cfg_data))
+        thread = info.get("thread") if isinstance(info, dict) and isinstance(info.get("thread"), dict) else {}
         if not ok or thread.get("archived") or thread.get("readOnly") or thread.get("threadId") != tid:
-            print("Error: cannot verify an active T3 worker for --source-thread. Card not sent.", file=sys.stderr)
+            detail = (
+                err
+                or ("archived" if thread.get("archived") else "")
+                or ("readOnly" if thread.get("readOnly") else "")
+                or "threadId mismatch"
+            )
+            print(
+                f"Error: cannot verify an active T3 worker for --source-thread ({detail}). Card not sent.",
+                file=sys.stderr,
+            )
             return False
     return True
 
@@ -1344,6 +1455,62 @@ def _build_digest_column_block(content: str) -> Dict[str, Any]:
     }
 
 
+def _build_collapsible_panel_element(
+    content_md: str,
+    title: str = "展开查看完整原始内容",
+    *,
+    expanded: bool = False,
+) -> Optional[Dict[str, Any]]:
+    """Build a Feishu Card JSON 2.0 native `collapsible_panel` element."""
+    panel_md = richtext_md.normalize_fenced_code_blocks(
+        str(content_md or "").strip(), _convert_card_mentions
+    ).strip()
+    if not panel_md:
+        return None
+    clean_panel_title = str(title or "展开查看完整原始内容").strip() or "展开查看完整原始内容"
+    return {
+        "tag": "collapsible_panel",
+        "expanded": bool(expanded),
+        "background_color": "grey",
+        "header": {
+            "title": {
+                "tag": "markdown",
+                "content": f"**{clean_panel_title}**",
+            },
+            "vertical_align": "center",
+            "padding": "4px 8px 4px 8px",
+            "icon": {
+                "tag": "standard_icon",
+                "token": "down-small-ccm_outlined",
+                "color": "grey",
+                "size": "16px 16px",
+            },
+            "icon_position": "right",
+            "icon_expanded_angle": -180,
+        },
+        "border": {
+            "color": "grey",
+            "corner_radius": "5px",
+        },
+        "vertical_spacing": "8px",
+        "padding": "8px 10px 8px 10px",
+        "elements": [
+            {
+                "tag": "markdown",
+                "content": panel_md,
+            }
+        ],
+    }
+
+
+def _read_collapsible_body(args: argparse.Namespace) -> str:
+    cfile = str(getattr(args, "collapsible_file", "") or "").strip()
+    if cfile:
+        return Path(cfile).expanduser().read_text(encoding="utf-8").strip()
+    ctext = str(getattr(args, "collapsible_text", "") or "").strip()
+    return ctext
+
+
 def _build_bot_card_json(
     text: str,
     title: Optional[str],
@@ -1361,11 +1528,19 @@ def _build_bot_card_json(
     target_chat_id: str = "",
     target_reply_to: str = "",
     target_identity: str = "",
+    collapsible_body: str = "",
+    collapsible_title: str = "展开查看完整原始内容",
+    collapsible_expanded: bool = False,
 ) -> str:
     card_md = richtext_md.normalize_fenced_code_blocks(text or "", _convert_card_mentions)
     clean_title = (title or "").strip()
     progress_md = _build_progress_banner(progress_stage, progress_steps)
     card_summary = _extract_card_brief_summary(text or "", clean_title)
+    collapsible_panel = _build_collapsible_panel_element(
+        collapsible_body,
+        collapsible_title,
+        expanded=collapsible_expanded,
+    )
     parsed_actions = _parse_card_actions(actions_raw)
     action_elements = _build_card_action_elements(
         parsed_actions,
@@ -1422,6 +1597,8 @@ def _build_bot_card_json(
                 }
             )
             digest_elements.append(_build_digest_column_block(body))
+        if collapsible_panel is not None:
+            digest_elements.append(collapsible_panel)
         if action_elements:
             digest_elements.extend(action_elements)
         if custom_opinion_form is not None:
@@ -1461,6 +1638,8 @@ def _build_bot_card_json(
             "content": card_md,
         }
     )
+    if collapsible_panel is not None:
+        elements.append(collapsible_panel)
     if action_elements:
         elements.append({"tag": "hr"})
         elements.extend(action_elements)
@@ -1630,12 +1809,19 @@ def _should_use_bot_card(
     *,
     is_group: bool = False,
     default_group_card: bool = True,
+    effective_actions: str = "",
 ) -> bool:
     if getattr(args, "card_style", "default") == "digest":
         return True
     if getattr(args, "decision_id", None) or getattr(args, "decision_options", None):
         return True
-    if str(getattr(args, "progress_stage", "") or "").strip() or str(getattr(args, "actions", "") or "").strip():
+    if (
+        str(getattr(args, "progress_stage", "") or "").strip()
+        or str(getattr(args, "actions", "") or "").strip()
+        or str(effective_actions or "").strip()
+        or str(getattr(args, "collapsible_text", "") or "").strip()
+        or str(getattr(args, "collapsible_file", "") or "").strip()
+    ):
         return True
     if args.format == "plain":
         return False
@@ -1678,6 +1864,8 @@ def _patch_bot_card(
         target_chat_id=str(getattr(args, "target_chat_id", "") or ""),
         target_reply_to=str(getattr(args, "target_reply_to", "") or ""),
         target_identity=str(getattr(args, "target_identity", "") or ""),
+        collapsible_body=_read_collapsible_body(args),
+        collapsible_title=str(getattr(args, "collapsible_title", "") or "展开查看完整原始内容"),
     )
     req_body = json.dumps({"content": card_json}, ensure_ascii=False)
     lark_cli = _find_lark_cli()
@@ -1812,7 +2000,9 @@ def _send_owner_bot_dm(
     auto_actions_applied = bool(auto_actions and not explicit_actions)
     if not _check_card_target(args, cfg_data, effective_actions):
         return 1
-    use_card = _should_use_bot_card(text, title, args, is_group=False) or bool(effective_actions)
+    use_card = _should_use_bot_card(
+        text, title, args, is_group=False, effective_actions=effective_actions
+    )
     lark_cli = _find_lark_cli()
 
     has_explicit_reply_target = bool(
@@ -2159,6 +2349,8 @@ def _send_owner_bot_dm(
             target_chat_id=str(getattr(args, "target_chat_id", "") or ""),
             target_reply_to=str(getattr(args, "target_reply_to", "") or ""),
             target_identity=str(getattr(args, "target_identity", "") or ""),
+            collapsible_body=_read_collapsible_body(args),
+            collapsible_title=str(getattr(args, "collapsible_title", "") or "展开查看完整原始内容"),
         )
         fmt_name = "bot_card"
         cmd = [*base_cmd, "--msg-type", "interactive", "--content", "-", "--format", "json"]
@@ -2351,7 +2543,7 @@ def _send_owner_bot_dm(
                 log_rec["card_brief"] = brief
             full_body = (text or "").strip()
             if full_body:
-                log_rec["card_body"] = full_body[:16000]
+                log_rec["card_body"] = full_body[:20000]
             if auto_actions_applied:
                 log_rec["auto_actions"] = True
                 log_rec["auto_actions_reason"] = auto_actions_reason
@@ -2823,6 +3015,8 @@ def _send_group_bot_reply(
             progress_steps=getattr(args, "progress_steps", "") or "",
             actions_raw=getattr(args, "actions", "") or "",
             chat_id=str(getattr(args, "chat_id", "") or ""),
+            collapsible_body=_read_collapsible_body(args),
+            collapsible_title=str(getattr(args, "collapsible_title", "") or "展开查看完整原始内容"),
         )
         fmt_name = "bot_card"
         cmd = [*base_cmd, "--msg-type", "interactive", "--content", "-", "--format", "json"]
@@ -2933,28 +3127,36 @@ def _send_group_bot_reply(
         pmo_cfg = cfg_data.get("pmo_collaboration") or {}
         log_path = Path(str(pmo_cfg.get("dispatch_log_file") or DEFAULT_DISPATCH_LOG)).expanduser()
         summary = (args.summary or args.title or text.replace("\n", " "))[:120]
-        _append_dispatch_log(
-            log_path,
-            {
-                "ts": datetime.now().isoformat(timespec="seconds"),
-                "action": args.kind,
-                "identity": "bot",
-                "bot_name": bot_target["bot_name"],
-                "bot_reason": bot_target["reason"],
-                "chat_id": str(args.chat_id),
-                "oc_chat_id": oc_chat_id,
-                "chat_name": resolved.get("chat_name") or "",
-                "reply_to": str(args.reply_to or args.quote or ""),
-                "om_reply_to": om_id,
-                "root_id": str(resolved.get("root") or ""),
-                "sent_msg_id": sent_msg_id,
-                "mode": mode_name,
-                "format": fmt_name,
-                "source_thread": args.source_thread,
-                "summary": summary,
-                **({"human_confirmed": True} if getattr(args, "confirmed", False) else {}),
-            },
-        )
+        group_log_rec: Dict[str, Any] = {
+            "ts": datetime.now().isoformat(timespec="seconds"),
+            "action": args.kind,
+            "identity": "bot",
+            "bot_name": bot_target["bot_name"],
+            "bot_reason": bot_target["reason"],
+            "chat_id": str(args.chat_id),
+            "oc_chat_id": oc_chat_id,
+            "chat_name": resolved.get("chat_name") or "",
+            "reply_to": str(args.reply_to or args.quote or ""),
+            "om_reply_to": om_id,
+            "root_id": str(resolved.get("root") or ""),
+            "sent_msg_id": sent_msg_id,
+            "mode": mode_name,
+            "format": fmt_name,
+            "source_thread": args.source_thread,
+            "summary": summary,
+            **({"human_confirmed": True} if getattr(args, "confirmed", False) else {}),
+        }
+        if str(getattr(args, "actions", "") or "").strip() or _has_decision(args):
+            group_log_rec["has_actions"] = True
+            if title and title.strip():
+                group_log_rec["card_title"] = title.strip()[:100]
+            brief = _extract_card_brief_summary(text, title, max_chars=360)
+            if brief:
+                group_log_rec["card_brief"] = brief
+            full_body = (text or "").strip()
+            if full_body:
+                group_log_rec["card_body"] = full_body[:20000]
+        _append_dispatch_log(log_path, group_log_rec)
     return 0
 
 
@@ -3288,6 +3490,9 @@ def main() -> int:
     parser.add_argument("--update-message-id", default="", help="In-place patch an existing bot interactive card message_id (om_*)")
     parser.add_argument("--card-style", choices=["default", "digest"], default="default", help="Bot card layout style: default (colored header) or digest (headerless grouped grey panels)")
     parser.add_argument("--card-footer", default="", help="Optional grey footer note for bot cards")
+    parser.add_argument("--collapsible-title", default="展开查看完整原始内容", help="Optional header title for a Feishu Card JSON 2.0 collapsible_panel")
+    parser.add_argument("--collapsible-text", default="", help="Optional markdown content tucked inside a collapsed Feishu Card JSON 2.0 collapsible_panel")
+    parser.add_argument("--collapsible-file", default="", help="Optional UTF-8 file path whose markdown content is tucked inside a collapsed collapsible_panel")
     parser.add_argument("--format", choices=["auto", "rich", "plain"], default="auto")
     parser.add_argument("--text", default=None, help="Inline reply text")
     parser.add_argument("--text-file", default=None, help="Path to UTF-8 file containing reply text")

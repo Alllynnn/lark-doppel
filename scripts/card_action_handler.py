@@ -11,8 +11,10 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import inspect
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -175,6 +177,9 @@ def _default_update_card(
     message_id: str,
     status_text: str,
     title: str = "审批操作已确认",
+    *,
+    collapsible_body: str = "",
+    collapsible_title: str = "展开查看完整原始内容",
 ) -> Tuple[bool, str]:
     lark_cli = feishu_reply._find_lark_cli()
     clean_title = str(title or "").strip()
@@ -191,6 +196,9 @@ def _default_update_card(
         title,
         progress_stage=progress_stage,
         progress_steps=progress_steps,
+        collapsible_body=collapsible_body,
+        collapsible_title=collapsible_title or "展开查看完整原始内容",
+        collapsible_expanded=False,
     )
     last_err = ""
     if token:
@@ -257,7 +265,13 @@ def _truncate_utf8_markdown(text: str, max_bytes: int = 22000) -> str:
     return cut.rstrip() + suffix
 
 
-def _lookup_dispatch_card_record(message_id: str, cfg: Dict[str, Any]) -> Tuple[str, str, str]:
+def _lookup_dispatch_card_record(
+    message_id: str,
+    cfg: Dict[str, Any],
+    *,
+    chunk_size: int = 1048576,
+    max_scan_bytes: int = 16 * 1048576,
+) -> Tuple[str, str, str]:
     """Look up original card `(title, brief, full_body)` from dispatch log by `sent_msg_id`."""
     mid = str(message_id or "").strip()
     if not mid:
@@ -266,32 +280,43 @@ def _lookup_dispatch_card_record(message_id: str, cfg: Dict[str, Any]) -> Tuple[
     log_path = Path(str(pmo_cfg.get("dispatch_log_file") or router_state.DISPATCH_LOG_FILE)).expanduser()
     if not log_path.is_file():
         return "", "", ""
+    mid_bytes = mid.encode("utf-8")
     try:
         size = log_path.stat().st_size
+        pos = size
+        scanned = 0
+        carry = b""
         with open(log_path, "rb") as f:
-            if size > 1048576:
-                f.seek(size - 1048576)
-                f.readline()
-            chunk = f.read().decode("utf-8", errors="ignore")
-        for line in reversed(chunk.splitlines()):
-            s = line.strip()
-            if not s or mid not in s:
-                continue
-            try:
-                rec = json.loads(s)
-            except Exception:
-                continue
-            if not isinstance(rec, dict) or str(rec.get("sent_msg_id") or "").strip() != mid:
-                continue
-            if str(rec.get("mode") or "").strip() == "bot_card_patch":
-                continue
-            ct = str(rec.get("card_title") or "").strip()
-            cb = str(rec.get("card_brief") or "").strip()
-            cbody = str(rec.get("card_body") or "").strip()
-            summary = str(rec.get("summary") or "").strip()
-            if not ct and summary:
-                ct = summary
-            return ct, cb, cbody
+            while pos > 0 and scanned < max_scan_bytes:
+                read_len = min(chunk_size, pos, max_scan_bytes - scanned)
+                pos -= read_len
+                scanned += read_len
+                f.seek(pos)
+                block = f.read(read_len) + carry
+                lines = block.splitlines()
+                if pos > 0 and lines:
+                    carry = lines[0]
+                    lines = lines[1:]
+                else:
+                    carry = b""
+                for raw_line in reversed(lines):
+                    if not raw_line or mid_bytes not in raw_line:
+                        continue
+                    try:
+                        rec = json.loads(raw_line.decode("utf-8", errors="ignore"))
+                    except Exception:
+                        continue
+                    if not isinstance(rec, dict) or str(rec.get("sent_msg_id") or "").strip() != mid:
+                        continue
+                    if str(rec.get("mode") or "").strip() == "bot_card_patch":
+                        continue
+                    ct = str(rec.get("card_title") or "").strip()
+                    cb = str(rec.get("card_brief") or "").strip()
+                    cbody = str(rec.get("card_body") or "").strip()
+                    summary = str(rec.get("summary") or "").strip()
+                    if not ct and summary:
+                        ct = summary
+                    return ct, cb, cbody
     except Exception:
         return "", "", ""
     return "", "", ""
@@ -384,7 +409,145 @@ def _classify_card_action(action_code: str, label: str, custom_opinion: str = ""
     return "approve"
 
 
-def _build_confirmed_card_content(
+_FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
+_HEADING_RE = re.compile(r"^#{1,6}\s+")
+_HR_RE = re.compile(r"^[-_*]{3,}$")
+_TABLE_SEP_RE = re.compile(r"^\s*\|?[\s:-]+\|[\s|:-]*$")
+
+
+def _cut_single_long_line(line: str, target_chars: int) -> str:
+    """Cut an unbroken long line neatly near `target_chars`, preferring punctuation boundaries."""
+    if len(line) <= target_chars:
+        return line
+    min_cut = max(40, int(target_chars * 0.6))
+    max_cut = min(len(line) - 1, target_chars + 40)
+    best_idx = -1
+    for punct in ("。", "！", "？", "；", ". ", "，", ", ", " "):
+        idx = line.rfind(punct, min_cut, max_cut)
+        if idx > best_idx:
+            best_idx = idx + (len(punct.rstrip()) if punct.strip() else 0)
+    cut_at = best_idx if best_idx >= min_cut else target_chars
+    return line[:cut_at].rstrip() + "…"
+
+
+def _extract_half_preview_markdown(
+    full_body: str,
+    card_title: str = "",
+) -> Tuple[str, bool]:
+    """Extract a clean ~half preview of markdown body for decided cards.
+
+    Returns `(preview_markdown, is_folded)`:
+    - Short bodies (<=260 chars and <=5 non-empty lines) are returned in full with `is_folded=False`.
+    - Longer bodies keep ~45-50% (bounded to 180..650 chars) at clean markdown/line boundaries
+      (never leaving unclosed code fences, lonely trailing headings, or broken table headers),
+      returning `is_folded=True` so the caller wraps the full verbatim body in a Feishu
+      Card JSON 2.0 `collapsible_panel`.
+    """
+    raw = str(full_body or "").strip()
+    if not raw:
+        return "", False
+
+    lines = raw.splitlines()
+    non_empty_count = sum(1 for ln in lines if ln.strip())
+    total_chars = len(raw)
+
+    if total_chars <= 260 and non_empty_count <= 5:
+        return raw, False
+
+    target_chars = min(max(int(total_chars * 0.45), 180), 650)
+    target_lines = max(3, min(14, (non_empty_count + 1) // 2))
+
+    kept: list[str] = []
+    kept_chars = 0
+    kept_non_empty = 0
+    in_fence = False
+    fence_delim = ""
+    fence_body_lines = 0
+
+    for idx, line in enumerate(lines):
+        stripped = line.strip()
+        fence_match = _FENCE_RE.match(line)
+        if fence_match:
+            token = fence_match.group(1)
+            if not in_fence:
+                if kept_non_empty >= 2 and kept_chars >= int(target_chars * 0.55):
+                    break
+                in_fence = True
+                fence_delim = token[0] * len(token)
+                fence_body_lines = 0
+                kept.append(line)
+                kept_chars += len(line) + 1
+                continue
+            if stripped.startswith(fence_delim):
+                kept.append(line)
+                kept_chars += len(line) + 1
+                in_fence = False
+                fence_delim = ""
+                if kept_chars >= target_chars or kept_non_empty >= target_lines:
+                    break
+                continue
+
+        if in_fence:
+            kept.append(line)
+            kept_chars += len(line) + 1
+            fence_body_lines += 1
+            if kept_chars >= target_chars + 160 or fence_body_lines >= 8:
+                kept.append("...")
+                kept.append(fence_delim)
+                in_fence = False
+                fence_delim = ""
+                break
+            continue
+
+        remaining_budget = max(80, target_chars - kept_chars)
+        if len(line) > remaining_budget + 80 and not stripped.startswith("|"):
+            kept.append(_cut_single_long_line(line, remaining_budget))
+            break
+
+        kept.append(line)
+        kept_chars += len(line) + 1
+        if stripped:
+            kept_non_empty += 1
+
+        if kept_chars >= target_chars or kept_non_empty >= target_lines:
+            next_stripped = lines[idx + 1].strip() if idx + 1 < len(lines) else ""
+            if (
+                _HEADING_RE.match(stripped)
+                or _HR_RE.fullmatch(stripped)
+                or _TABLE_SEP_RE.match(stripped)
+                or (_TABLE_SEP_RE.match(next_stripped) and "|" in stripped)
+            ):
+                continue
+            break
+
+    if in_fence:
+        if fence_body_lines == 0 and kept:
+            kept.pop()
+        else:
+            kept.append(fence_delim or "```")
+
+    while len(kept) > 1:
+        tail = kept[-1].strip()
+        if not tail or _HR_RE.fullmatch(tail) or _HEADING_RE.match(tail):
+            kept.pop()
+            continue
+        if _TABLE_SEP_RE.match(tail):
+            kept.pop()
+            if len(kept) > 1 and "|" in kept[-1]:
+                kept.pop()
+            continue
+        break
+
+    preview = "\n".join(kept).strip()
+    if not preview:
+        preview = _cut_single_long_line(raw, target_chars)
+
+    if len(preview) >= int(total_chars * 0.85) or (total_chars - len(preview)) < 60:
+        return raw, False
+    return preview, True
+
+
+def _build_confirmed_card_spec(
     *,
     card_title: str,
     card_summary: str,
@@ -394,8 +557,12 @@ def _build_confirmed_card_content(
     now_str: str,
     custom_opinion: str = "",
     card_body: str = "",
-) -> Tuple[str, str]:
-    """Compose post-click card `(title, markdown_body)` retaining full original content when available."""
+) -> Dict[str, str]:
+    """Compose post-click card `(title, body, collapsible_body, collapsible_title)`.
+
+    Shows the decision record + concise ~half preview at the top, and puts the complete original
+    markdown inside a Feishu Card JSON 2.0 `collapsible_panel` (collapsed by default) when folded.
+    """
     clean_title = str(card_title or "").strip()
     clean_summary = str(card_summary or "").strip()
     clean_body = str(card_body or "").strip()
@@ -430,24 +597,99 @@ def _build_confirmed_card_content(
     else:
         updated_title = status_verb if is_custom else f"{status_verb} · {clean_label}"
 
-    parts: list[str] = []
+    decision_parts: list[str] = []
+    if clean_opinion:
+        decision_parts.append(f"**主人意见**：{clean_opinion}")
+        decision_parts.append(f"**审批记录**：主人已于 `{now_str}` 提交上述其他意见，{action_tail}")
+    else:
+        decision_parts.append(f"**审批记录**：主人已于 `{now_str}` 点击 **「{clean_label}」**，{action_tail}")
+
+    preview_parts: list[str] = []
+    collapsible_body = ""
+    collapsible_title = ""
+
     if clean_body:
-        parts.append(_truncate_utf8_markdown(clean_body))
+        preview_md, is_folded = _extract_half_preview_markdown(clean_body, clean_title)
+        preview_parts.append(_truncate_utf8_markdown(preview_md, max_bytes=4500))
+        if is_folded:
+            collapsible_body = _truncate_utf8_markdown(clean_body, max_bytes=18000)
+            collapsible_title = f"展开查看完整原始内容（共 {len(clean_body):,} 字）"
     else:
         if clean_title:
-            parts.append(f"**原请示事项**：{clean_title}")
+            preview_parts.append(f"**原请示事项**：{clean_title}")
         if clean_summary and clean_summary != clean_title:
-            parts.append(f"**原内容简要**：\n{clean_summary}")
+            preview_parts.append(f"**原内容简要**：\n{clean_summary}")
         elif not clean_title and clean_prompt and clean_prompt != clean_label and not is_custom:
-            parts.append(f"**决策内容**：{clean_prompt}")
-    if parts:
-        parts.append("---")
-    if clean_opinion:
-        parts.append(f"**主人意见**：{clean_opinion}")
-        parts.append(f"**审批记录**：主人已于 `{now_str}` 提交上述其他意见，{action_tail}")
-    else:
-        parts.append(f"**审批记录**：主人已于 `{now_str}` 点击 **「{clean_label}」**，{action_tail}")
-    return updated_title, "\n\n".join(parts)
+            preview_parts.append(f"**决策内容**：{clean_prompt}")
+
+    body_parts = list(decision_parts)
+    if preview_parts:
+        body_parts.append("---")
+        body_parts.extend(preview_parts)
+
+    return {
+        "title": updated_title,
+        "body": "\n\n".join(body_parts),
+        "collapsible_body": collapsible_body,
+        "collapsible_title": collapsible_title,
+    }
+
+
+def _build_confirmed_card_content(
+    *,
+    card_title: str,
+    card_summary: str,
+    label: str,
+    action_code: str,
+    prompt_text: str,
+    now_str: str,
+    custom_opinion: str = "",
+    card_body: str = "",
+) -> Tuple[str, str]:
+    """Backward-compatible wrapper returning `(updated_title, updated_top_markdown)`."""
+    spec = _build_confirmed_card_spec(
+        card_title=card_title,
+        card_summary=card_summary,
+        label=label,
+        action_code=action_code,
+        prompt_text=prompt_text,
+        now_str=now_str,
+        custom_opinion=custom_opinion,
+        card_body=card_body,
+    )
+    return spec["title"], spec["body"]
+
+
+def _invoke_update_card_fn(
+    upd_fn: Callable[..., Tuple[bool, str]],
+    token: str,
+    message_id: str,
+    updated_body: str,
+    updated_title: str,
+    *,
+    collapsible_body: str = "",
+    collapsible_title: str = "",
+) -> Tuple[bool, str]:
+    """Call `upd_fn`, passing collapsible kwargs when supported (preserving 4-arg mock compat)."""
+    try:
+        sig = inspect.signature(upd_fn)
+        params = sig.parameters
+        supports_collapsible = (
+            "collapsible_body" in params
+            or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        )
+    except Exception:
+        supports_collapsible = False
+    if supports_collapsible:
+        return upd_fn(
+            token,
+            message_id,
+            updated_body,
+            updated_title,
+            collapsible_body=collapsible_body,
+            collapsible_title=collapsible_title,
+        )
+    return upd_fn(token, message_id, updated_body, updated_title)
 
 
 def handle_card_action_event(
@@ -774,7 +1016,7 @@ def handle_card_action_event(
         log_title, log_brief, log_body = _lookup_dispatch_card_record(message_id, cfg)
         orig_title = val_title or log_title
         orig_summary = log_brief or val_summary
-        updated_title, updated_body = _build_confirmed_card_content(
+        card_spec = _build_confirmed_card_spec(
             card_title=orig_title,
             card_summary=orig_summary,
             card_body=log_body,
@@ -786,11 +1028,14 @@ def handle_card_action_event(
         )
 
         upd_fn = update_card_fn or _default_update_card
-        upd_ok, upd_note = upd_fn(
+        upd_ok, upd_note = _invoke_update_card_fn(
+            upd_fn,
             token,
             message_id,
-            updated_body,
-            updated_title,
+            card_spec["body"],
+            card_spec["title"],
+            collapsible_body=card_spec["collapsible_body"],
+            collapsible_title=card_spec["collapsible_title"],
         )
 
     out_res: Dict[str, Any] = {
@@ -806,6 +1051,8 @@ def handle_card_action_event(
     }
     if wb_item_id:
         out_res["wb_item_id"] = wb_item_id
+    else:
+        out_res["collapsible_panel"] = bool(card_spec["collapsible_body"])
     if custom_opinion:
         out_res["custom_opinion"] = custom_opinion
     if choice:

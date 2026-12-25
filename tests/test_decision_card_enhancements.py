@@ -219,6 +219,19 @@ class TestDecisionCardEnhancements(unittest.TestCase):
                 "pmo_collaboration": {"dispatch_log_file": str(log_path)},
             }
             updated = []
+
+            def _capture_with_collapsible(
+                tok: str,
+                mid: str,
+                body: str,
+                title: str,
+                *,
+                collapsible_body: str = "",
+                collapsible_title: str = "",
+            ):
+                updated.append((title, body, collapsible_body, collapsible_title))
+                return True, "ok"
+
             res = card_action_handler.handle_card_action_event(
                 {
                     "event_id": "ev-full-body-1",
@@ -237,14 +250,19 @@ class TestDecisionCardEnhancements(unittest.TestCase):
                 },
                 cfg,
                 send_fn=lambda tid, msg: (True, {"runId": "r-full"}, ""),
-                update_card_fn=lambda tok, mid, body, title: (updated.append((title, body)) or (True, "ok")),
+                update_card_fn=_capture_with_collapsible,
             )
             self.assertTrue(res["ok"])
+            self.assertTrue(res["collapsible_panel"])
             self.assertEqual(len(updated), 1)
-            self.assertIn(long_body, updated[0][1])
-            self.assertIn("FULL_CONTENT_TAIL_OK", updated[0][1])
-            self.assertNotIn("**原内容简要**：", updated[0][1])
-            self.assertIn("**审批记录**：", updated[0][1])
+            upd_title, upd_body, coll_body, coll_title = updated[0]
+            self.assertTrue(upd_body.startswith("**审批记录**："))
+            self.assertIn("完整保留原文测试", upd_body)
+            self.assertNotIn("FULL_CONTENT_TAIL_OK", upd_body)
+            self.assertNotIn("**原内容简要**：", upd_body)
+            self.assertIn(long_body, coll_body)
+            self.assertIn("FULL_CONTENT_TAIL_OK", coll_body)
+            self.assertIn("展开查看完整原始内容", coll_title)
 
         huge = ("超长卡片正文内容用于验证字节上限裁剪逻辑。\n") * 600
         trimmed = card_action_handler._truncate_utf8_markdown(huge, max_bytes=22000)
@@ -473,6 +491,229 @@ class TestDecisionCardEnhancements(unittest.TestCase):
         self.assertEqual((seen_kwargs[0].get("env") or {}).get("PYTHONUTF8"), "1")
         self.assertEqual(sleeps, [1.5, 3.0])
         self.assertTrue(any("reconnecting in 1.5s" in line for line in logs))
+
+    def test_decided_card_collapsible_panel_schema_and_markdown_safety(self) -> None:
+        import subprocess
+
+        long_md = "\n".join(
+            [
+                "### 背景与排查结论",
+                "- 核心问题 A：旧版已决策卡片把正文硬截成 220 字且无法展开。",
+                "- 核心问题 B：新版直接塞入 1,800 字全文导致消息流过长。",
+                "- 改造目标：顶部保留决策结论 + 一半简要内容，下方折叠面板默认收起、点开看全文。",
+                "",
+                "```python",
+                "def check_schema():",
+                "    return {'schema': '2.0', 'tag': 'collapsible_panel', 'expanded': False}",
+                "```",
+                "",
+                "### 风险与回滚",
+                "- 风险可控：仅影响点击决策按钮后的原地刷新卡片。",
+                "- 完整尾段标记：TAIL_EXPAND_VERIFIED_2026",
+            ]
+        )
+        spec = card_action_handler._build_confirmed_card_spec(
+            card_title="决策卡片折叠展开改造请示",
+            card_summary="简要",
+            card_body=long_md,
+            label="同意执行",
+            action_code="approve",
+            prompt_text="同意执行",
+            now_str="2026-12-25 22:40:00",
+        )
+        self.assertTrue(spec["collapsible_body"])
+        self.assertIn("TAIL_EXPAND_VERIFIED_2026", spec["collapsible_body"])
+        self.assertNotIn("TAIL_EXPAND_VERIFIED_2026", spec["body"])
+        self.assertEqual(spec["body"].count("```") % 2, 0)
+
+        captured_req: list[dict] = []
+
+        def _fake_update_run(cmd, input="", **kwargs):
+            captured_req.append(json.loads(input))
+            return subprocess.CompletedProcess(cmd, 0, stdout='{"code": 0, "msg": "ok"}', stderr="")
+
+        with (
+            mock.patch.object(feishu_reply, "_find_lark_cli", return_value="/usr/local/bin/lark-cli"),
+            mock.patch.object(card_action_handler.subprocess, "run", side_effect=_fake_update_run),
+        ):
+            ok, via = card_action_handler._default_update_card(
+                "tok_panel_1",
+                "om_panel_1",
+                spec["body"],
+                spec["title"],
+                collapsible_body=spec["collapsible_body"],
+                collapsible_title=spec["collapsible_title"],
+            )
+        self.assertTrue(ok)
+        self.assertEqual(via, "card_update_token")
+        card = captured_req[0]["card"]
+        self.assertEqual(card["schema"], "2.0")
+        panels = [e for e in card["body"]["elements"] if e.get("tag") == "collapsible_panel"]
+        self.assertEqual(len(panels), 1)
+        panel = panels[0]
+        self.assertIs(panel["expanded"], False)
+        self.assertEqual(panel["header"]["title"]["tag"], "markdown")
+        self.assertIn("展开查看完整原始内容", panel["header"]["title"]["content"])
+        self.assertEqual(panel["header"]["icon"]["tag"], "standard_icon")
+        self.assertEqual(panel["header"]["icon_position"], "right")
+        self.assertEqual(panel["header"]["icon_expanded_angle"], -180)
+        self.assertEqual(panel["border"]["color"], "grey")
+        self.assertEqual(panel["elements"][0]["tag"], "markdown")
+        self.assertIn("TAIL_EXPAND_VERIFIED_2026", panel["elements"][0]["content"])
+
+        # Short card_body stays unfolded (no redundant collapsible_panel)
+        short_spec = card_action_handler._build_confirmed_card_spec(
+            card_title="短请示",
+            card_summary="",
+            card_body="已完成核查，申请立即重启服务。",
+            label="同意执行",
+            action_code="approve",
+            prompt_text="同意执行",
+            now_str="2026-12-25 22:41:00",
+        )
+        self.assertEqual(short_spec["collapsible_body"], "")
+        self.assertIn("已完成核查，申请立即重启服务。", short_spec["body"])
+        short_card = json.loads(
+            feishu_reply._build_bot_card_json(
+                short_spec["body"],
+                short_spec["title"],
+                collapsible_body=short_spec["collapsible_body"],
+            )
+        )
+        self.assertEqual([e for e in short_card["body"]["elements"] if e.get("tag") == "collapsible_panel"], [])
+
+        # Markdown edge cases: fenced code block & unbroken single long line
+        fenced_md = "\n".join(
+            [
+                "```bash",
+                *[f"echo line-{i} " + "x" * 35 for i in range(12)],
+                "```",
+                "末尾总结说明：FENCE_TAIL_OK",
+            ]
+        )
+        prev_fenced, folded_fenced = card_action_handler._extract_half_preview_markdown(fenced_md)
+        self.assertTrue(folded_fenced)
+        self.assertEqual(prev_fenced.count("```") % 2, 0)
+
+        single_long = "这是一段没有换行的超长请示说明。" * 30
+        prev_single, folded_single = card_action_handler._extract_half_preview_markdown(single_long)
+        self.assertTrue(folded_single)
+        self.assertTrue(prev_single.endswith("…"))
+        self.assertLess(len(prev_single), len(single_long) * 0.7)
+
+        # Oversized 26KB card stays safely under Feishu 30KB interactive card JSON limit
+        huge_md = "\n".join([f"- 第 {i} 条核查记录：详细说明内容用于压测飞书卡片体积限制。" for i in range(450)])
+        huge_spec = card_action_handler._build_confirmed_card_spec(
+            card_title="超长请示压测",
+            card_summary="",
+            card_body=huge_md,
+            label="同意执行",
+            action_code="approve",
+            prompt_text="同意执行",
+            now_str="2026-12-25 22:42:00",
+        )
+        huge_card_json = feishu_reply._build_bot_card_json(
+            huge_spec["body"],
+            huge_spec["title"],
+            progress_stage="已确认",
+            progress_steps="待确认,已确认,执行中",
+            collapsible_body=huge_spec["collapsible_body"],
+            collapsible_title=huge_spec["collapsible_title"],
+            collapsible_expanded=False,
+        )
+        self.assertLess(len(huge_card_json.encode("utf-8")), 28000)
+        parsed_huge = json.loads(huge_card_json)
+        self.assertEqual(len([e for e in parsed_huge["body"]["elements"] if e.get("tag") == "collapsible_panel"]), 1)
+
+        # Multi-chunk backward scan finds dispatch log records older than 1 chunk
+        with tempfile.TemporaryDirectory() as td:
+            big_log = Path(td) / "dispatch.jsonl"
+            target_rec = json.dumps(
+                {
+                    "sent_msg_id": "om_older_than_1mb",
+                    "card_title": "历史请示卡片",
+                    "card_brief": "历史摘要",
+                    "card_body": "这是更早之前的完整请示正文内容。",
+                },
+                ensure_ascii=False,
+            )
+            filler = json.dumps({"sent_msg_id": "om_pad", "summary": "x" * 200}, ensure_ascii=False)
+            big_log.write_text(target_rec + "\n" + (filler + "\n") * 80, encoding="utf-8")
+            ct, cb, cbody = card_action_handler._lookup_dispatch_card_record(
+                "om_older_than_1mb",
+                {"pmo_collaboration": {"dispatch_log_file": str(big_log)}},
+                chunk_size=1024,
+                max_scan_bytes=1024 * 64,
+            )
+            self.assertEqual(ct, "历史请示卡片")
+            self.assertEqual(cb, "历史摘要")
+            self.assertEqual(cbody, "这是更早之前的完整请示正文内容。")
+
+        # Digest card style also supports collapsible_panel cleanly
+        digest_card = json.loads(
+            feishu_reply._build_bot_card_json(
+                "### 今日概要\n- 完成两项改造",
+                "日报汇总",
+                card_style="digest",
+                collapsible_body="这里是折叠在日报下方的完整原始明细。",
+                collapsible_title="展开查看完整明细",
+            )
+        )
+        digest_panels = [e for e in digest_card["body"]["elements"] if e.get("tag") == "collapsible_panel"]
+        self.assertEqual(len(digest_panels), 1)
+        self.assertIs(digest_panels[0]["expanded"], False)
+
+    def test_parse_card_actions_preserves_thousands_and_label_commas(self) -> None:
+        raw_thousands = (
+            "✅ 补充 +1,000 积分并通知同事=add1000|primary,"
+            "✅ 补充 +2,000 积分并通知同事=add2000|default,"
+            "⏸️ 暂不处理=cancel|danger"
+        )
+        parsed = feishu_reply._parse_card_actions(raw_thousands)
+        self.assertEqual(len(parsed), 3)
+        self.assertEqual(parsed[0]["label"], "✅ 补充 +1,000 积分并通知同事")
+        self.assertEqual(parsed[0]["action"], "add1000")
+        self.assertEqual(parsed[0]["type"], "primary")
+        self.assertEqual(parsed[1]["label"], "✅ 补充 +2,000 积分并通知同事")
+        self.assertEqual(parsed[1]["action"], "add2000")
+        self.assertEqual(parsed[1]["type"], "default")
+        self.assertEqual(parsed[2]["label"], "⏸️ 暂不处理")
+        self.assertEqual(parsed[2]["action"], "cancel")
+        self.assertEqual(parsed[2]["type"], "danger")
+
+        raw_prose = (
+            "同意，补充 +1,000,000 积分（含灰度, 核验; 回读）=add_big|primary,"
+            "暂缓，明天再看=defer|default,"
+            "拒绝=reject|danger"
+        )
+        parsed_prose = feishu_reply._parse_card_actions(raw_prose)
+        self.assertEqual(len(parsed_prose), 3)
+        self.assertEqual(parsed_prose[0]["label"], "同意，补充 +1,000,000 积分（含灰度, 核验; 回读）")
+        self.assertEqual(parsed_prose[0]["action"], "add_big")
+        self.assertEqual(parsed_prose[1]["label"], "暂缓，明天再看")
+        self.assertEqual(parsed_prose[1]["action"], "defer")
+        self.assertEqual(parsed_prose[2]["label"], "拒绝")
+        self.assertEqual(parsed_prose[2]["action"], "reject")
+
+        parsed_plain = feishu_reply._parse_card_actions("补充 +1,000,补充 +2,000,暂不处理\\,改天")
+        self.assertEqual(
+            [p["label"] for p in parsed_plain],
+            ["补充 +1,000", "补充 +2,000", "暂不处理,改天"],
+        )
+
+        parsed_special = feishu_reply._parse_card_actions(
+            "设置 timeout=30=set_timeout|primary,方案 A | B"
+        )
+        self.assertEqual(len(parsed_special), 2)
+        self.assertEqual(parsed_special[0]["label"], "设置 timeout=30")
+        self.assertEqual(parsed_special[0]["action"], "set_timeout")
+        self.assertEqual(parsed_special[0]["type"], "primary")
+        self.assertEqual(parsed_special[1]["label"], "方案 A | B")
+        self.assertEqual(parsed_special[1]["type"], "default")
+
+        parsed_pipe_only = feishu_reply._parse_card_actions("方案 A | B,方案 C | D")
+        self.assertEqual([p["label"] for p in parsed_pipe_only], ["方案 A | B", "方案 C | D"])
+        self.assertEqual([p["type"] for p in parsed_pipe_only], ["default", "default"])
 
     def test_register_windows_task_registers_card_callback_listener(self) -> None:
         task_ps1 = (Path(__file__).resolve().parent.parent / "deploy" / "register-windows-task.ps1").read_text(
