@@ -46,6 +46,7 @@ if str(SCRIPT_DIR) not in sys.path:
 
 import avatar_paths  # noqa: E402
 import decision_gate  # noqa: E402
+import identity_policy  # noqa: E402
 import larkx_watch  # noqa: E402
 import platform_compat  # noqa: E402
 import richtext_md  # noqa: E402
@@ -365,6 +366,8 @@ def _build_send_cmd(
     guard_after_ts: Optional[float] = None,
     config_path: Optional[str] = None,
     confirmed: bool = False,
+    approval_token: str = "",
+    source_thread: str = "",
 ) -> List[str]:
     cmd = [
         sys.executable,
@@ -400,6 +403,10 @@ def _build_send_cmd(
         cmd.append("--force-after-owner")
     if confirmed:
         cmd.append("--confirmed")
+    if approval_token:
+        cmd.extend(["--approval-token", str(approval_token)])
+    if source_thread:
+        cmd.extend(["--source-thread", str(source_thread)])
     if execute:
         cmd.append("--execute")
     return cmd
@@ -612,31 +619,114 @@ def _is_known_owner_dm_message_id(
     )
 
 
-def _is_auto_reply_allowed(cfg_data: Dict[str, Any], chat_id: str) -> Tuple[bool, str]:
-    """Return `(allowed, reason)` for automatic external Feishu replies.
+def _is_auto_reply_allowed(
+    cfg_data: Dict[str, Any],
+    chat_id: str,
+    *,
+    identity: str = "user",
+) -> Tuple[bool, str]:
+    """Return `(allowed, reason)` for automatic external Feishu replies (identity-aware)."""
+    return identity_policy.is_auto_reply_allowed(cfg_data, chat_id, identity=identity)
 
-    Tightened-by-default policy (`confirm_before_send`):
-    - Owner Bot DM (`owner_bot_dm`) is always allowed because it is the owner's own
-      private control and approval channel (handled before this check).
-    - External chats require explicit opt-in via either:
-      * `permissions.auto_reply_feishu == true` in `config.json`, OR
-      * `chat_id` listed in `permissions.auto_reply_allowlist_chat_ids`.
-    - When neither is configured (including missing config or omitted key), returns
-      `(False, "confirmation_required_by_default")` so callers must obtain human
-      confirmation and pass `--confirmed`.
+
+def _enforce_reply_confirmation_gate_ex(
+    cfg_data: Dict[str, Any],
+    chat_id: str,
+    *,
+    execute: bool,
+    confirmed: bool,
+    is_owner_dm: bool = False,
+    identity: str = "user",
+    approval_token: str = "",
+    source_thread: str = "",
+    reply_to: str = "",
+    claim_token: bool = False,
+) -> Tuple[Optional[int], Optional[Dict[str, Any]]]:
+    """Enforce default human-confirmation & strict button-only approval gate before external replies.
+
+    Returns `(exit_code_or_None, token_claim_or_None)`.
     """
+    if not execute or is_owner_dm:
+        return None, None
+    allowed, reason = _is_auto_reply_allowed(cfg_data, chat_id, identity=identity)
+    if allowed:
+        return None, None
+
     perms = cfg_data.get("permissions") if isinstance(cfg_data.get("permissions"), dict) else {}
-    allowlist = {
-        str(x).strip()
-        for x in (perms.get("auto_reply_allowlist_chat_ids") or [])
-        if str(x).strip()
-    }
+    reply_flow = str(perms.get("reply_flow") or "confirm_before_send").strip() or "confirm_before_send"
     cid = str(chat_id or "").strip()
-    if cid and cid in allowlist:
-        return True, "allowlist"
-    if perms.get("auto_reply_feishu") is True:
-        return True, "auto_reply_feishu_enabled"
-    return False, "confirmation_required_by_default"
+    approval_mode = identity_policy.get_approval_mode(cfg_data, identity=identity, chat_id=cid)
+
+    if not confirmed:
+        payload = {
+            "ok": False,
+            "aborted": "confirmation_required",
+            "reason": reason,
+            "identity": identity,
+            "approval_mode": approval_mode,
+            "chat_id": cid,
+            "reply_flow": reply_flow,
+            "hint": (
+                "External Feishu replies require human confirmation by default (permissions.auto_reply_feishu is false). "
+                "Send a draft approval card to owner_bot_dm (or preview without --execute), then re-run with --confirmed "
+                + ("--approval-token <token> " if approval_mode == identity_policy.APPROVAL_MODE_BUTTON_ONLY else "")
+                + "--execute after the owner approves — or explicitly add this chat_id to permissions.auto_reply_allowlist_chat_ids, "
+                "configure permissions.identity_routing, or set permissions.auto_reply_feishu=true."
+            ),
+        }
+        print(json.dumps(payload, ensure_ascii=False))
+        print(
+            f"BLOCKED feishu_reply: external reply to chat_id={chat_id} (identity={identity}) requires human confirmation "
+            f"({reason}; pass --confirmed after owner approval).",
+            file=sys.stderr,
+        )
+        return 3, None
+
+    if approval_mode == identity_policy.APPROVAL_MODE_BUTTON_ONLY:
+        tok_ok, tok_reason, tok_rec = identity_policy.verify_approval_token(
+            cfg_data,
+            approval_token,
+            chat_id=cid,
+            identity=identity,
+            source_thread=source_thread,
+            reply_to=reply_to,
+            claim=claim_token,
+        )
+        if not tok_ok:
+            payload = {
+                "ok": False,
+                "aborted": "button_approval_required",
+                "reason": tok_reason,
+                "identity": identity,
+                "approval_mode": approval_mode,
+                "chat_id": cid,
+                "reply_flow": reply_flow,
+                "hint": (
+                    "Strict button-only approval mode (permissions.approval_mode='card_button_only') is enabled. "
+                    "Text and emoji confirmations are disabled; send an interactive draft approval card to owner_bot_dm "
+                    "and re-run with --confirmed --approval-token <token> --execute after the owner clicks the approval button."
+                ),
+            }
+            print(json.dumps(payload, ensure_ascii=False))
+            print(
+                f"BLOCKED feishu_reply: strict card_button_only mode rejected send to chat_id={chat_id} "
+                f"(identity={identity}, reason={tok_reason}).",
+                file=sys.stderr,
+            )
+            return 3, None
+        claim_info = (
+            {
+                "token": str(approval_token or "").strip(),
+                "claim_id": str((tok_rec or {}).get("_claim_id") or ""),
+                "chat_id": cid,
+                "identity": identity,
+            }
+            if claim_token
+            else None
+        )
+        return None, claim_info
+
+    return None, None
 
 
 def _enforce_reply_confirmation_gate(
@@ -646,38 +736,28 @@ def _enforce_reply_confirmation_gate(
     execute: bool,
     confirmed: bool,
     is_owner_dm: bool = False,
+    identity: str = "user",
+    approval_token: str = "",
+    source_thread: str = "",
+    reply_to: str = "",
 ) -> Optional[int]:
     """Enforce default human-confirmation requirement before executing external Feishu replies.
 
     Returns `None` when sending is permitted, or exit code `3` when blocked pending confirmation.
     """
-    if not execute or is_owner_dm or confirmed:
-        return None
-    allowed, reason = _is_auto_reply_allowed(cfg_data, chat_id)
-    if allowed:
-        return None
-    perms = cfg_data.get("permissions") if isinstance(cfg_data.get("permissions"), dict) else {}
-    reply_flow = str(perms.get("reply_flow") or "confirm_before_send").strip() or "confirm_before_send"
-    payload = {
-        "ok": False,
-        "aborted": "confirmation_required",
-        "reason": reason,
-        "chat_id": str(chat_id or "").strip(),
-        "reply_flow": reply_flow,
-        "hint": (
-            "External Feishu replies require human confirmation by default (permissions.auto_reply_feishu is false). "
-            "Send a draft approval card to owner_bot_dm (or preview without --execute), then re-run with --confirmed --execute "
-            "after the owner approves — or explicitly add this chat_id to permissions.auto_reply_allowlist_chat_ids "
-            "or set permissions.auto_reply_feishu=true."
-        ),
-    }
-    print(json.dumps(payload, ensure_ascii=False))
-    print(
-        f"BLOCKED feishu_reply: external reply to chat_id={chat_id} requires human confirmation "
-        f"(permissions.auto_reply_feishu is not true; pass --confirmed after owner approval).",
-        file=sys.stderr,
+    rc, _ = _enforce_reply_confirmation_gate_ex(
+        cfg_data,
+        chat_id,
+        execute=execute,
+        confirmed=confirmed,
+        is_owner_dm=is_owner_dm,
+        identity=identity,
+        approval_token=approval_token,
+        source_thread=source_thread,
+        reply_to=reply_to,
+        claim_token=False,
     )
-    return 3
+    return rc
 
 
 def _find_lark_cli() -> str:
@@ -872,6 +952,9 @@ def _make_card_action_button(
     chat_id: str = "",
     card_title: str = "",
     card_summary: str = "",
+    target_chat_id: str = "",
+    target_reply_to: str = "",
+    target_identity: str = "",
 ) -> Dict[str, Any]:
     val: Dict[str, str] = {
         "action": item["action"],
@@ -886,6 +969,12 @@ def _make_card_action_button(
         val["card_title"] = clean_ct[:80]
     if clean_cs:
         val["card_summary"] = clean_cs[:220]
+    if str(target_chat_id or "").strip():
+        val["target_chat_id"] = str(target_chat_id).strip()
+    if str(target_reply_to or "").strip():
+        val["target_reply_to"] = str(target_reply_to).strip()
+    if str(target_identity or "").strip():
+        val["target_identity"] = str(target_identity).strip()
     return {
         "tag": "button",
         "text": {"tag": "plain_text", "content": item["label"]},
@@ -903,6 +992,9 @@ def _build_card_action_elements(
     chat_id: str = "",
     card_title: str = "",
     card_summary: str = "",
+    target_chat_id: str = "",
+    target_reply_to: str = "",
+    target_identity: str = "",
 ) -> List[Dict[str, Any]]:
     """Build mobile-friendly Feishu Schema 2.0 interactive button elements without squeezing."""
     items = list(actions or [])[:5]
@@ -915,6 +1007,9 @@ def _build_card_action_elements(
             chat_id=chat_id,
             card_title=card_title,
             card_summary=card_summary,
+            target_chat_id=target_chat_id,
+            target_reply_to=target_reply_to,
+            target_identity=target_identity,
         )
         for item in items
     ]
@@ -1262,6 +1357,9 @@ def _build_bot_card_json(
     progress_steps: str = "",
     actions_raw: str = "",
     chat_id: str = "",
+    target_chat_id: str = "",
+    target_reply_to: str = "",
+    target_identity: str = "",
 ) -> str:
     card_md = richtext_md.normalize_fenced_code_blocks(text or "", _convert_card_mentions)
     clean_title = (title or "").strip()
@@ -1274,6 +1372,9 @@ def _build_bot_card_json(
         chat_id=chat_id,
         card_title=clean_title,
         card_summary=card_summary,
+        target_chat_id=target_chat_id,
+        target_reply_to=target_reply_to,
+        target_identity=target_identity,
     )
     custom_opinion_form = (
         _build_card_custom_opinion_form(
@@ -1573,6 +1674,9 @@ def _patch_bot_card(
         progress_steps=getattr(args, "progress_steps", "") or "",
         actions_raw=getattr(args, "actions", "") or "",
         chat_id=str(getattr(args, "chat_id", "") or ""),
+        target_chat_id=str(getattr(args, "target_chat_id", "") or ""),
+        target_reply_to=str(getattr(args, "target_reply_to", "") or ""),
+        target_identity=str(getattr(args, "target_identity", "") or ""),
     )
     req_body = json.dumps({"content": card_json}, ensure_ascii=False)
     lark_cli = _find_lark_cli()
@@ -1731,32 +1835,41 @@ def _send_owner_bot_dm(
     unverified_target = False
     if topic_root:
         perms = cfg_data.get("permissions") if isinstance(cfg_data, dict) and isinstance(cfg_data.get("permissions"), dict) else {}
+        ir_owner = identity_policy.get_identity_routing_config(cfg_data)
+        button_only_owner = identity_policy.is_any_card_button_only_mode(cfg_data)
+        bypass_via_legacy_auto = (not ir_owner["enabled"]) and (perms.get("auto_reply_feishu") is True)
         strict_root_check = bool(
             getattr(args, "execute", False)
-            and not getattr(args, "confirmed", False)
-            and perms.get("auto_reply_feishu") is not True
+            and not bypass_via_legacy_auto
+            and (not getattr(args, "confirmed", False) or button_only_owner)
         )
         root_verified = _is_known_owner_dm_message_id(cfg_data, topic_root, db_path=eff_db_path)
         if not root_verified:
             unverified_target = True
         if strict_root_check and not root_verified:
+            aborted_code = "button_approval_required" if button_only_owner else "confirmation_required"
+            reason_code = (
+                "unverified_owner_dm_topic_root_button_only"
+                if (button_only_owner and getattr(args, "confirmed", False))
+                else "unverified_owner_dm_topic_root"
+            )
             payload = {
                 "ok": False,
-                "aborted": "confirmation_required",
-                "reason": "unverified_owner_dm_topic_root",
+                "aborted": aborted_code,
+                "reason": reason_code,
                 "chat_id": str(bot_dm.get("chat_id") or getattr(args, "chat_id", "")),
                 "root_id": topic_root,
                 "reply_flow": str(perms.get("reply_flow") or "confirm_before_send"),
                 "hint": (
                     "Refused to thread into an unverified --root message_id via owner_bot_dm (which could deliver "
                     "into an external topic). Omit --root to send to the owner DM main stream, or verify the root "
-                    "belongs to owner_bot_dm / pass --confirmed after explicit approval."
+                    "belongs to owner_bot_dm."
                 ),
             }
             print(json.dumps(payload, ensure_ascii=False))
             print(
                 f"BLOCKED feishu_reply: unverified --root={topic_root} on owner_bot_dm; "
-                "refusing to thread without verified owner_bot_dm ownership or --confirmed.",
+                "refusing to thread without verified owner_bot_dm ownership.",
                 file=sys.stderr,
             )
             return 3
@@ -1861,6 +1974,9 @@ def _send_owner_bot_dm(
             progress_steps=getattr(args, "progress_steps", "") or "",
             actions_raw=effective_actions,
             chat_id=str(getattr(args, "chat_id", "") or ""),
+            target_chat_id=str(getattr(args, "target_chat_id", "") or ""),
+            target_reply_to=str(getattr(args, "target_reply_to", "") or ""),
+            target_identity=str(getattr(args, "target_identity", "") or ""),
         )
         fmt_name = "bot_card"
         cmd = [*base_cmd, "--msg-type", "interactive", "--content", "-", "--format", "json"]
@@ -2217,17 +2333,37 @@ def _resolve_group_bot_reply(
         return None
 
     reason = ""
+    owner_priority_override = False
+    bi = cfg_data.get("bot_identity") if isinstance(cfg_data.get("bot_identity"), dict) else {}
+    bot_mentions = bot_info["bot_mention_names"]
+    listener_mentions = [
+        str(x) for x in ((cfg_data.get("listener") or {}).get("mention_names") or []) if str(x).strip()
+    ]
+    ir = identity_policy.get_identity_routing_config(cfg_data)
+    rm = _lookup_message(db_path, str(reply_to)) if reply_to else None
+    m_info = (
+        identity_policy.classify_mentions(str(rm.get("content") or ""), listener_mentions, bot_mentions, cfg=cfg_data)
+        if rm
+        else None
+    )
+
     if as_mode == "bot":
         reason = "explicit_as_bot"
+        if ir["enabled"] and m_info is not None:
+            if (m_info["mention_target"] == "both" and m_info["preferred_identity"] == "user") or (
+                m_info["mention_target"] == "owner"
+            ):
+                owner_priority_override = True
     else:
-        bi = cfg_data.get("bot_identity") if isinstance(cfg_data.get("bot_identity"), dict) else {}
         auto_on_mention = bool(bi.get("auto_reply_as_bot_on_mention", True))
         auto_in_bot_topics = bool(bi.get("auto_reply_as_bot_in_bot_topics", True))
-        bot_mentions = bot_info["bot_mention_names"]
 
-        if auto_on_mention and reply_to:
-            rm = _lookup_message(db_path, str(reply_to))
-            if rm and any(nm and f"@{nm}" in str(rm.get("content") or "") for nm in bot_mentions):
+        if m_info is not None:
+            if m_info["mention_target"] == "both" and m_info["preferred_identity"] == "user":
+                return None
+            if ir["enabled"] and m_info["mention_target"] == "owner":
+                return None
+            if auto_on_mention and m_info["has_bot_mention"]:
                 reason = "reply_to_bot_mention"
 
         if not reason and auto_in_bot_topics:
@@ -2248,6 +2384,7 @@ def _resolve_group_bot_reply(
         "reason": reason,
         "reply_in_thread": reply_in_thread,
         "target_numeric_id": target_numeric_id,
+        "owner_priority_override": owner_priority_override,
     }
 
 
@@ -2432,12 +2569,20 @@ def _send_group_bot_reply(
     if target_num:
         om_id = _resolve_om_message_id(env_cfg.db_path, oc_chat_id, target_num, cache_path=om_cache_path)
         if not om_id:
-            if getattr(args, "as_identity", "auto") == "bot":
+            ir = identity_policy.get_identity_routing_config(cfg_data)
+            if getattr(args, "as_identity", "auto") == "bot" or (
+                ir["enabled"] and not ir["allow_bot_fallback_to_user"]
+            ):
+                err_code = (
+                    "OM_MESSAGE_ID_UNRESOLVED"
+                    if getattr(args, "as_identity", "auto") == "bot"
+                    else "OM_MESSAGE_ID_UNRESOLVED_NO_USER_FALLBACK"
+                )
                 print(
                     json.dumps(
                         {
                             "ok": False,
-                            "error": "OM_MESSAGE_ID_UNRESOLVED",
+                            "error": err_code,
                             "chat_id": str(args.chat_id),
                             "oc_chat_id": oc_chat_id,
                             "target_numeric_id": target_num,
@@ -2680,35 +2825,64 @@ def _send_open_bot_chat_reply(
 
     # Guard against allowlisted `oc_*` chat paired with an unverified external `om_*` target
     perms_open = cfg_data.get("permissions") if isinstance(cfg_data, dict) and isinstance(cfg_data.get("permissions"), dict) else {}
+    ir_open = identity_policy.get_identity_routing_config(cfg_data)
+    button_only_open = identity_policy.is_card_button_only_mode(cfg_data, identity="bot", chat_id=cid) or identity_policy.is_any_card_button_only_mode(cfg_data)
+    bypass_open_legacy = (not ir_open["enabled"]) and (perms_open.get("auto_reply_feishu") is True)
     unverified_target = False
+    unverified_om_claim: Optional[Dict[str, Any]] = None
     if om_reply_id:
         om_verified = _is_known_chat_message_id(cfg_data, om_reply_id, {cid}, check_queues=True)
         if not om_verified:
             unverified_target = True
-        if (
-            not om_verified
-            and getattr(args, "execute", False)
-            and not getattr(args, "confirmed", False)
-            and perms_open.get("auto_reply_feishu") is not True
-        ):
-            payload = {
-                "ok": False,
-                "aborted": "confirmation_required",
-                "reason": "unverified_allowlist_om_target",
-                "chat_id": cid,
-                "om_reply_to": om_reply_id,
-                "reply_flow": str(perms_open.get("reply_flow") or "confirm_before_send"),
-                "hint": (
-                    "Target om_* message_id could not be verified as belonging to allowlisted chat_id. "
-                    "Pass --confirmed after explicit owner approval, or omit --reply-to/--root."
-                ),
-            }
-            print(json.dumps(payload, ensure_ascii=False))
-            print(
-                f"BLOCKED feishu_reply: unverified om_reply_to={om_reply_id} for allowlisted chat_id={cid}.",
-                file=sys.stderr,
-            )
-            return 3
+        if not om_verified and getattr(args, "execute", False) and not bypass_open_legacy:
+            if not getattr(args, "confirmed", False):
+                payload = {
+                    "ok": False,
+                    "aborted": "confirmation_required",
+                    "reason": "unverified_allowlist_om_target",
+                    "chat_id": cid,
+                    "om_reply_to": om_reply_id,
+                    "reply_flow": str(perms_open.get("reply_flow") or "confirm_before_send"),
+                    "hint": (
+                        "Target om_* message_id could not be verified as belonging to allowlisted chat_id. "
+                        "Pass --confirmed after explicit owner approval, or omit --reply-to/--root."
+                    ),
+                }
+                print(json.dumps(payload, ensure_ascii=False))
+                print(
+                    f"BLOCKED feishu_reply: unverified om_reply_to={om_reply_id} for allowlisted chat_id={cid}.",
+                    file=sys.stderr,
+                )
+                return 3
+            if button_only_open and not bool(getattr(args, "_bot_p2p_token_verified", False)):
+                tok_ok, tok_reason, tok_rec = identity_policy.verify_approval_token(
+                    cfg_data,
+                    str(getattr(args, "approval_token", "") or ""),
+                    chat_id=cid,
+                    identity="bot",
+                    source_thread=str(getattr(args, "source_thread", "") or ""),
+                    reply_to=om_reply_id,
+                    claim=True,
+                )
+                if not tok_ok:
+                    print(
+                        json.dumps(
+                            {
+                                "ok": False,
+                                "aborted": "button_approval_required",
+                                "reason": tok_reason,
+                                "chat_id": cid,
+                                "om_reply_to": om_reply_id,
+                                "approval_mode": identity_policy.APPROVAL_MODE_BUTTON_ONLY,
+                            },
+                            ensure_ascii=False,
+                        )
+                    )
+                    return 3
+                unverified_om_claim = {
+                    "token": str(getattr(args, "approval_token", "") or "").strip(),
+                    "claim_id": str((tok_rec or {}).get("_claim_id") or ""),
+                }
 
     send_base_cmd = [lark_cli, "im", "+messages-send", "--as", "bot", "--chat-id", cid]
     if om_reply_id:
@@ -2783,43 +2957,57 @@ def _send_open_bot_chat_reply(
         "timeout": 40,
         **platform_compat.subprocess_hidden_kwargs(),
     }
-    proc = subprocess.run(cmd, input=payload, **run_kwargs)
-    if proc.returncode != 0 and use_card:
-        fb_md = richtext_md.normalize_fenced_code_blocks(text)
-        if title and title.strip() and not fb_md.lstrip().startswith("#"):
-            fb_md = f"### {title.strip()}\n\n{fb_md}"
-        proc = subprocess.run([*base_cmd, "--markdown", "-", "--format", "json"], input=fb_md, **run_kwargs)
-        fmt_name = "bot_markdown_fallback"
+    rc_open_send = 1
+    try:
+        proc = subprocess.run(cmd, input=payload, **run_kwargs)
+        if proc.returncode != 0 and use_card:
+            fb_md = richtext_md.normalize_fenced_code_blocks(text)
+            if title and title.strip() and not fb_md.lstrip().startswith("#"):
+                fb_md = f"### {title.strip()}\n\n{fb_md}"
+            proc = subprocess.run([*base_cmd, "--markdown", "-", "--format", "json"], input=fb_md, **run_kwargs)
+            fmt_name = "bot_markdown_fallback"
 
-    if proc.returncode != 0 and om_reply_id:
-        print(
-            f"WARN feishu_reply: bot reply to {om_reply_id} in {cid} failed (rc={proc.returncode}); "
-            "falling back to direct bot send",
-            file=sys.stderr,
-        )
-        if use_card:
-            proc = subprocess.run(
-                [*send_base_cmd, "--msg-type", "interactive", "--content", "-", "--format", "json"],
-                input=payload,
-                **run_kwargs,
+        if proc.returncode != 0 and om_reply_id:
+            print(
+                f"WARN feishu_reply: bot reply to {om_reply_id} in {cid} failed (rc={proc.returncode}); "
+                "falling back to direct bot send",
+                file=sys.stderr,
             )
-            fmt_name = "bot_card"
-            if proc.returncode != 0:
-                fb_md = richtext_md.normalize_fenced_code_blocks(text)
-                if title and title.strip() and not fb_md.lstrip().startswith("#"):
-                    fb_md = f"### {title.strip()}\n\n{fb_md}"
+            if use_card:
                 proc = subprocess.run(
-                    [*send_base_cmd, "--markdown", "-", "--format", "json"],
-                    input=fb_md,
+                    [*send_base_cmd, "--msg-type", "interactive", "--content", "-", "--format", "json"],
+                    input=payload,
                     **run_kwargs,
                 )
-                fmt_name = "bot_markdown_fallback"
-        elif args.format == "plain":
-            proc = subprocess.run([*send_base_cmd, "--text", "-", "--format", "json"], input=payload, **run_kwargs)
-        else:
-            proc = subprocess.run([*send_base_cmd, "--markdown", "-", "--format", "json"], input=payload, **run_kwargs)
-        mode_name = f"{mode_name}+send_fallback"
-        reply_in_thread = False
+                fmt_name = "bot_card"
+                if proc.returncode != 0:
+                    fb_md = richtext_md.normalize_fenced_code_blocks(text)
+                    if title and title.strip() and not fb_md.lstrip().startswith("#"):
+                        fb_md = f"### {title.strip()}\n\n{fb_md}"
+                    proc = subprocess.run(
+                        [*send_base_cmd, "--markdown", "-", "--format", "json"],
+                        input=fb_md,
+                        **run_kwargs,
+                    )
+                    fmt_name = "bot_markdown_fallback"
+            elif args.format == "plain":
+                proc = subprocess.run([*send_base_cmd, "--text", "-", "--format", "json"], input=payload, **run_kwargs)
+            else:
+                proc = subprocess.run([*send_base_cmd, "--markdown", "-", "--format", "json"], input=payload, **run_kwargs)
+            mode_name = f"{mode_name}+send_fallback"
+            reply_in_thread = False
+        rc_open_send = proc.returncode
+    finally:
+        if unverified_om_claim and unverified_om_claim.get("token"):
+            identity_policy.finalize_approval_token(
+                cfg_data,
+                unverified_om_claim["token"],
+                claim_id=unverified_om_claim.get("claim_id", ""),
+                mark_used=(rc_open_send == 0),
+                release=(rc_open_send != 0),
+                used_chat_id=cid,
+                used_identity="bot",
+            )
 
     raw_out = (proc.stdout or "").strip()
     raw_err = (proc.stderr or "").strip()
@@ -2923,6 +3111,10 @@ def main() -> int:
     parser.add_argument("--no-topic", action="store_true", help="Opt out of automatic in-topic reply (both group default and P2P topic follow) for this call")
     parser.add_argument("--no-log", action="store_true", help="Skip appending to feishu-dispatch-log.jsonl")
     parser.add_argument("--confirmed", action="store_true", help="Mark that the human owner explicitly approved sending this external reply (required when permissions.auto_reply_feishu is false and chat_id is not allowlisted)")
+    parser.add_argument("--approval-token", default="", help="Single-use card-button approval token issued by card_action_handler.py (required alongside --confirmed when permissions.approval_mode='card_button_only')")
+    parser.add_argument("--target-chat-id", default="", help="Optional target external chat_id bound into interactive draft approval card buttons")
+    parser.add_argument("--target-reply-to", default="", help="Optional target external reply_to msg_id bound into interactive draft approval card buttons")
+    parser.add_argument("--target-identity", default="", help="Optional target reply identity (user|bot) bound into interactive draft approval card buttons")
     parser.add_argument("--execute", action="store_true", help="Actually send message (without this, runs dry-run)")
     args = parser.parse_args()
 
@@ -2944,45 +3136,80 @@ def main() -> int:
     if str(getattr(args, "update_message_id", "") or "").strip():
         patch_mid = str(args.update_message_id).strip()
         perms_patch = cfg_data.get("permissions") if isinstance(cfg_data.get("permissions"), dict) else {}
-        if (
-            bool(args.execute)
-            and not bool(args.confirmed)
-            and perms_patch.get("auto_reply_feishu") is not True
-        ):
-            # Verify the actual om_* message_id belongs to owner_bot_dm or the allowlisted chat_id
-            patch_allowed = False
+        bot_patch_allowed, _ = _is_auto_reply_allowed(cfg_data, str(args.chat_id), identity="bot")
+        patch_claim: Optional[Dict[str, Any]] = None
+        if bool(args.execute):
+            # Verify the actual om_* message_id belongs to owner_bot_dm or an allowed bot chat_id
+            patch_verified = False
             if is_owner_dm and _is_known_owner_dm_message_id(cfg_data, patch_mid):
-                patch_allowed = True
-            else:
-                allowlist_ids = {
-                    str(x).strip()
-                    for x in (perms_patch.get("auto_reply_allowlist_chat_ids") or [])
-                    if str(x).strip()
-                }
-                if str(args.chat_id).strip() in allowlist_ids and _is_known_chat_message_id(
-                    cfg_data, patch_mid, {str(args.chat_id).strip()}
-                ):
-                    patch_allowed = True
-            if not patch_allowed:
-                payload = {
-                    "ok": False,
-                    "aborted": "confirmation_required",
-                    "reason": "unverified_patch_message_id",
-                    "chat_id": str(args.chat_id).strip(),
-                    "message_id": patch_mid,
-                    "reply_flow": str(perms_patch.get("reply_flow") or "confirm_before_send"),
-                    "hint": (
-                        "Refused to patch an unverified external message_id under confirm_before_send mode. "
-                        "Pass --confirmed after explicit owner approval, or enable permissions.auto_reply_feishu=true."
-                    ),
-                }
-                print(json.dumps(payload, ensure_ascii=False))
-                print(
-                    f"BLOCKED feishu_reply: unverified --update-message-id={patch_mid} requires --confirmed.",
-                    file=sys.stderr,
+                patch_verified = True
+            elif bot_patch_allowed and _is_known_chat_message_id(
+                cfg_data, patch_mid, {str(args.chat_id).strip()}
+            ):
+                patch_verified = True
+            if not patch_verified:
+                if not bool(args.confirmed):
+                    payload = {
+                        "ok": False,
+                        "aborted": "confirmation_required",
+                        "reason": "unverified_patch_message_id",
+                        "chat_id": str(args.chat_id).strip(),
+                        "message_id": patch_mid,
+                        "reply_flow": str(perms_patch.get("reply_flow") or "confirm_before_send"),
+                        "hint": (
+                            "Refused to patch an unverified external message_id under confirm_before_send mode. "
+                            "Pass --confirmed after explicit owner approval, or enable permissions.auto_reply_feishu=true."
+                        ),
+                    }
+                    print(json.dumps(payload, ensure_ascii=False))
+                    print(
+                        f"BLOCKED feishu_reply: unverified --update-message-id={patch_mid} requires --confirmed.",
+                        file=sys.stderr,
+                    )
+                    return 3
+                if identity_policy.is_card_button_only_mode(cfg_data, identity="bot", chat_id=str(args.chat_id).strip()):
+                    tok_ok, tok_reason, tok_rec = identity_policy.verify_approval_token(
+                        cfg_data,
+                        str(getattr(args, "approval_token", "") or ""),
+                        chat_id=str(args.chat_id).strip(),
+                        identity="bot",
+                        source_thread=str(getattr(args, "source_thread", "") or ""),
+                        claim=True,
+                    )
+                    if not tok_ok:
+                        print(
+                            json.dumps(
+                                {
+                                    "ok": False,
+                                    "aborted": "button_approval_required",
+                                    "reason": tok_reason,
+                                    "chat_id": str(args.chat_id).strip(),
+                                    "message_id": patch_mid,
+                                    "approval_mode": identity_policy.APPROVAL_MODE_BUTTON_ONLY,
+                                },
+                                ensure_ascii=False,
+                            )
+                        )
+                        return 3
+                    patch_claim = {
+                        "token": str(getattr(args, "approval_token", "") or "").strip(),
+                        "claim_id": str((tok_rec or {}).get("_claim_id") or ""),
+                    }
+        rc_patch = 1
+        try:
+            rc_patch = _patch_bot_card(args.update_message_id, text, args.title, args, cfg_data)
+        finally:
+            if patch_claim and patch_claim.get("token"):
+                identity_policy.finalize_approval_token(
+                    cfg_data,
+                    patch_claim["token"],
+                    claim_id=patch_claim.get("claim_id", ""),
+                    mark_used=(rc_patch == 0),
+                    release=(rc_patch != 0),
+                    used_chat_id=str(args.chat_id).strip(),
+                    used_identity="bot",
                 )
-                return 3
-        return _patch_bot_card(args.update_message_id, text, args.title, args, cfg_data)
+        return rc_patch
 
     # Auto-route owner <-> bot DM through real bot push instead of user-mode self-DM
     if args.as_identity != "user":
@@ -3006,16 +3233,36 @@ def main() -> int:
             )
             return 1
         if str(args.chat_id).strip().startswith("oc_"):
-            confirm_rc = _enforce_reply_confirmation_gate(
+            confirm_rc, bot_p2p_claim = _enforce_reply_confirmation_gate_ex(
                 cfg_data,
                 str(args.chat_id),
                 execute=bool(args.execute),
                 confirmed=bool(args.confirmed),
                 is_owner_dm=False,
+                identity="bot",
+                approval_token=str(getattr(args, "approval_token", "") or ""),
+                source_thread=str(getattr(args, "source_thread", "") or ""),
+                reply_to=str(args.reply_to or args.quote or args.root or ""),
+                claim_token=True,
             )
             if confirm_rc is not None:
                 return confirm_rc
-            return _send_open_bot_chat_reply(str(args.chat_id).strip(), text, args.title, args, cfg_data)
+            setattr(args, "_bot_p2p_token_verified", bool(bot_p2p_claim and bot_p2p_claim.get("token")))
+            rc_open = 1
+            try:
+                rc_open = _send_open_bot_chat_reply(str(args.chat_id).strip(), text, args.title, args, cfg_data)
+            finally:
+                if bot_p2p_claim and bot_p2p_claim.get("token"):
+                    identity_policy.finalize_approval_token(
+                        cfg_data,
+                        bot_p2p_claim["token"],
+                        claim_id=bot_p2p_claim.get("claim_id", ""),
+                        mark_used=(rc_open == 0),
+                        release=(rc_open != 0),
+                        used_chat_id=bot_p2p_claim.get("chat_id", ""),
+                        used_identity="bot",
+                    )
+            return rc_open
     elif str(args.chat_id).strip().startswith("oc_"):
         print(
             json.dumps(
@@ -3030,16 +3277,55 @@ def main() -> int:
         )
         return 1
 
-    # Enforce default human-confirmation gate for external chats (groups & colleague P2P)
-    confirm_rc = _enforce_reply_confirmation_gate(
-        cfg_data,
-        str(args.chat_id),
-        execute=bool(args.execute),
-        confirmed=bool(args.confirmed),
-        is_owner_dm=False,
-    )
-    if confirm_rc is not None:
-        return confirm_rc
+    # Fast-path pre-check: when legacy mode is active, or explicit --as user/bot is known,
+    # or both identities require confirmation without --confirmed, block immediately without
+    # spawning any subprocess or DB lookup.
+    ir_cfg = identity_policy.get_identity_routing_config(cfg_data)
+    cid_str = str(args.chat_id).strip()
+    if not ir_cfg["enabled"]:
+        confirm_rc, _ = _enforce_reply_confirmation_gate_ex(
+            cfg_data,
+            cid_str,
+            execute=bool(args.execute),
+            confirmed=bool(args.confirmed),
+            is_owner_dm=False,
+            identity="bot" if args.as_identity == "bot" else "user",
+            approval_token=str(getattr(args, "approval_token", "") or ""),
+            source_thread=str(getattr(args, "source_thread", "") or ""),
+            reply_to=str(args.reply_to or args.quote or ""),
+            claim_token=False,
+        )
+        if confirm_rc is not None:
+            return confirm_rc
+    elif args.as_identity in ("user", "bot"):
+        confirm_rc, _ = _enforce_reply_confirmation_gate_ex(
+            cfg_data,
+            cid_str,
+            execute=bool(args.execute),
+            confirmed=bool(args.confirmed),
+            is_owner_dm=False,
+            identity=args.as_identity,
+            approval_token=str(getattr(args, "approval_token", "") or ""),
+            source_thread=str(getattr(args, "source_thread", "") or ""),
+            reply_to=str(args.reply_to or args.quote or ""),
+            claim_token=False,
+        )
+        if confirm_rc is not None:
+            return confirm_rc
+    elif bool(args.execute) and not bool(args.confirmed):
+        user_ok, _ = _is_auto_reply_allowed(cfg_data, cid_str, identity="user")
+        bot_ok, _ = _is_auto_reply_allowed(cfg_data, cid_str, identity="bot")
+        if (not user_ok) and (not bot_ok):
+            confirm_rc, _ = _enforce_reply_confirmation_gate_ex(
+                cfg_data,
+                cid_str,
+                execute=True,
+                confirmed=False,
+                is_owner_dm=False,
+                identity="user",
+            )
+            if confirm_rc is not None:
+                return confirm_rc
 
     env_cfg = larkx_watch.EnvConfig()
     my_uid = env_cfg.my_user_id()
@@ -3048,7 +3334,7 @@ def main() -> int:
         cfg_data=cfg_data,
         db_path=env_cfg.db_path,
         my_uid=my_uid,
-        chat_id=str(args.chat_id),
+        chat_id=cid_str,
         reply_to=args.reply_to,
         explicit_root=args.root,
         explicit_quote=args.quote,
@@ -3060,28 +3346,83 @@ def main() -> int:
     bot_target = _resolve_group_bot_reply(
         cfg_data=cfg_data,
         db_path=env_cfg.db_path,
-        chat_id=str(args.chat_id),
+        chat_id=cid_str,
         reply_to=args.reply_to,
         resolved=resolved,
         as_mode=args.as_identity,
     )
     if bot_target is not None:
-        bot_rc = _send_group_bot_reply(
-            bot_target=bot_target,
-            text=text,
-            title=args.title,
-            args=args,
-            cfg_data=cfg_data,
-            env_cfg=env_cfg,
-            resolved=resolved,
+        if bot_target.get("error"):
+            return _send_group_bot_reply(
+                bot_target=bot_target,
+                text=text,
+                title=args.title,
+                args=args,
+                cfg_data=cfg_data,
+                env_cfg=env_cfg,
+                resolved=resolved,
+            ) or 1
+        gate_identity = "user" if bot_target.get("owner_priority_override") else "bot"
+        confirm_rc, bot_group_claim = _enforce_reply_confirmation_gate_ex(
+            cfg_data,
+            cid_str,
+            execute=bool(args.execute),
+            confirmed=bool(args.confirmed),
+            is_owner_dm=False,
+            identity=gate_identity,
+            approval_token=str(getattr(args, "approval_token", "") or ""),
+            source_thread=str(getattr(args, "source_thread", "") or ""),
+            reply_to=str(args.reply_to or args.quote or ""),
+            claim_token=True,
         )
+        if confirm_rc is not None:
+            return confirm_rc
+        bot_rc: Optional[int] = 1
+        try:
+            bot_rc = _send_group_bot_reply(
+                bot_target=bot_target,
+                text=text,
+                title=args.title,
+                args=args,
+                cfg_data=cfg_data,
+                env_cfg=env_cfg,
+                resolved=resolved,
+            )
+        finally:
+            if bot_group_claim and bot_group_claim.get("token"):
+                identity_policy.finalize_approval_token(
+                    cfg_data,
+                    bot_group_claim["token"],
+                    claim_id=bot_group_claim.get("claim_id", ""),
+                    mark_used=(bot_rc == 0),
+                    release=(bot_rc != 0),
+                    used_chat_id=bot_group_claim.get("chat_id", ""),
+                    used_identity=gate_identity,
+                )
         if bot_rc is not None:
             return bot_rc
+
+    # Enforce user-identity confirmation gate before personal-account larkx send
+    # (critical both for direct user sends and any allowed bot->user fallback)
+    confirm_rc, _ = _enforce_reply_confirmation_gate_ex(
+        cfg_data,
+        cid_str,
+        execute=bool(args.execute),
+        confirmed=bool(args.confirmed),
+        is_owner_dm=False,
+        identity="user",
+        approval_token=str(getattr(args, "approval_token", "") or ""),
+        source_thread=str(getattr(args, "source_thread", "") or ""),
+        reply_to=str(args.reply_to or args.quote or ""),
+        claim_token=False,
+    )
+    if confirm_rc is not None:
+        return confirm_rc
 
     fmt = _choose_format(args.format, text, args.title)
 
     cmd = _build_send_cmd(
-        chat_id=str(args.chat_id),
+        chat_id=cid_str,
         root=resolved["root"],
         quote=resolved["quote"],
         at_list=resolved["at"],
@@ -3096,6 +3437,8 @@ def main() -> int:
         guard_after_ts=args.after_ts,
         config_path=str(cfg_path),
         confirmed=bool(args.confirmed),
+        approval_token=str(getattr(args, "approval_token", "") or ""),
+        source_thread=str(getattr(args, "source_thread", "") or ""),
     )
 
     proc = subprocess.run(
@@ -3147,6 +3490,8 @@ def main() -> int:
                 guard_after_ts=args.after_ts,
                 config_path=str(cfg_path),
                 confirmed=bool(args.confirmed),
+                approval_token=str(getattr(args, "approval_token", "") or ""),
+                source_thread=str(getattr(args, "source_thread", "") or ""),
             )
             proc = subprocess.run(
                 in_topic_cmd,
@@ -3178,6 +3523,8 @@ def main() -> int:
                 guard_after_ts=args.after_ts,
                 config_path=str(cfg_path),
                 confirmed=bool(args.confirmed),
+                approval_token=str(getattr(args, "approval_token", "") or ""),
+                source_thread=str(getattr(args, "source_thread", "") or ""),
             )
             proc = subprocess.run(
                 fb_cmd,

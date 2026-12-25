@@ -112,7 +112,7 @@ def _match_deterministic_command(content: str) -> Tuple[str, str]:
     return "", ""
 
 
-def is_l0_candidate(ev: Dict[str, Any], cfg: Dict[str, Any]) -> bool:
+def is_l0_candidate(ev: Dict[str, Any], cfg: Dict[str, Any], db_path: Optional[Path] = None) -> bool:
     """Fast synchronous check (0ms) before spawning a background L0 worker."""
     l0 = _get_fast_l0_cfg(cfg)
     if not bool(l0.get("enabled", False)):
@@ -150,8 +150,11 @@ def is_l0_candidate(ev: Dict[str, Any], cfg: Dict[str, Any]) -> bool:
     if isinstance(allowed, list) and allowed and "*" not in allowed:
         if chat_id not in {str(x) for x in allowed}:
             return False
-    # Never burn a Fast-LLM call for an external chat blocked by confirm-before-send policy
-    if not router_state._is_chat_auto_reply_allowed(chat_id, cfg):
+    # Never burn a Fast-LLM call for an external chat blocked by confirm-before-send / identity policy
+    ev_identity = str(ev.get("reply_identity") or "").strip().lower()
+    if ev_identity not in ("user", "bot"):
+        ev_identity, _ = router_state._resolve_event_identity(ev, cfg, db_path=db_path)
+    if not router_state._is_chat_auto_reply_allowed(chat_id, cfg, identity=ev_identity):
         return False
     return True
 
@@ -572,11 +575,16 @@ def _send_feishu_reply(
     if not chat_id or not reply_text:
         return False, "missing_chat_or_text"
 
+    ev_identity = str(ev.get("reply_identity") or "").strip().lower()
+    if ev_identity not in ("user", "bot"):
+        ev_identity, _ = router_state._resolve_event_identity(ev, cfg)
     cmd = [
         sys.executable,
         str(FEISHU_REPLY_PY),
         "--chat-id",
         chat_id,
+        "--as",
+        ev_identity,
         "--source-thread",
         source_tag,
         "--text-stdin",
@@ -611,12 +619,16 @@ def try_handle_event(
 ) -> Dict[str, Any]:
     """Attempt to answer `ev` at L0. Always fail-open (`handled=False`) on miss or error."""
     t0 = time.time()
-    if not is_l0_candidate(ev, cfg):
+    if not is_l0_candidate(ev, cfg, db_path=db_path):
         return {"handled": False, "reason": "not_candidate", "elapsed_ms": int((time.time() - t0) * 1000)}
 
     l0 = _get_fast_l0_cfg(cfg)
     sender = send_fn or _send_feishu_reply
     content = str(ev.get("content") or "").strip()
+    ev_out = dict(ev)
+    if str(ev_out.get("reply_identity") or "").strip().lower() not in ("user", "bot"):
+        resolved_ident, _ = router_state._resolve_event_identity(ev_out, cfg, db_path=db_path)
+        ev_out["reply_identity"] = resolved_ident
 
     # Mode 1: Deterministic L0 instant commands (Owner DM)
     if bool(l0.get("deterministic_commands", True)) and _is_owner_dm_event(ev, cfg):
@@ -642,7 +654,7 @@ def try_handle_event(
                 )
             if rendered is not None:
                 title, body = rendered
-                ok, detail = sender(ev, cfg, title, body, f"fast_l0:{cmd_kind}")
+                ok, detail = sender(ev_out, cfg, title, body, f"fast_l0:{cmd_kind}")
                 if ok:
                     return {
                         "handled": True,
@@ -668,7 +680,7 @@ def try_handle_event(
         qa_res = _call_fast_llm_qa(ev, cfg, db_path=db_path, llm_caller=llm_caller)
         if qa_res is not None:
             title, body, conf = qa_res
-            ok, detail = sender(ev, cfg, title, body, "fast_l0:llm_qa")
+            ok, detail = sender(ev_out, cfg, title, body, "fast_l0:llm_qa")
             if ok:
                 return {
                     "handled": True,

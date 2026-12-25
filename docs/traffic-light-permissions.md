@@ -37,3 +37,19 @@
 - **第 1 周（开箱默认 · 草稿确认模式）**：直接沿用默认配置（`auto_reply_feishu: false`），AI 自动查码、排障、起草回复，但所有对外回复都发到你的私密机器人通道（`owner_bot_dm`）等你点「确认发送」后再带 `--confirmed` 发出；用来调校 `decision_gate` 过滤规则与项目路由关键词。
 - **第 2 周（按群白名单放开）**：将验证稳定、低风险的 1～2 个内部研发群加入 `permissions.auto_reply_allowlist_chat_ids` 允许自动直发，其余外部会话、权限变更与合码继续保持黄灯确认卡。
 - **第 3 周（按需切入 Balanced 稳态）**：如确认整体零翻车，可将 `persona.autonomy_mode` 切为 `balanced` 并显式设置 `permissions.auto_reply_feishu: true`，把纯只读答疑放进 🟢 绿灯区自动回复；高风险变更继续锁在 🟡 黄灯与 🔴 红灯，实现真正的「省掉 90% 注意力，只在关键节点点同意」。
+
+---
+
+## 四、进阶可选配置：对称双身份分流（独立总控 & 独立模式）与严格仅按钮审批
+
+如果希望把「个人分身（`user`）」与「独立机器人助手（`bot`）」彻底分开治理——各自独立配置**运行模式（`strict` 强审批 / `balanced` / `turbo` 全自动）**、**审批严格度（`standard` / `card_button_only`）**与**各自的智能回复总控线程（`master_thread_id` / `lane`）**——可在 `config.json` 中启用以下两项可选配置（**开箱默认全部关闭，保持全部外发先确认**）：
+
+1. **对称双身份配置（`permissions.identity_routing`）**：`identities.user` 与 `identities.bot` 完全对称，均可独立设置 `autonomy_mode`、`approval_policy`、`approval_mode`、`master_thread_id`、`lane`、`target_thread_id` 与单群 `chat_overrides`：
+   - **组合 1（个人强审批 + 机器人自主）**：`user` 设为 `strict` + `card_button_only` 走个人总控；`bot` 设为 `turbo`/`balanced` 走机器人专属 `master_thread_id`，同群内互不串台（话题绑定自动隔离为 `topic:bot:<chat_id>:<root_id>`）；
+   - **组合 2（全 Turbo + 双总控分流）**：`user` 与 `bot` 均设为 `autonomy_mode: "turbo"`（全自动直发），同时各自绑定独立的 `master_thread_id`，个人事务与机器人常规问答分头承接；
+   - **同时 `@本人` 与 `@机器人`** → 默认按 `both_mentions_precedence: "user"` 优先走个人通道与个人策略；
+   - 默认 `allow_bot_fallback_to_user: false`，禁止机器人通道在目标消息 ID 解析失败时静默降级冒用个人号发送。
+2. **严格仅按钮审批模式（`approval_mode = "card_button_only"`，支持全局或按身份单独开启）**：
+   - 自动关闭主人私聊短确认词快捷直投（`owner_dm_short_confirm_direct`）与主人表情审批（`owner_bot_dm_approvals_enabled`）；
+   - 仅当主人点击 `owner_bot_dm` 交互审批卡片的显式批准按钮（经 `card_action_handler.py` 校验 `authorized_open_ids` 与权威会话来源）后，系统才会签发一次性单次有效审批凭证（`approval_token`，可绑定目标 `chat_id`、`reply_to`、`identity` 与 `source_thread`）；
+   - `feishu_reply.py` 与 `larkx_watch.py send` 在该模式下执行 `--confirmed --execute` 时必须在代码层校验 `--approval-token`，缺失、伪造、跨目标或重放一律返回退出码 `3`（`button_approval_required`）。

@@ -661,15 +661,31 @@ def run_doctor(state_dir: Path, config_path: Path, env_path: Path) -> int:
         warn_only=True,
     )
 
+    import identity_policy  # noqa: WPS433
+
+    approval_mode = identity_policy.get_approval_mode(cfg_data if cfg_exists else {})
+    ir_cfg = identity_policy.get_identity_routing_config(cfg_data if cfg_exists else {})
     policy_consistent = not (
         (autonomy_mode == "strict" and auto_reply_enabled)
         or (autonomy_mode in ("balanced", "turbo") and not auto_reply_enabled)
     )
     policy_detail = (
-        f"confirm_before_send (auto_reply_feishu=false, human confirmation required before external sends; allowlist={allowlist_cnt})"
+        f"confirm_before_send (auto_reply_feishu=false, human confirmation required before external sends; allowlist={allowlist_cnt}, approval_mode={approval_mode})"
         if not auto_reply_enabled
-        else f"auto_reply_feishu=true (direct external replies enabled; reply_flow={perms_cfg.get('reply_flow', 'direct_reply_via_feishu_reply_wrapper')})"
+        else f"auto_reply_feishu=true (direct external replies enabled; reply_flow={perms_cfg.get('reply_flow', 'direct_reply_via_feishu_reply_wrapper')}, approval_mode={approval_mode})"
     )
+    if ir_cfg["enabled"]:
+        u_id = ir_cfg["identities"]["user"]
+        b_id = ir_cfg["identities"]["bot"]
+        u_am = u_id["approval_mode"] or approval_mode
+        b_am = b_id["approval_mode"] or approval_mode
+        policy_detail += (
+            f" | dual_identity=ON (user={u_id['autonomy_mode']}/{u_id['approval_policy']}/{u_am}"
+            + (f" master={u_id['master_thread_id']}" if u_id["master_thread_id"] else "")
+            + f", bot={b_id['autonomy_mode']}/{b_id['approval_policy']}/{b_am}"
+            + (f" master={b_id['master_thread_id']}" if b_id["master_thread_id"] else "")
+            + f", both_mentions_precedence={ir_cfg['both_mentions_precedence']})"
+        )
     if cfg_exists and not policy_consistent:
         policy_detail += f" — WARNING: persona.autonomy_mode='{autonomy_mode}' disagrees with permissions.auto_reply_feishu={auto_reply_enabled}"
     check(
@@ -678,6 +694,21 @@ def run_doctor(state_dir: Path, config_path: Path, env_path: Path) -> int:
         policy_detail,
         warn_only=True,
     )
+    if identity_policy.is_any_card_button_only_mode(cfg_data if cfg_exists else {}):
+        ic_cfg = cfg_data.get("interactive_cards") if isinstance(cfg_data.get("interactive_cards"), dict) else {}
+        cb_enabled = bool(ic_cfg.get("callback_bus_enabled", False))
+        btn_ready = has_owner_bot and cb_enabled
+        btn_detail = (
+            "Strict card_button_only mode active (owner_bot_dm + callback_bus_enabled ready; text/emoji confirm shortcuts disabled)"
+            if btn_ready
+            else "Strict card_button_only mode active, but requires both owner_bot_dm and interactive_cards.callback_bus_enabled=true (card_callback_daemon.py) to issue button approval tokens!"
+        )
+        check(
+            "Strict button-only approval readiness",
+            btn_ready,
+            btn_detail,
+            warn_only=True,
+        )
 
     try:
         import memory_provider  # noqa: WPS433
@@ -763,6 +794,14 @@ def main() -> int:
     parser.add_argument("--gate-api-key", default="", help="Optional Layer-2 LLM gate API key (prefer env GATE_API_KEY in scripts)")
     parser.add_argument("--install-launchagent", action="store_true", help="Render macOS LaunchAgent plist")
     parser.add_argument("--autonomy-mode", default="strict", choices=["strict", "balanced", "turbo"], help="Execution & reply autonomy mode: strict (default, confirm external replies) / balanced / turbo")
+    parser.add_argument("--approval-mode", default="standard", choices=["standard", "card_button_only"], help="Approval strictness: standard (default) or card_button_only (requires verified interactive card-button click token)")
+    parser.add_argument("--enable-identity-routing", action="store_true", help="Enable decoupled dual-identity routing (separate autonomy, approval, and master controller for personal user vs bot)")
+    parser.add_argument("--user-autonomy-mode", default="", choices=["", "strict", "balanced", "turbo"], help="Optional per-identity autonomy mode for personal user replies (default: inherit --autonomy-mode)")
+    parser.add_argument("--bot-autonomy-mode", default="", choices=["", "strict", "balanced", "turbo"], help="Optional per-identity autonomy mode for bot replies (default: inherit --autonomy-mode)")
+    parser.add_argument("--user-approval-mode", default="", choices=["", "standard", "card_button_only"], help="Optional per-identity approval strictness for personal user replies (default: inherit --approval-mode)")
+    parser.add_argument("--bot-approval-mode", default="", choices=["", "standard", "card_button_only"], help="Optional per-identity approval strictness for bot replies (default: inherit --approval-mode)")
+    parser.add_argument("--user-master-thread-id", default="", help="Optional dedicated smart-reply master thread ID for personal user identity")
+    parser.add_argument("--bot-master-thread-id", default="", help="Optional dedicated smart-reply master thread ID for bot identity")
     parser.add_argument("--colleague-address-style", default="surname_teacher", help="How AI addresses colleagues (surname_teacher / last_two_chars / full_name / custom)")
     parser.add_argument("--owner-address-style", default="surname_teacher", help="How AI addresses owner (surname_teacher / boss / first_name / custom)")
     parser.add_argument("--reply-tone", default="concise_direct", choices=["concise_direct", "warm_polite"], help="Reply tone preference")
@@ -966,6 +1005,44 @@ def main() -> int:
         perms_out["reply_flow"] = (
             "direct_reply_via_feishu_reply_wrapper" if auto_reply_enabled else "confirm_before_send"
         )
+        perms_out["approval_mode"] = str(getattr(args, "approval_mode", "") or "standard").strip() or "standard"
+        u_auto = str(getattr(args, "user_autonomy_mode", "") or "").strip()
+        b_auto = str(getattr(args, "bot_autonomy_mode", "") or "").strip()
+        u_amode = str(getattr(args, "user_approval_mode", "") or "").strip()
+        b_amode = str(getattr(args, "bot_approval_mode", "") or "").strip()
+        u_master = str(getattr(args, "user_master_thread_id", "") or "").strip()
+        b_master = str(getattr(args, "bot_master_thread_id", "") or "").strip()
+        enable_ir = bool(
+            getattr(args, "enable_identity_routing", False)
+            or u_auto
+            or b_auto
+            or u_amode
+            or b_amode
+            or u_master
+            or b_master
+        )
+        eff_u_auto = u_auto or str(persona["autonomy_mode"]).lower()
+        eff_b_auto = b_auto or str(persona["autonomy_mode"]).lower()
+        ir_out = perms_out.setdefault("identity_routing", {})
+        ir_out["enabled"] = enable_ir
+        ir_out.setdefault("both_mentions_precedence", "user")
+        ir_out.setdefault("allow_bot_fallback_to_user", False)
+        ir_out.setdefault("isolate_bot_topic_bindings", True)
+        ids_out = ir_out.setdefault("identities", {})
+        u_out = ids_out.setdefault("user", {})
+        u_out["autonomy_mode"] = eff_u_auto
+        u_out["approval_policy"] = "auto_reply" if eff_u_auto in ("balanced", "turbo") else "confirm_before_send"
+        if u_amode:
+            u_out["approval_mode"] = u_amode
+        if u_master:
+            u_out["master_thread_id"] = u_master
+        b_out = ids_out.setdefault("bot", {})
+        b_out["autonomy_mode"] = eff_b_auto
+        b_out["approval_policy"] = "auto_reply" if eff_b_auto in ("balanced", "turbo") else "confirm_before_send"
+        if b_amode:
+            b_out["approval_mode"] = b_amode
+        if b_master:
+            b_out["master_thread_id"] = b_master
         perms_out.setdefault("reply_threading_policy", {})["default_group_reply_in_thread"] = bool(
             persona["group_reply_in_thread"]
         )

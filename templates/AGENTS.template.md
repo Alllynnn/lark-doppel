@@ -130,7 +130,8 @@ EOF
 ```
 
 - 若返回码为 `2`（`live_chat_guard` 触发，说明主人刚才已亲自开口），**保持静默直接收尾**，严禁强行重发。
-- 若返回码为 `3`（`confirmation_required`，说明当前为默认收紧模式且尚未取得主人确认），**立即改为先向主人发送回复草稿确认卡**，严禁私自附加 `--confirmed` 绕过审批。
+- 若返回码为 `3`（`confirmation_required` 或 `button_approval_required`），**立即改为先向主人发送回复草稿确认卡**，严禁私自附加 `--confirmed` 绕过审批；当启用严格仅按钮审批模式（`permissions.approval_mode = "card_button_only"`）时，必须由主人点击卡片确认按钮获取一次性 `--approval-token` 后再随 `--confirmed --execute` 传入（文本回复与表情贴纸均无效）。
+- 若启用了同群双身份分流（`permissions.identity_routing.enabled = true`），请严格按事件中的 `reply_identity`（`user` / `bot`）传入 `--as user` 或 `--as bot`：同群内 `@本人` 与同时 `@本人 + @机器人` 默认走个人号审批，独立 `@机器人` 按机器人策略与隔离线程执行，互不干扰。
 - 仅当明确属于 `owner_ai_summon`（主人主动点名让 AI 回复）时，才允许传 `--force-after-owner`。
 - 若业务线程只负责把需求转交 PMO 建单，**不要抢发「已转交 PMO」的中间废话**，由 PMO 完成后统一发 1 条最终回复。
 

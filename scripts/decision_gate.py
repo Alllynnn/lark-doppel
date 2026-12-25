@@ -31,6 +31,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 import avatar_paths  # noqa: E402
+import identity_policy  # noqa: E402
 import platform_compat  # noqa: E402
 
 DEFAULT_BASE_URL = "https://api.openai.com/v1"
@@ -1874,11 +1875,36 @@ def evaluate_row(
     )
     listener_mentions = [str(x) for x in ((cfg.get("listener") or {}).get("mention_names") or []) if x]
     allowed_topic_mentions = list(dict.fromkeys([*listener_mentions, *bot_info["bot_mention_names"]]))
+    mention_info = identity_policy.classify_mentions(
+        content,
+        listener_mentions,
+        bot_info["bot_mention_names"],
+        cfg=cfg,
+    )
+    is_explicit_owner_mention = bool(mention_info["has_owner_mention"])
     is_explicit_bot_mention = (
         chat_id not in bot_info["bot_route_chat_ids"]
-        and any(f"@{nm}" in content for nm in bot_info["bot_mention_names"])
+        and bool(mention_info["has_bot_mention"])
     )
-    is_explicit_owner_mention = any(f"@{nm}" in content for nm in listener_mentions)
+
+    if (
+        mention_info["mention_target"] == "both"
+        and mention_info["preferred_identity"] == "user"
+        and not _SHORT_ACK_RE.match(clean_content)
+        and not _BOT_PROBE_RE.search(clean_content)
+    ):
+        if clean_content or has_media_payload:
+            dec = {
+                "action": "WAKE",
+                "layer": "rule",
+                "category": "inbound_owner_priority_mention",
+                "route_hint": "",
+                "mention_target": "both",
+                "preferred_identity": "user",
+                "reason": "同时@本人与机器人，按优先级走个人审批通道",
+            }
+            _log_decision(log_path, r, dec)
+            return dec
 
     if is_explicit_bot_mention and not _SHORT_ACK_RE.match(clean_content) and not _BOT_PROBE_RE.search(clean_content):
         if clean_content or has_media_payload:
@@ -1887,6 +1913,8 @@ def evaluate_row(
                 "layer": "rule",
                 "category": "inbound_bot_summon",
                 "route_hint": "",
+                "mention_target": mention_info["mention_target"],
+                "preferred_identity": "bot",
                 "reason": "明确@机器人提问放行",
             }
             _log_decision(log_path, r, dec)
@@ -2771,20 +2799,25 @@ def evaluate_reaction_row(
                     con.close()
         return False
 
-    # Case 1: Owner reacts to bot DM or bot-authored message -> quick approval!
+    # Case 1: Owner reacts to bot DM or bot-authored message -> quick approval (unless card_button_only)!
     if is_owner:
-        if (
-            rw_cfg["owner_bot_dm_approvals_enabled"]
-            and (chat_id in owner_dm_chats or target_is_bot_msg)
-            and is_owner_approval
-        ):
-            return _finish({
-                "action": "WAKE",
-                "layer": "reaction_rule",
-                "category": "owner_reaction_approval",
-                "route_hint": "",
-                "reason": f"主人对机器人消息贴快捷审批表情({emoji_raw})",
-            })
+        if (chat_id in owner_dm_chats or target_is_bot_msg) and is_owner_approval:
+            if identity_policy.is_card_button_only_mode(cfg_dict):
+                return _finish({
+                    "action": "IGNORE",
+                    "layer": "reaction_rule",
+                    "category": "reaction_button_only_mode",
+                    "route_hint": "",
+                    "reason": f"严格仅按钮审批模式已启用，忽略主人快捷审批表情({emoji_raw})",
+                })
+            if rw_cfg["owner_bot_dm_approvals_enabled"]:
+                return _finish({
+                    "action": "WAKE",
+                    "layer": "reaction_rule",
+                    "category": "owner_reaction_approval",
+                    "route_hint": "",
+                    "reason": f"主人对机器人消息贴快捷审批表情({emoji_raw})",
+                })
 
         # Case 1b: Owner reacts with confirmation/signal emoji to a colleague's message in high-SNR scope
         target_is_colleague_msg = bool(

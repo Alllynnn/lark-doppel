@@ -35,6 +35,7 @@ if str(SCRIPT_DIR) not in sys.path:
 import avatar_paths  # noqa: E402
 import channel_adapter  # noqa: E402
 import decision_gate  # noqa: E402
+import identity_policy  # noqa: E402
 import larkx_watch  # noqa: E402
 import memory_provider  # noqa: E402
 import platform_compat  # noqa: E402
@@ -295,13 +296,22 @@ def _read_unprocessed_events(
     return out
 
 
-def _compute_binding_key(ev: Dict[str, Any]) -> Tuple[str, str]:
+def _compute_binding_key(
+    ev: Dict[str, Any],
+    cfg: Optional[Dict[str, Any]] = None,
+    reply_identity: Optional[str] = None,
+) -> Tuple[str, str]:
     chat_id = str(ev.get("chat_id") or "")
     chat_type = str(ev.get("chat_type") or "").upper()
     topic_key = str(ev.get("root_id") or ev.get("anchor") or ev.get("msg_id") or "")
     # Only group/topic threads auto-bind by topic_key. P2P chats intentionally do NOT
     # permanently bind to one thread so topic switches never cross-contaminate old threads.
     if chat_type in ("GROUP", "TOPIC", "TOPIC_GROUP") and topic_key:
+        ident = str(reply_identity or ev.get("reply_identity") or "").strip().lower()
+        if cfg is not None and ident == "bot":
+            ir = identity_policy.get_identity_routing_config(cfg)
+            if ir["enabled"] and ir["isolate_bot_topic_bindings"]:
+                return f"topic:bot:{chat_id}:{topic_key}", topic_key
         return f"topic:{chat_id}:{topic_key}", topic_key
     return "", topic_key
 
@@ -441,38 +451,74 @@ def _owner_command_chat_ids(cfg: Optional[Dict[str, Any]] = None) -> Set[str]:
 
 def _resolve_reply_policy(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Return normalized external-reply confirmation policy (tightened by default)."""
-    perms = (cfg.get("permissions") if isinstance(cfg, dict) and isinstance(cfg.get("permissions"), dict) else {})
-    auto_reply_enabled = perms.get("auto_reply_feishu") is True
-    allowlist = sorted(
-        {
-            str(x).strip()
-            for x in (perms.get("auto_reply_allowlist_chat_ids") or [])
-            if str(x).strip()
-        }
-    )
-    default_flow = "direct_reply_via_feishu_reply_wrapper" if auto_reply_enabled else "confirm_before_send"
-    reply_flow = str(perms.get("reply_flow") or default_flow).strip() or default_flow
-    return {
-        "auto_reply_feishu": auto_reply_enabled,
-        "reply_flow": reply_flow,
-        "confirmation_required_by_default": not auto_reply_enabled,
-        "auto_reply_allowlist_chat_ids": allowlist,
-    }
+    return identity_policy.build_reply_policy_summary(cfg)
 
 
 def _is_chat_auto_reply_allowed(
     chat_id: str,
     cfg: Optional[Dict[str, Any]] = None,
     cmd_chats: Optional[Set[str]] = None,
+    *,
+    identity: str = "user",
 ) -> bool:
     cid = str(chat_id or "").strip()
     owner_chats = cmd_chats if cmd_chats is not None else _owner_command_chat_ids(cfg)
-    if cid and cid in owner_chats:
-        return True
-    policy = _resolve_reply_policy(cfg)
-    if policy["auto_reply_feishu"]:
-        return True
-    return bool(cid and cid in set(policy["auto_reply_allowlist_chat_ids"]))
+    allowed, _ = identity_policy.is_auto_reply_allowed(
+        cfg,
+        cid,
+        identity=identity,
+        owner_dm_chat_ids=owner_chats,
+    )
+    return allowed
+
+
+def _resolve_event_identity(
+    ev: Dict[str, Any],
+    cfg: Optional[Dict[str, Any]] = None,
+    *,
+    db_path: Optional[Path] = None,
+    cmd_chats: Optional[Set[str]] = None,
+) -> Tuple[str, Dict[str, Any]]:
+    """Resolve `(reply_identity, mention_info)` for an inbound/outgoing Feishu event.
+
+    Honors simultaneous `@Owner` + `@Bot` precedence (`both_mentions_precedence`, default `'user'`).
+    """
+    cfg_dict = cfg if isinstance(cfg, dict) else {}
+    chat_id = str(ev.get("chat_id") or "").strip()
+    owner_chats = cmd_chats if cmd_chats is not None else _owner_command_chat_ids(cfg_dict)
+    bot_info = decision_gate.get_bot_identity(cfg_dict)
+    bot_mentions = bot_info["bot_mention_names"]
+    bot_group_oc_map = bot_info["group_oc_chat_ids"]
+    listener_mentions = [str(x) for x in ((cfg_dict.get("listener") or {}).get("mention_names") or []) if str(x).strip()]
+    content_str = str(ev.get("content") or "")
+    mention_info = identity_policy.classify_mentions(
+        content_str,
+        listener_mentions,
+        bot_mentions,
+        cfg=cfg_dict,
+    )
+
+    is_bot_p2p = (
+        str(ev.get("event_kind") or "").strip().lower() == "bot_p2p_message"
+        or str(ev.get("channel") or "").strip() == "feishu_bot_p2p"
+    )
+    if is_bot_p2p or (chat_id and chat_id in owner_chats):
+        return "bot", mention_info
+
+    chat_type_upper = str(ev.get("chat_type") or "").upper()
+    ir = identity_policy.get_identity_routing_config(cfg_dict)
+    if chat_type_upper in ("GROUP", "TOPIC", "TOPIC_GROUP"):
+        if mention_info["mention_target"] == "both":
+            return mention_info["preferred_identity"], mention_info
+        if mention_info["mention_target"] == "owner":
+            return "user", mention_info
+        if mention_info["mention_target"] == "bot" and (chat_id in bot_group_oc_map or ir["enabled"]):
+            return "bot", mention_info
+        if chat_id in bot_group_oc_map and db_path is not None:
+            tinfo = decision_gate.is_ai_or_bot_active_topic(db_path, ev, cfg=cfg_dict)
+            if tinfo.get("bot_involved"):
+                return "bot", mention_info
+    return "user", mention_info
 
 
 def _extract_event_epoch(ev: Dict[str, Any]) -> float:
@@ -997,6 +1043,8 @@ def resolve_short_confirm_target(
     4. No second distinct source_thread sent a card to this chat within the conflict window (`min(window, 120s)`).
     5. No intervening owner message (`direction='out'`) in `messages.db` between the worker card and this confirmation.
     """
+    if identity_policy.is_card_button_only_mode(cfg):
+        return None
     fp_cfg = cfg.get("fast_path") if isinstance(cfg.get("fast_path"), dict) else {}
     if not bool(fp_cfg.get("owner_dm_short_confirm_direct", True)):
         return None
@@ -1128,12 +1176,24 @@ def resolve_bound_topic_target(
     dispatch_log_path: Optional[Path] = None,
     om_cache_path: Optional[Path] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Return target thread metadata if `ev` belongs to an already-bound group topic, owner DM quote-reply,
-    or unambiguous owner DM short confirmation within the active window.
+    """Return target thread metadata if `ev` belongs to an already-bound group topic, identity
+    execution channel, owner DM quote-reply, or unambiguous owner DM short confirmation.
     """
-    bkey, topic_key = _compute_binding_key(ev)
+    is_bot_p2p = (
+        str(ev.get("event_kind") or "").strip().lower() == "bot_p2p_message"
+        or str(ev.get("channel") or "").strip() == "feishu_bot_p2p"
+    )
+    if is_bot_p2p:
+        return None
+    owner_chats = _owner_command_chat_ids(cfg)
+    reply_identity, _ = _resolve_event_identity(ev, cfg, db_path=db_path, cmd_chats=owner_chats)
+    chat_id = str(ev.get("chat_id") or "").strip()
+    excluded = _excluded_master_threads(cfg)
+    exec_ch = identity_policy.resolve_execution_channel(
+        cfg, chat_id, identity=reply_identity, owner_dm_chat_ids=owner_chats
+    )
+    bkey, topic_key = _compute_binding_key(ev, cfg=cfg, reply_identity=reply_identity)
     if bkey and bkey.startswith("topic:"):
-        excluded = _excluded_master_threads(cfg)
         perms = cfg.get("permissions") or {}
         static_topics = perms.get("topic_thread_bindings") or {}
         if topic_key and topic_key in static_topics:
@@ -1164,7 +1224,28 @@ def resolve_bound_topic_target(
                         "title": str(ab.get("title") or ""),
                         "updated_at": str(ab.get("updated_at") or ""),
                     }
+        if exec_ch["target_thread_id"] and exec_ch["target_thread_id"] not in excluded:
+            return {
+                "source": "identity_channel",
+                "binding_key": bkey,
+                "topic_key": topic_key,
+                "thread_id": exec_ch["target_thread_id"],
+                "project_id": exec_ch["target_project_id"],
+                "execution_channel": exec_ch["execution_channel"],
+                "title": f"{exec_ch['execution_channel']} ({reply_identity})",
+            }
         return None
+
+    if exec_ch["target_thread_id"] and exec_ch["target_thread_id"] not in excluded:
+        return {
+            "source": "identity_channel",
+            "binding_key": f"identity:{reply_identity}:{chat_id}",
+            "topic_key": topic_key,
+            "thread_id": exec_ch["target_thread_id"],
+            "project_id": exec_ch["target_project_id"],
+            "execution_channel": exec_ch["execution_channel"],
+            "title": f"{exec_ch['execution_channel']} ({reply_identity})",
+        }
 
     reply_hit = resolve_reply_chain_target(
         ev,
@@ -1669,7 +1750,11 @@ def _enrich_events(events: List[Dict[str, Any]], cfg: Dict[str, Any]) -> List[Di
         chat_id = str(ev.get("chat_id") or "")
         sender_name = str(ev.get("sender_name") or "")
         root_id = str(ev.get("root_id") or "")
-        bkey, topic_key = _compute_binding_key(ev)
+        reply_identity, mention_info = _resolve_event_identity(ev, cfg, db_path=db_path, cmd_chats=cmd_chats)
+        exec_ch = identity_policy.resolve_execution_channel(
+            cfg, chat_id, identity=reply_identity, owner_dm_chat_ids=cmd_chats
+        )
+        bkey, topic_key = _compute_binding_key(ev, cfg=cfg, reply_identity=reply_identity)
 
         bound = None
         if topic_key and topic_key in static_topics:
@@ -1680,14 +1765,6 @@ def _enrich_events(events: List[Dict[str, Any]], cfg: Dict[str, Any]) -> List[Di
                 "project_id": st.get("project_id"),
                 "title": st.get("topic_name"),
             }
-        elif chat_id in static_chats:
-            sc = static_chats[chat_id]
-            bound = {
-                "source": "static_chat",
-                "thread_id": sc.get("thread_id"),
-                "project_id": sc.get("project_id"),
-                "title": sc.get("chat_name"),
-            }
         elif bkey and bkey.startswith("topic:") and bkey in auto_bindings:
             ab = auto_bindings[bkey]
             bound = {
@@ -1696,6 +1773,22 @@ def _enrich_events(events: List[Dict[str, Any]], cfg: Dict[str, Any]) -> List[Di
                 "project_id": ab.get("project_id"),
                 "title": ab.get("title"),
                 "updated_at": ab.get("updated_at"),
+            }
+        elif exec_ch["target_thread_id"] and exec_ch["target_thread_id"] not in exclude_threads:
+            bound = {
+                "source": "identity_channel",
+                "thread_id": exec_ch["target_thread_id"],
+                "project_id": exec_ch["target_project_id"],
+                "execution_channel": exec_ch["execution_channel"],
+                "title": f"{exec_ch['execution_channel']} ({reply_identity})",
+            }
+        elif (not exec_ch["isolate_topic_binding"]) and chat_id in static_chats:
+            sc = static_chats[chat_id]
+            bound = {
+                "source": "static_chat",
+                "thread_id": sc.get("thread_id"),
+                "project_id": sc.get("project_id"),
+                "title": sc.get("chat_name"),
             }
 
         reply_chain_hit = None
@@ -1728,18 +1821,38 @@ def _enrich_events(events: List[Dict[str, Any]], cfg: Dict[str, Any]) -> List[Di
         )
         if is_bot_p2p:
             # Strict non-owner isolation for colleague bot P2P DMs
+            bp_bound = None
+            if exec_ch["target_thread_id"] and exec_ch["target_thread_id"] not in exclude_threads:
+                bp_bound = {
+                    "source": "identity_channel",
+                    "thread_id": exec_ch["target_thread_id"],
+                    "project_id": exec_ch["target_project_id"],
+                    "execution_channel": exec_ch["execution_channel"],
+                    "title": f"{exec_ch['execution_channel']} (bot)",
+                }
             item["binding_key"] = ""
             item["topic_key"] = ""
-            item["bound"] = None
+            item["bound"] = bp_bound
             item["is_owner"] = False
             item["owner_ai_summon"] = False
             item["bot_summon"] = True
             item["reply_identity"] = "bot"
-            bp_auto_allowed = _is_chat_auto_reply_allowed(chat_id, cfg, cmd_chats)
+            item["mention_target"] = "bot"
+            item["autonomy_mode"] = exec_ch["autonomy_mode"]
+            item["execution_channel"] = exec_ch["execution_channel"]
+            item["identity_master_thread_id"] = exec_ch["master_thread_id"]
+            bp_auto_allowed, bp_reason = identity_policy.is_auto_reply_allowed(
+                cfg, chat_id, identity="bot", owner_dm_chat_ids=cmd_chats
+            )
+            item["approval_policy"] = (
+                identity_policy.POLICY_AUTO if bp_auto_allowed else identity_policy.POLICY_CONFIRM
+            )
+            item["approval_policy_reason"] = bp_reason
+            item["approval_mode"] = identity_policy.get_approval_mode(cfg, identity="bot", chat_id=chat_id)
             item["auto_reply_allowed"] = bp_auto_allowed
             item["reply_confirmation_required"] = not bp_auto_allowed
             item["project_hint"] = _match_project_hint(ev, cfg)
-            intent_tier, rec_thought = classify_intent_tier(ev, None)
+            intent_tier, rec_thought = classify_intent_tier(ev, bp_bound)
             if not bp_auto_allowed and intent_tier == "l1_master_direct":
                 intent_tier, rec_thought = "l2_readonly_light", "low"
             item["intent_tier"] = intent_tier
@@ -1763,22 +1876,24 @@ def _enrich_events(events: List[Dict[str, Any]], cfg: Dict[str, Any]) -> List[Di
         if reply_chain_hit is not None:
             item["reply_to_source_thread"] = reply_chain_hit
         item["project_hint"] = _match_project_hint(ev, cfg)
-        content_str = str(ev.get("content") or "")
-        is_bot_mention = any(nm and f"@{nm}" in content_str for nm in bot_mentions)
-        chat_type_upper = str(ev.get("chat_type") or "").upper()
-        if chat_id in cmd_chats:
-            reply_identity = "bot"
-        elif chat_type_upper in ("GROUP", "TOPIC", "TOPIC_GROUP") and chat_id in bot_group_oc_map:
-            if is_bot_mention:
-                reply_identity = "bot"
-            else:
-                tinfo = decision_gate.is_ai_or_bot_active_topic(db_path, ev, cfg=cfg)
-                reply_identity = "bot" if tinfo.get("bot_involved") else "user"
-        else:
-            reply_identity = "user"
-        item["bot_summon"] = bool(is_bot_mention)
+        item["mention_target"] = mention_info["mention_target"]
+        item["bot_summon"] = bool(mention_info["has_bot_mention"] and reply_identity == "bot")
         item["reply_identity"] = reply_identity
-        ev_auto_allowed = _is_chat_auto_reply_allowed(chat_id, cfg, cmd_chats)
+        item["autonomy_mode"] = exec_ch["autonomy_mode"]
+        item["execution_channel"] = exec_ch["execution_channel"]
+        item["identity_master_thread_id"] = exec_ch["master_thread_id"]
+        ev_auto_allowed, ev_approval_reason = identity_policy.is_auto_reply_allowed(
+            cfg, chat_id, identity=reply_identity, owner_dm_chat_ids=cmd_chats
+        )
+        item["approval_policy"] = (
+            identity_policy.POLICY_AUTO if ev_auto_allowed else identity_policy.POLICY_CONFIRM
+        )
+        item["approval_policy_reason"] = ev_approval_reason
+        item["approval_mode"] = identity_policy.get_approval_mode(
+            cfg,
+            identity=None if chat_id in cmd_chats else reply_identity,
+            chat_id=chat_id,
+        )
         item["auto_reply_allowed"] = ev_auto_allowed
         item["reply_confirmation_required"] = not ev_auto_allowed
         if live_guard_enabled:
@@ -2527,9 +2642,16 @@ def _format_bound_topic_dispatch_message(
     elif any("auto_reply_allowed" in e for e in evs):
         auto_reply_allowed = all(bool(e.get("auto_reply_allowed")) for e in evs)
     elif isinstance(cfg, dict):
-        auto_reply_allowed = _is_chat_auto_reply_allowed(chat_id, cfg, owner_cmd_chats)
+        eff_ident = reply_identity if reply_identity in ("user", "bot") else "user"
+        auto_reply_allowed = _is_chat_auto_reply_allowed(chat_id, cfg, owner_cmd_chats, identity=eff_ident)
     else:
         auto_reply_allowed = False
+    eff_mode_ident = None if is_owner_dm_chat else (reply_identity if reply_identity in ("user", "bot") else "user")
+    button_only = (
+        identity_policy.is_card_button_only_mode(cfg, identity=eff_mode_ident, chat_id=chat_id)
+        if isinstance(cfg, dict)
+        else False
+    )
     owner_bot_dm_chat_id = ""
     if isinstance(cfg, dict):
         dm_cfg = cfg.get("owner_bot_dm") if isinstance(cfg.get("owner_bot_dm"), dict) else {}
@@ -2661,15 +2783,25 @@ def _format_bound_topic_dispatch_message(
     q_thread_id = shlex.quote(thread_id)
     if auto_reply_allowed:
         if is_owner_dm_reply or is_owner_dm_short_confirm:
+            if button_only:
+                owner_dm_rule_1 = (
+                    "1. 当前启用了**严格仅按钮审批模式**（`permissions.approval_mode=card_button_only`）："
+                    "主人私聊的文字回复（包括「发吧 / 确认 / 可以」）**不会**放行外部发送；"
+                    "若主人是对此前草稿提出修改意见，请修订草稿后重新发送带审批按钮的确认卡，待主人点击卡片确认按钮获取一次性 `--approval-token` 后再外发。"
+                )
+            else:
+                owner_dm_rule_1 = (
+                    "1. 若主人本次回复/短确认（如「发吧 / 确认 / 可以」）是对本线程此前提交的**外部回复草稿**的放行批示：\n"
+                    "   - 请使用**原外部会话的 `chat_id` 与 `reply_to`**，调用 `feishu_reply.py --chat-id <原会话chat_id> --reply-to <原消息msg_id> --source-thread "
+                    + q_thread_id
+                    + " --confirmed --text-stdin --execute` 发出最终回复（**对外部同事/群会话不要加 `--force-after-owner`**，保留 `live_chat_guard` 保护）；\n"
+                    "   - 发出后再用下方命令向主人私密机器人通道简短回执（切勿把拟发给同事的正文错发回主人私聊）。"
+                )
             lines.extend(
                 [
                     "",
                     "【执行要求】",
-                    "1. 若主人本次回复/短确认（如「发吧 / 确认 / 可以」）是对本线程此前提交的**外部回复草稿**的放行批示：",
-                    "   - 请使用**原外部会话的 `chat_id` 与 `reply_to`**，调用 `feishu_reply.py --chat-id <原会话chat_id> --reply-to <原消息msg_id> --source-thread "
-                    + q_thread_id
-                    + " --confirmed --text-stdin --execute` 发出最终回复（**对外部同事/群会话不要加 `--force-after-owner`**，保留 `live_chat_guard` 保护）；",
-                    "   - 发出后再用下方命令向主人私密机器人通道简短回执（切勿把拟发给同事的正文错发回主人私聊）。",
+                    owner_dm_rule_1,
                     "2. 若主人表示「暂缓 / 我亲自回 / 先不发 / 拒绝」，请**不要**向原外部会话发送回复，仅按需向主人简短确认收到。",
                     "3. 若本条是主人对本线程进展或问题的追问，请基于真实源码/日志核查后用下方命令直接回复主人私密机器人通道（**勿回传总控**）：",
                     "```bash",
@@ -2683,6 +2815,7 @@ def _format_bound_topic_dispatch_message(
                 ]
             )
         else:
+            as_flag = f" --as {reply_identity}" if reply_identity in ("user", "bot") else ""
             lines.extend(
                 [
                     "",
@@ -2691,7 +2824,7 @@ def _format_bound_topic_dispatch_message(
                     "2. 完成后直接调用以下脚本回复原飞书话题（**勿回传总控**）：",
                     "```bash",
                     f"python3 {q_reply_script} \\",
-                    f"  --chat-id {q_chat_id} --reply-to {q_reply_msg_id}{force_flag} \\",
+                    f"  --chat-id {q_chat_id} --reply-to {q_reply_msg_id}{as_flag}{force_flag} \\",
                     f"  --source-thread {q_thread_id} --text-stdin --execute << 'EOF'",
                     "<自然中文大白话清晰回答，不暴露英文表名/内部字段/AI模型名>",
                     "EOF",
@@ -2704,28 +2837,47 @@ def _format_bound_topic_dispatch_message(
         safe_chat_name = re.sub(r"[\r\n]+", " ", str(chat_name or "")).strip()[:80] or chat_id
         q_owner_dm_target = shlex.quote(owner_dm_target)
         q_draft_title = shlex.quote(f"回复草稿确认 · {safe_chat_name}")
+        eff_ident = reply_identity if reply_identity in ("user", "bot") else "user"
+        as_flag = f" --as {reply_identity}" if reply_identity in ("user", "bot") else ""
+        target_bind_flags = (
+            f"  --target-chat-id {q_chat_id} --target-reply-to {q_reply_msg_id} --target-identity {shlex.quote(eff_ident)} \\\n"
+            if button_only
+            else ""
+        )
+        confirm_policy_desc = (
+            "当前配置为**严格仅按钮审批模式**（`permissions.approval_mode=card_button_only`），"
+            "**禁止未经主人点击审批卡片按钮直接外发**（主人私聊文本回复与表情回复均不生效）"
+            if button_only
+            else "当前配置为默认收紧回复模式（`permissions.auto_reply_feishu=false` / `confirm_before_send`），**禁止未经主人确认直接外发给同事或群聊**"
+        )
+        after_confirm_flags = (
+            '--confirmed --approval-token "<卡片审批凭证>"'
+            if button_only
+            else "--confirmed"
+        )
         lines.extend(
             [
                 "",
                 "【执行要求（默认收紧：对外回复须先经主人确认）】",
                 "1. 请基于真实源码/日志/现状完成只读核查并起草回复正文（严禁空口猜测）。",
-                "2. 当前配置为默认收紧回复模式（`permissions.auto_reply_feishu=false` / `confirm_before_send`），**禁止未经主人确认直接外发给同事或群聊**；请先通过主人私密机器人通道发送回复草稿确认卡（若未配置 `owner_bot_dm`，则不加 `--execute` 预览草稿等待确认），**等待确认期间请勿 `settle`/归档当前线程**，以免卡片回调找不到活跃目标：",
+                f"2. {confirm_policy_desc}；请先通过主人私密机器人通道发送回复草稿确认卡（若未配置 `owner_bot_dm`，则不加 `--execute` 预览草稿等待确认），**等待确认期间请勿 `settle`/归档当前线程**，以免卡片回调找不到活跃目标：",
                 "```bash",
                 f"python3 {q_reply_script} \\",
                 f"  --chat-id {q_owner_dm_target} --title {q_draft_title} \\",
                 f"  --source-thread {q_thread_id} \\",
+                *( [target_bind_flags.rstrip("\n")] if target_bind_flags else [] ),
                 "  --actions '确认发送=approve_reply|primary,暂缓=defer|default,我亲自回=owner_handle|default' \\",
                 "  --text-stdin --execute << 'EOF'",
-                f"目标会话：{safe_chat_name}（`chat_id={chat_id}`，`reply_to={reply_msg_id}`）",
+                f"目标会话：{safe_chat_name}（`chat_id={chat_id}`，`reply_to={reply_msg_id}`，发送身份=`{eff_ident}`）",
                 "拟发送回复草稿：",
                 "<自然中文大白话清晰回答，不暴露英文表名/内部字段/AI模型名>",
                 "EOF",
                 "```",
-                "3. 仅在主人明确确认后，再带 `--confirmed --execute` 发出至原会话（对外部同事/群会话不要加 `--force-after-owner`，保留 `live_chat_guard`）：",
+                f"3. 仅在主人{'点击卡片确认按钮并收到审批凭证' if button_only else '明确确认'}后，再带 `{after_confirm_flags} --execute` 发出至原会话（对外部同事/群会话不要加 `--force-after-owner`，保留 `live_chat_guard`）：",
                 "```bash",
                 f"python3 {q_reply_script} \\",
-                f"  --chat-id {q_chat_id} --reply-to {q_reply_msg_id} \\",
-                f"  --source-thread {q_thread_id} --confirmed --text-stdin --execute << 'EOF'",
+                f"  --chat-id {q_chat_id} --reply-to {q_reply_msg_id}{as_flag} \\",
+                f"  --source-thread {q_thread_id} {after_confirm_flags} --text-stdin --execute << 'EOF'",
                 "<主人确认后的最终回复正文>",
                 "EOF",
                 "```",

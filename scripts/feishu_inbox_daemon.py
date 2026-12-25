@@ -48,6 +48,7 @@ if str(SCRIPT_DIR) not in sys.path:
 
 import avatar_paths  # noqa: E402
 import decision_gate  # noqa: E402
+import identity_policy  # noqa: E402
 import larkx_watch  # noqa: E402
 import platform_compat  # noqa: E402
 import router_state  # noqa: E402
@@ -1522,7 +1523,23 @@ def _select_lane_for_event(
     db_path: Optional[Path] = None,
 ) -> str:
     cid = str(ev.get("chat_id") or "")
-    if cid in chat_to_lane and chat_to_lane[cid] in lanes:
+    is_bot_p2p = (
+        str(ev.get("event_kind") or "").strip().lower() == "bot_p2p_message"
+        or str(ev.get("channel") or "").strip() == "feishu_bot_p2p"
+    )
+    if is_bot_p2p:
+        return "main_inbox"
+    isolate_bot_lane = False
+    if gate_cfg is not None:
+        owner_chats = router_state._owner_command_chat_ids(gate_cfg)
+        ev_identity, _ = router_state._resolve_event_identity(ev, gate_cfg, db_path=db_path, cmd_chats=owner_chats)
+        exec_ch = identity_policy.resolve_execution_channel(
+            gate_cfg, cid, identity=ev_identity, owner_dm_chat_ids=owner_chats
+        )
+        if exec_ch["lane"] and exec_ch["lane"] in lanes:
+            return exec_ch["lane"]
+        isolate_bot_lane = bool(exec_ch["isolate_topic_binding"])
+    if (not isolate_bot_lane) and cid in chat_to_lane and chat_to_lane[cid] in lanes:
         return chat_to_lane[cid]
     if (
         "topic_direct" in lanes
@@ -1550,6 +1567,7 @@ def _maybe_dispatch_instant_ack(
     lane: Dict[str, Any],
     ev: Dict[str, Any],
     gate_cfg: Optional[Dict[str, Any]] = None,
+    db_path: Optional[Path] = None,
 ) -> bool:
     """Optionally send a non-blocking 1s instant ACK via feishu_reply.py for new topic/owner-DM questions."""
     if str(ev.get("event_kind") or "message") == "reaction":
@@ -1578,10 +1596,13 @@ def _maybe_dispatch_instant_ack(
     if not msg_id or not chat_id or not FEISHU_REPLY_PY.is_file():
         return False
 
-    # Respect default confirm-before-send policy before claiming an ACK was dispatched
-    if not router_state._is_chat_auto_reply_allowed(chat_id, gate_cfg):
+    # Respect default confirm-before-send & per-identity policy before claiming an ACK was dispatched
+    ev_identity = str(ev.get("reply_identity") or "").strip().lower()
+    if ev_identity not in ("user", "bot"):
+        ev_identity, _ = router_state._resolve_event_identity(ev, gate_cfg, db_path=db_path)
+    if not router_state._is_chat_auto_reply_allowed(chat_id, gate_cfg, identity=ev_identity):
         _log(
-            f"INSTANT_ACK_SKIPPED_CONFIRM_POLICY lane={lane.get('name')} chat={chat_id} id={ev.get('id')} "
+            f"INSTANT_ACK_SKIPPED_CONFIRM_POLICY lane={lane.get('name')} chat={chat_id} identity={ev_identity} id={ev.get('id')} "
             "(permissions.auto_reply_feishu is false and chat is not allowlisted)"
         )
         return False
@@ -1601,7 +1622,16 @@ def _maybe_dispatch_instant_ack(
             ts_data = _load_json(ts_path) or {}
             topics = ts_data.get("topics") or ts_data.get("bindings") or {}
             if isinstance(topics, dict):
-                if msg_id in topics or f"topic:{chat_id}:{msg_id}" in topics or (root_id and (root_id in topics or f"topic:{chat_id}:{root_id}" in topics)):
+                topic_keys = [
+                    msg_id,
+                    f"topic:{chat_id}:{msg_id}",
+                    f"topic:bot:{chat_id}:{msg_id}",
+                ]
+                if root_id:
+                    topic_keys.extend(
+                        [root_id, f"topic:{chat_id}:{root_id}", f"topic:bot:{chat_id}:{root_id}"]
+                    )
+                if any(tk in topics for tk in topic_keys):
                     return False
 
     cooldown_secs = max(0.0, float(ack_cfg.get("cooldown_secs") or 0.0))
@@ -1630,6 +1660,8 @@ def _maybe_dispatch_instant_ack(
                 chat_id,
                 "--reply-to",
                 msg_id,
+                "--as",
+                ev_identity,
                 "--kind",
                 "instant_ack",
                 "--source-thread",
@@ -2439,7 +2471,7 @@ def _run_daemon_loop(args: argparse.Namespace, paths: Optional[Dict[str, Path]] 
                 not skip_l0
                 and lane_name == "main_inbox"
                 and fast_l0_responder is not None
-                and fast_l0_responder.is_l0_candidate(ev, gate_cfg_live)
+                and fast_l0_responder.is_l0_candidate(ev, gate_cfg_live, db_path=cfg.db_path)
             ):
                 ev_copy = dict(ev)
                 cfg_snap = dict(gate_cfg_live) if isinstance(gate_cfg_live, dict) else {}
@@ -2482,7 +2514,7 @@ def _run_daemon_loop(args: argparse.Namespace, paths: Optional[Dict[str, Path]] 
                     f"chat={ev.get('chat_id')}({ev.get('chat_name')}) root={ev.get('root_id') or ev.get('parent_id') or ev.get('msg_id')}"
                 )
             lane = lanes[lane_name]
-            if _maybe_dispatch_instant_ack(lane, ev, gate_cfg=gate_cfg_live):
+            if _maybe_dispatch_instant_ack(lane, ev, gate_cfg=gate_cfg_live, db_path=cfg.db_path):
                 ev["instant_ack_dispatched"] = True
             buf = pending_by_lane.get(lane_name)
             ts_now = time.time()

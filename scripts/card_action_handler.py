@@ -29,6 +29,7 @@ if str(SCRIPT_DIR) not in sys.path:
 
 import avatar_paths  # noqa: E402
 import feishu_reply  # noqa: E402
+import identity_policy  # noqa: E402
 import platform_compat  # noqa: E402
 import router_state  # noqa: E402
 
@@ -301,6 +302,60 @@ def _lookup_dispatch_card_context(message_id: str, cfg: Dict[str, Any]) -> Tuple
     return ct, (cbody or cb)
 
 
+_EXPLICIT_APPROVAL_ACTION_CODES = {
+    "approve_reply",
+    "confirm_send",
+    "send_reply",
+    "approve",
+    "confirm",
+    "yes",
+    "ok",
+    "proceed",
+}
+_EXPLICIT_APPROVAL_LABELS = {
+    "确认发送",
+    "同意执行",
+    "批准执行",
+    "批准发送",
+    "确认",
+    "批准",
+    "同意",
+}
+
+
+def _is_explicit_send_approval_action(action_code: str, label: str, custom_opinion: str = "") -> bool:
+    """Return True ONLY for explicit approval button actions (never unknown/navigation buttons)."""
+    if str(custom_opinion or "").strip():
+        return False
+    action_kind = _classify_card_action(action_code, label, custom_opinion)
+    if action_kind not in ("approve", "approve_reply"):
+        return False
+    clean_action = str(action_code or "").strip().lower()
+    clean_label = str(label or "").strip()
+    if clean_action in _EXPLICIT_APPROVAL_ACTION_CODES:
+        return True
+    if clean_label in _EXPLICIT_APPROVAL_LABELS:
+        return True
+    return False
+
+
+def _is_card_from_owner_dm(cfg: Dict[str, Any], chat_id: str, event: Dict[str, Any]) -> bool:
+    """Verify card origin belongs to owner_bot_dm when owner_bot_dm is configured.
+
+    Server-authoritative `context.open_chat_id` / `event.chat_id` always takes precedence over
+    card-embedded `action.value.chat_id` so a button on an external group card can never spoof owner_bot_dm.
+    """
+    owner_chats = identity_policy._owner_dm_chat_ids_from_cfg(cfg)
+    if not owner_chats:
+        return True
+    ctx = event.get("context") if isinstance(event.get("context"), dict) else {}
+    origin_chat = str(ctx.get("open_chat_id") or event.get("chat_id") or "").strip()
+    if origin_chat:
+        return origin_chat in owner_chats
+    fallback_cid = str(chat_id or "").strip()
+    return bool(fallback_cid and fallback_cid in owner_chats)
+
+
 def _classify_card_action(action_code: str, label: str, custom_opinion: str = "") -> str:
     """Shared action classifier for both post-click card status and worker dispatch prompt."""
     clean_action = str(action_code or "").strip().lower()
@@ -474,6 +529,45 @@ def handle_card_action_event(
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     decision_line = [f"- 决策编号：`{decision_id}`"] if decision_id else []
     action_kind = _classify_card_action(action_code, label, custom_opinion)
+
+    approval_token = ""
+    target_chat_id = str(val.get("target_chat_id") or "").strip()
+    target_reply_to = str(val.get("target_reply_to") or "").strip()
+    target_identity = str(val.get("target_identity") or "").strip()
+    if _is_explicit_send_approval_action(action_code, label, custom_opinion) and _is_card_from_owner_dm(
+        cfg, chat_id, event
+    ):
+        try:
+            tok_rec = identity_policy.issue_approval_token(
+                cfg,
+                source_thread=target_tid,
+                operator_open_id=op_oid,
+                action_code=action_code or action_kind,
+                card_message_id=message_id,
+                decision_id=decision_id,
+                event_id=event_id,
+                target_chat_id=target_chat_id,
+                target_reply_to=target_reply_to,
+                target_identity=target_identity,
+            )
+            approval_token = str(tok_rec.get("token") or "").strip()
+        except Exception:
+            approval_token = ""
+
+    button_only = (
+        identity_policy.is_card_button_only_mode(
+            cfg,
+            identity=target_identity or None,
+            chat_id=target_chat_id,
+        )
+        or identity_policy.is_any_card_button_only_mode(cfg)
+    )
+    token_line = (
+        [f"- 卡片审批凭证：`{approval_token}`（严格仅按钮审批模式必传 `--approval-token {approval_token}`，单次有效）"]
+        if (approval_token and button_only)
+        else []
+    )
+    token_flag = f" --approval-token {approval_token}" if (approval_token and button_only) else ""
     if action_kind == "custom":
         dispatch_msg = "\n".join(
             [
@@ -485,7 +579,7 @@ def handle_card_action_event(
                 "",
                 "【执行要求】",
                 "1. 主人已通过飞书决策卡片输入框提交了上述自定义意见/补充要求，请严格按该意见处理。",
-                "2. 若本卡片是外部回复草稿确认卡：仅当主人明确指示修改后直接发出时，再使用原外部会话的 `chat_id`/`reply_to` 带 `--confirmed --text-stdin --execute` 发出（**对外部同事/群会话不要加 `--force-after-owner`**，保留 `live_chat_guard`）；若存在较大改动或未明确放行，请先修订草稿再次发卡确认，切勿擅自外发。",
+                "2. 若本卡片是外部回复草稿确认卡：仅当主人明确指示修改后直接发出且非严格仅按钮审批模式时，再使用原外部会话的 `chat_id`/`reply_to` 带 `--confirmed --text-stdin --execute` 发出（**对外部同事/群会话不要加 `--force-after-owner`**，保留 `live_chat_guard`）；若处于严格仅按钮审批模式（`approval_mode=card_button_only`）或存在较大改动/未明确放行，请先修订草稿再次发卡确认，切勿擅自外发。",
                 "3. 处理完成后向主人私密机器人通道调用 `feishu_reply.py`（带 `--force-after-owner`）汇报，或使用 `--update-message-id` 原地刷新进度卡片（勿回传总控）。",
             ]
         )
@@ -496,11 +590,12 @@ def handle_card_action_event(
                 f"- 操作时间：{now_str}",
                 f"- 审批卡片会话：`chat_id={chat_id}`，原卡片：`{message_id or 'unknown'}`",
                 *decision_line,
+                *token_line,
                 f"- 点击按钮：**{label}**（`action={action_code}`）",
                 f"- 指令内容：{prompt_text}",
                 "",
                 "【执行要求】",
-                "1. 主人已批准发送本线程提交的回复草稿，请使用**原外部会话的 `chat_id` 与 `reply_to`**（切勿发回主人私聊），调用 `feishu_reply.py --chat-id <原会话chat_id> --reply-to <原消息msg_id> --source-thread \"<当前线程ID>\" --confirmed --text-stdin --execute` 发出已确认正文。",
+                f"1. 主人已批准发送本线程提交的回复草稿，请使用**原外部会话的 `chat_id` 与 `reply_to`**（切勿发回主人私聊），调用 `feishu_reply.py --chat-id <原会话chat_id> --reply-to <原消息msg_id> --source-thread \"<当前线程ID>\" --confirmed{token_flag} --text-stdin --execute` 发出已确认正文。",
                 "2. **对外部同事或群会话发送时不要加 `--force-after-owner`**（保留 `live_chat_guard`，若主人在审批期间已亲自回复则静默收尾）。",
                 "3. 发出完成后，可向主人私密机器人通道（带 `--force-after-owner`）简短回执或使用 `--update-message-id` 刷新状态（勿回传总控）。",
             ]
@@ -527,11 +622,12 @@ def handle_card_action_event(
                 f"- 操作时间：{now_str}",
                 f"- 会话：`chat_id={chat_id}`，原卡片：`{message_id or 'unknown'}`",
                 *decision_line,
+                *token_line,
                 f"- 点击按钮：**{label}**（`action={action_code}`）",
                 f"- 指令内容：{prompt_text}",
                 "",
                 "【执行要求】",
-                "1. 主人已通过飞书交互卡片一键拍板，请立刻按该选项推进执行；若该选项包含对外发送已确认的飞书回复，请使用原外部会话的 `chat_id`/`reply_to` 并带 `--confirmed --text-stdin --execute`（外部会话不加 `--force-after-owner`）。",
+                f"1. 主人已通过飞书交互卡片一键拍板，请立刻按该选项推进执行；若该选项包含对外发送已确认的飞书回复，请使用原外部会话的 `chat_id`/`reply_to` 并带 `--confirmed{token_flag} --text-stdin --execute`（外部会话不加 `--force-after-owner`）。",
                 "2. 完成后向主人私密机器人通道调用 `feishu_reply.py`（带 `--force-after-owner`）汇报，或使用 `--update-message-id` 原地刷新进度卡片（勿回传总控）。",
             ]
         )
@@ -599,6 +695,8 @@ def handle_card_action_event(
         out_res["choice"] = choice
     if decision_id:
         out_res["decision_id"] = decision_id
+    if approval_token:
+        out_res["approval_token"] = approval_token
     return out_res
 
 

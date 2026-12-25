@@ -392,6 +392,41 @@
     "auto_reply_feishu": false,
     "reply_flow": "confirm_before_send",
     "reply_flow_note": "Tightened by default (confirm_before_send): external Feishu replies require human confirmation (draft via owner_bot_dm decision card, then send with --confirmed --execute) unless the target chat_id is in auto_reply_allowlist_chat_ids or auto_reply_feishu is explicitly set to true. Owner Bot DM itself is always allowed for approval cards and owner reports.",
+    "approval_mode": "standard",
+    "approval_mode_note": "Approval strictness: 'standard' (card button + owner DM text short-confirm + owner approval emojis) | 'card_button_only' (strictly requires clicking an authorized approval card button; disables text short-confirm & emoji approval shortcuts and requires a verified single-use --approval-token for --confirmed sends).",
+    "identity_routing": {
+      "enabled": false,
+      "both_mentions_precedence": "user",
+      "allow_bot_fallback_to_user": false,
+      "isolate_bot_topic_bindings": true,
+      "identities": {
+        "user": {
+          "autonomy_mode": "strict",
+          "approval_policy": "confirm_before_send",
+          "approval_mode": "",
+          "auto_reply_allowlist_chat_ids": [],
+          "execution_channel": "personal",
+          "master_thread_id": "",
+          "lane": "",
+          "target_thread_id": "",
+          "target_project_id": "",
+          "chat_overrides": {}
+        },
+        "bot": {
+          "autonomy_mode": "strict",
+          "approval_policy": "confirm_before_send",
+          "approval_mode": "",
+          "auto_reply_allowlist_chat_ids": [],
+          "execution_channel": "bot_assistant",
+          "master_thread_id": "",
+          "lane": "",
+          "target_thread_id": "",
+          "target_project_id": "",
+          "chat_overrides": {}
+        }
+      },
+      "note": "Optional symmetric dual-identity decoupling (Personal user vs Bot assistant). Each identity independently configures its own autonomy_mode (strict / balanced / turbo), approval_policy (confirm_before_send / auto_reply), approval_mode ('' inherit / standard / card_button_only), and smart-reply master_thread_id / lane / target_thread_id. Disabled by default so all external replies stay under strict confirm_before_send; supports both hybrid setups (e.g. user=strict+card_button_only, bot=turbo+own master_thread_id) and all-Turbo setups with separate personal & bot masters."
+    },
     "live_chat_guard": {
       "enabled": true,
       "window_secs": 180,

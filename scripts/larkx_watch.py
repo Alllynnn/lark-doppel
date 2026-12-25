@@ -27,6 +27,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 import avatar_paths  # noqa: E402
+import identity_policy  # noqa: E402
 import platform_compat  # noqa: E402
 
 DEFAULT_LARKX_DIR = avatar_paths.get_larkx_dir()
@@ -3436,14 +3437,19 @@ def _check_send_confirmation_policy(
     *,
     config_path: Optional[str] = None,
     confirmed: bool = False,
+    approval_token: str = "",
+    source_thread: str = "",
+    reply_to: str = "",
+    claim_token: bool = False,
+    _claim_out: Optional[Dict[str, Any]] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Enforce the default confirm-before-send policy for `larkx_watch.py send --execute`.
+    """Enforce the default confirm-before-send & strict button-only policy for `larkx_watch.py send --execute`.
 
+    `larkx_watch.py send` always sends via the owner's personal account (`identity="user"`).
     Returns `None` when sending is allowed, or a structured abort dict (exit code 3) when
-    external sending requires explicit human confirmation (`--confirmed`).
+    external sending requires explicit human confirmation (`--confirmed`, plus `--approval-token`
+    when `permissions.approval_mode == "card_button_only"`).
     """
-    if confirmed:
-        return None
     cid = str(target_chat_id or "").strip()
     cfg_file = Path(str(config_path)).expanduser() if config_path else avatar_paths.get_config_path()
     cfg_data: Dict[str, Any] = {}
@@ -3455,30 +3461,62 @@ def _check_send_confirmation_policy(
         except Exception:
             cfg_data = {}
 
-    perms = cfg_data.get("permissions") if isinstance(cfg_data.get("permissions"), dict) else {}
-    allowlist = {
-        str(x).strip()
-        for x in (perms.get("auto_reply_allowlist_chat_ids") or [])
-        if str(x).strip()
-    }
-    if cid and cid in allowlist:
-        return None
-    if perms.get("auto_reply_feishu") is True:
+    allowed, reason = identity_policy.is_auto_reply_allowed(cfg_data, cid, identity="user")
+    if allowed:
         return None
 
+    perms = cfg_data.get("permissions") if isinstance(cfg_data.get("permissions"), dict) else {}
     reply_flow = str(perms.get("reply_flow") or "confirm_before_send").strip() or "confirm_before_send"
-    return {
-        "ok": False,
-        "aborted": "confirmation_required",
-        "reason": "confirmation_required_by_default",
-        "chat_id": cid,
-        "reply_flow": reply_flow,
-        "hint": (
-            "External Feishu sends require human confirmation by default (permissions.auto_reply_feishu is false). "
-            "Draft for owner approval via feishu_reply.py to owner_bot_dm, then re-run with --confirmed --execute "
-            "(or allowlist this chat_id / set permissions.auto_reply_feishu=true)."
-        ),
-    }
+    approval_mode = identity_policy.get_approval_mode(cfg_data, identity="user", chat_id=cid)
+
+    if not confirmed:
+        return {
+            "ok": False,
+            "aborted": "confirmation_required",
+            "reason": reason,
+            "identity": "user",
+            "approval_mode": approval_mode,
+            "chat_id": cid,
+            "reply_flow": reply_flow,
+            "hint": (
+                "External Feishu sends require human confirmation by default (permissions.auto_reply_feishu is false). "
+                "Draft for owner approval via feishu_reply.py to owner_bot_dm, then re-run with --confirmed --execute "
+                + ("and --approval-token <token> from the approval button click " if approval_mode == identity_policy.APPROVAL_MODE_BUTTON_ONLY else "")
+                + "(or allowlist this chat_id / configure permissions.identity_routing / set permissions.auto_reply_feishu=true)."
+            ),
+        }
+
+    if approval_mode == identity_policy.APPROVAL_MODE_BUTTON_ONLY:
+        tok_ok, tok_reason, tok_rec = identity_policy.verify_approval_token(
+            cfg_data,
+            approval_token,
+            chat_id=cid,
+            identity="user",
+            source_thread=source_thread,
+            reply_to=reply_to,
+            claim=claim_token,
+        )
+        if not tok_ok:
+            return {
+                "ok": False,
+                "aborted": "button_approval_required",
+                "reason": tok_reason,
+                "identity": "user",
+                "approval_mode": approval_mode,
+                "chat_id": cid,
+                "reply_flow": reply_flow,
+                "hint": (
+                    "Strict button-only approval mode (permissions.approval_mode='card_button_only') requires a valid "
+                    "single-use --approval-token issued by clicking an interactive approval card button in owner_bot_dm."
+                ),
+            }
+        if _claim_out is not None and isinstance(tok_rec, dict):
+            _claim_out["cfg_data"] = cfg_data
+            _claim_out["token"] = str(approval_token or "").strip()
+            _claim_out["claim_id"] = str(tok_rec.get("_claim_id") or "")
+            _claim_out["chat_id"] = cid
+            _claim_out["identity"] = "user"
+    return None
 
 
 def cmd_send(cfg: EnvConfig, args: argparse.Namespace) -> int:
@@ -3567,38 +3605,57 @@ def cmd_send(cfg: EnvConfig, args: argparse.Namespace) -> int:
         if guard_block is not None:
             print(json.dumps(guard_block, ensure_ascii=False, indent=2))
             return 2
+        token_claim: Dict[str, Any] = {}
         confirm_block = _check_send_confirmation_policy(
             str(target or ""),
             config_path=getattr(args, "config", None),
             confirmed=bool(getattr(args, "confirmed", False)),
+            approval_token=str(getattr(args, "approval_token", "") or ""),
+            source_thread=str(getattr(args, "source_thread", "") or ""),
+            reply_to=str(getattr(args, "guard_reply_to", None) or getattr(args, "quote", None) or ""),
+            claim_token=True,
+            _claim_out=token_claim,
         )
         if confirm_block is not None:
             print(json.dumps(confirm_block, ensure_ascii=False))
             print(
                 f"BLOCKED larkx_watch send: external send to chat_id={target} requires human confirmation "
-                "(permissions.auto_reply_feishu is not true; pass --confirmed after owner approval).",
+                f"({confirm_block.get('reason') or 'confirmation_required'}).",
                 file=sys.stderr,
             )
             return 3
-        rc, out, err = run_larkx_py(
-            cfg,
-            SEND_LARKX_PY,
-            payload={
-                "chat_id": str(args.chat_id),
-                "text": text,
-                "root_id": args.root,
-                "quote_id": args.quote,
-                "effective_root_id": effective_root_id,
-                "effective_parent_id": effective_parent_id,
-                "reply_in_thread": reply_in_thread,
-                "mentions": mentions,
-                "format": args.format,
-                "title": args.title,
-                "scripts_dir": scripts_dir,
-                "ai_sent_ids_file": str(AI_SENT_IDS_FILE),
-            },
-            timeout=30,
-        )
+        rc = 1
+        try:
+            rc, out, err = run_larkx_py(
+                cfg,
+                SEND_LARKX_PY,
+                payload={
+                    "chat_id": str(args.chat_id),
+                    "text": text,
+                    "root_id": args.root,
+                    "quote_id": args.quote,
+                    "effective_root_id": effective_root_id,
+                    "effective_parent_id": effective_parent_id,
+                    "reply_in_thread": reply_in_thread,
+                    "mentions": mentions,
+                    "format": args.format,
+                    "title": args.title,
+                    "scripts_dir": scripts_dir,
+                    "ai_sent_ids_file": str(AI_SENT_IDS_FILE),
+                },
+                timeout=30,
+            )
+        finally:
+            if token_claim.get("token"):
+                identity_policy.finalize_approval_token(
+                    token_claim.get("cfg_data"),
+                    token_claim["token"],
+                    claim_id=token_claim.get("claim_id", ""),
+                    mark_used=(rc == 0),
+                    release=(rc != 0),
+                    used_chat_id=token_claim.get("chat_id", ""),
+                    used_identity="user",
+                )
         last_line = out.strip().splitlines()[-1] if out.strip() else ""
         if last_line:
             print(last_line)
@@ -3616,21 +3673,34 @@ def cmd_send(cfg: EnvConfig, args: argparse.Namespace) -> int:
         return 0
 
     # backend == "lark-cli"
+    token_claim_cli: Dict[str, Any] = {}
     confirm_block = _check_send_confirmation_policy(
         str(target or ""),
         config_path=getattr(args, "config", None),
         confirmed=bool(getattr(args, "confirmed", False)),
+        approval_token=str(getattr(args, "approval_token", "") or ""),
+        source_thread=str(getattr(args, "source_thread", "") or ""),
+        reply_to=str(getattr(args, "guard_reply_to", None) or getattr(args, "quote", None) or ""),
+        claim_token=True,
+        _claim_out=token_claim_cli,
     )
     if confirm_block is not None:
         print(json.dumps(confirm_block, ensure_ascii=False))
         print(
             f"BLOCKED larkx_watch send: external send to chat_id={target} requires human confirmation "
-            "(permissions.auto_reply_feishu is not true; pass --confirmed after owner approval).",
+            f"({confirm_block.get('reason') or 'confirmation_required'}).",
             file=sys.stderr,
         )
         return 3
     lark_cli = platform_compat.find_lark_cli()
     if not lark_cli:
+        if token_claim_cli.get("token"):
+            identity_policy.finalize_approval_token(
+                token_claim_cli.get("cfg_data"),
+                token_claim_cli["token"],
+                claim_id=token_claim_cli.get("claim_id", ""),
+                release=True,
+            )
         print("Error: lark-cli not found on PATH.", file=sys.stderr)
         return 1
     with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".txt", delete=False) as tf:
@@ -3651,16 +3721,30 @@ def cmd_send(cfg: EnvConfig, args: argparse.Namespace) -> int:
         ]
         if args.idempotency_key:
             cmd.extend(["--idempotency-key", args.idempotency_key[:50]])
-        proc = subprocess.run(
-            cmd,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            env=platform_compat.utf8_env(),
-            capture_output=True,
-            timeout=60,
-            **platform_compat.subprocess_hidden_kwargs(),
-        )
+        rc_cli = 1
+        try:
+            proc = subprocess.run(
+                cmd,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=platform_compat.utf8_env(),
+                capture_output=True,
+                timeout=60,
+                **platform_compat.subprocess_hidden_kwargs(),
+            )
+            rc_cli = proc.returncode
+        finally:
+            if token_claim_cli.get("token"):
+                identity_policy.finalize_approval_token(
+                    token_claim_cli.get("cfg_data"),
+                    token_claim_cli["token"],
+                    claim_id=token_claim_cli.get("claim_id", ""),
+                    mark_used=(rc_cli == 0),
+                    release=(rc_cli != 0),
+                    used_chat_id=token_claim_cli.get("chat_id", ""),
+                    used_identity="user",
+                )
         if proc.returncode != 0:
             print((proc.stderr or proc.stdout).strip(), file=sys.stderr)
             return proc.returncode
@@ -3792,6 +3876,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--force-after-owner", action="store_true", help="Override pre-send live_chat_guard (ONLY use on explicit owner_ai_summon)")
     sp.add_argument("--config", default=str(avatar_paths.get_config_path()), help="Path to Feishu AI Avatar config.json (for reply confirmation policy)")
     sp.add_argument("--confirmed", action="store_true", help="Mark that the human owner explicitly approved sending this external message")
+    sp.add_argument("--approval-token", default="", help="Single-use card-button approval token (required alongside --confirmed when permissions.approval_mode='card_button_only')")
+    sp.add_argument("--source-thread", default="", help="Caller thread ID for approval token scope verification")
     sp.add_argument("--idempotency-key", default=None, help="Idempotency key (lark-cli, max 50 chars)")
     tg = sp.add_mutually_exclusive_group(required=True)
     tg.add_argument("--text", default=None)
