@@ -473,3 +473,206 @@ def terminate_pid(pid: int, *, force: bool = False, timeout: float = 3.0) -> boo
             return True
         time.sleep(0.1)
     return not is_pid_alive(pid_int)
+
+
+# ---------------------------------------------------------------------------
+# Windows Job Object & orphan `lark-cli event consume` cleanup helpers
+# ---------------------------------------------------------------------------
+
+_WIN32_JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
+_WIN32_JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
+_WIN32_PROCESS_SET_QUOTA = 0x0100
+_WIN32_PROCESS_TERMINATE = 0x0001
+
+_SHARED_WIN32_JOB_HANDLE: Any = None
+
+
+def bind_child_to_kill_on_close_job(pid: int) -> bool:
+    """On Windows, attach child `pid` to a process-scoped Win32 Job Object configured with
+    `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` so the child (`lark-cli event consume`, etc.) is
+    automatically terminated by the OS if the parent Python process dies unexpectedly.
+
+    Safe no-op (returns False) on POSIX or if the Win32 API fails.
+    """
+    global _SHARED_WIN32_JOB_HANDLE
+    if not IS_WINDOWS:
+        return False
+    try:
+        pid_int = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid_int <= 0:
+        return False
+
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+
+        class _IO_COUNTERS(ctypes.Structure):
+            _fields_ = [
+                ("ReadOperationCount", ctypes.c_uint64),
+                ("WriteOperationCount", ctypes.c_uint64),
+                ("OtherOperationCount", ctypes.c_uint64),
+                ("ReadTransferCount", ctypes.c_uint64),
+                ("WriteTransferCount", ctypes.c_uint64),
+                ("OtherTransferCount", ctypes.c_uint64),
+            ]
+
+        class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+            _fields_ = [
+                ("PerProcessUserTimeLimit", ctypes.c_int64),
+                ("PerJobUserTimeLimit", ctypes.c_int64),
+                ("LimitFlags", wintypes.DWORD),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", wintypes.DWORD),
+                ("Affinity", ctypes.c_size_t),
+                ("PriorityClass", wintypes.DWORD),
+                ("SchedulingClass", wintypes.DWORD),
+            ]
+
+        class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+            _fields_ = [
+                ("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION),
+                ("IoInfo", _IO_COUNTERS),
+                ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t),
+            ]
+
+        if not _SHARED_WIN32_JOB_HANDLE:
+            job = kernel32.CreateJobObjectW(None, None)
+            if not job:
+                return False
+            info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+            info.BasicLimitInformation.LimitFlags = _WIN32_JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            ok_set = kernel32.SetInformationJobObject(
+                job,
+                _WIN32_JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                ctypes.byref(info),
+                ctypes.sizeof(info),
+            )
+            if not ok_set:
+                kernel32.CloseHandle(job)
+                return False
+            _SHARED_WIN32_JOB_HANDLE = job
+
+        proc_handle = kernel32.OpenProcess(
+            _WIN32_PROCESS_SET_QUOTA | _WIN32_PROCESS_TERMINATE,
+            False,
+            pid_int,
+        )
+        if not proc_handle:
+            return False
+        try:
+            return bool(kernel32.AssignProcessToJobObject(_SHARED_WIN32_JOB_HANDLE, proc_handle))
+        finally:
+            kernel32.CloseHandle(proc_handle)
+    except Exception:
+        return False
+
+
+def _matches_lark_cli_consumer_cmdline(cmdline: str, event_type: str) -> bool:
+    """Strictly check whether a command line belongs to `lark-cli event consume <event_type>`."""
+    low = str(cmdline or "").lower()
+    ev = str(event_type or "").strip().lower()
+    if not low or not ev:
+        return False
+    return (
+        "lark-cli" in low
+        and "event" in low
+        and "consume" in low
+        and ev in low
+    )
+
+
+def find_orphan_lark_cli_consumers(
+    event_type: str,
+    *,
+    exclude_pids: Optional[Sequence[int]] = None,
+) -> list[Dict[str, Any]]:
+    """Find running `lark-cli event consume <event_type>` processes on Windows whose parent PID is dead.
+
+    Returns a list of `{"pid": int, "ppid": int, "cmdline": str}`. Always returns `[]` on POSIX
+    (POSIX systemd/launchd manages process groups cleanly).
+    """
+    if not IS_WINDOWS:
+        return []
+    ev = str(event_type or "").strip()
+    if not ev:
+        return []
+    excl = {int(p) for p in (exclude_pids or ()) if int(p) > 0}
+    excl.add(os.getpid())
+
+    ps_script = (
+        "$ErrorActionPreference='SilentlyContinue'; "
+        "$procs = Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*lark-cli*' -and $_.CommandLine -like '*consume*' }; "
+        "$procs | Select-Object ProcessId, ParentProcessId, CommandLine | ConvertTo-Json -Compress"
+    )
+    try:
+        proc = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_script],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=utf8_env(),
+            timeout=10,
+            **subprocess_hidden_kwargs(),
+        )
+    except Exception:
+        return []
+    if proc.returncode != 0 or not (proc.stdout or "").strip():
+        return []
+    import json
+
+    try:
+        parsed = json.loads(proc.stdout.strip())
+    except Exception:
+        return []
+    rows = parsed if isinstance(parsed, list) else ([parsed] if isinstance(parsed, dict) else [])
+    orphans: list[Dict[str, Any]] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        try:
+            pid = int(row.get("ProcessId") or 0)
+            ppid = int(row.get("ParentProcessId") or 0)
+        except (TypeError, ValueError):
+            continue
+        cmdline = str(row.get("CommandLine") or "")
+        if pid <= 0 or pid in excl:
+            continue
+        if not _matches_lark_cli_consumer_cmdline(cmdline, ev):
+            continue
+        if ppid <= 0 or not is_pid_alive(ppid):
+            orphans.append({"pid": pid, "ppid": ppid, "cmdline": cmdline})
+    return orphans
+
+
+def cleanup_orphan_lark_cli_consumers(
+    event_type: str,
+    *,
+    exclude_pids: Optional[Sequence[int]] = None,
+    log_fn: Optional[Callable[[str], None]] = None,
+) -> list[int]:
+    """Terminate orphaned `lark-cli event consume <event_type>` processes on Windows.
+
+    Prevents `another consumer is already running` errors after daemon restarts.
+    Returns list of terminated PIDs.
+    """
+    orphans = find_orphan_lark_cli_consumers(event_type, exclude_pids=exclude_pids)
+    killed: list[int] = []
+    for item in orphans:
+        pid = int(item["pid"])
+        if log_fn is not None:
+            log_fn(
+                f"cleaning up orphan lark-cli consumer pid={pid} (dead ppid={item.get('ppid')}) "
+                f"for event={event_type}"
+            )
+        if terminate_pid(pid, force=True, timeout=3.0):
+            killed.append(pid)
+    return killed

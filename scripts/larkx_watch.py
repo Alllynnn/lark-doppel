@@ -1117,7 +1117,13 @@ def _detect_my_names(db_path: Path, my_uid: str) -> List[str]:
         con.close()
 
 
-def _is_mentioned(content: str, mention_names: List[str], include_at_all: bool) -> bool:
+def _is_mentioned(
+    content: str,
+    mention_names: List[str],
+    include_at_all: bool,
+    *,
+    allow_plain_name: bool = False,
+) -> bool:
     if not content:
         return False
     if include_at_all and ("@所有人" in content or "@All" in content):
@@ -1125,6 +1131,18 @@ def _is_mentioned(content: str, mention_names: List[str], include_at_all: bool) 
     for name in mention_names:
         if name and f"@{name}" in content:
             return True
+    if allow_plain_name:
+        for name in mention_names:
+            nm = str(name or "").strip()
+            if len(nm) < 2:
+                continue
+            # Match bare owner name/title without `@` using ASCII word boundary when ASCII
+            if nm.isascii():
+                if re.search(rf"(?<![A-Za-z0-9_]){re.escape(nm)}(?![A-Za-z0-9_])", content, re.IGNORECASE):
+                    return True
+            else:
+                if nm in content:
+                    return True
     return False
 
 
@@ -1144,6 +1162,7 @@ def _query_new_rows(
     bot_mention_exclude_chat_ids: Optional[List[str]] = None,
     include_topic_followups: bool = False,
     topic_followup_checker: Optional[Callable[[sqlite3.Row], bool]] = None,
+    plain_name_mention_enabled: bool = False,
 ) -> Tuple[List[sqlite3.Row], int]:
     con = open_ro_db(db_path)
     try:
@@ -1200,7 +1219,12 @@ def _query_new_rows(
             elif ctype == 1:  # P2P private chat
                 matched.append(r)
             elif ctype in (2, 3):
-                if _is_mentioned(content, m_names, include_at_all):
+                if _is_mentioned(
+                    content,
+                    m_names,
+                    include_at_all,
+                    allow_plain_name=plain_name_mention_enabled,
+                ):
                     matched.append(r)
                 elif b_names and cid not in b_excl_chats and _is_mentioned(content, b_names, False):
                     matched.append(r)

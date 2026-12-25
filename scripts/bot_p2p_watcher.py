@@ -851,6 +851,11 @@ class BotP2PWatcher:
             started_ts = time.time()
             proc: Any = None
             try:
+                if self._popen is subprocess.Popen:
+                    platform_compat.cleanup_orphan_lark_cli_consumers(
+                        "im.message.receive_v1",
+                        log_fn=self._log,
+                    )
                 proc = self._popen(
                     cmd,
                     stdin=subprocess.PIPE,
@@ -863,6 +868,8 @@ class BotP2PWatcher:
                     env=platform_compat.utf8_env(),
                     **platform_compat.subprocess_hidden_kwargs(),
                 )
+                if self._popen is subprocess.Popen and getattr(proc, "pid", None):
+                    platform_compat.bind_child_to_kill_on_close_job(int(proc.pid))
             except Exception as exc:
                 self._log(f"WARN [bot_p2p] failed spawning lark-cli consumer: {exc}; retry in {backoff:.0f}s")
                 self._stop_event.wait(backoff)

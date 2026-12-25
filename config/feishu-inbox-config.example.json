@@ -12,6 +12,7 @@
     "mention_names": [
       "YourName"
     ],
+    "plain_name_mention_enabled": false,
     "include_at_all": false,
     "interval_secs": 2,
     "debounce_secs": 4,
@@ -287,6 +288,16 @@
   "interactive_cards": {
     "in_place_patch_enabled": true,
     "auto_decision_actions_enabled": true,
+    "dedup_by_source_thread": true,
+    "review_workbench": {
+      "enabled": true,
+      "refresh_strategy": "bump_on_new",
+      "max_items_per_tab": 6,
+      "max_history": 15,
+      "include_notices": false,
+      "auto_supersede_on_owner_activity": true,
+      "note": "Enabled by default in Review Mode (autonomy_mode=strict / confirm_before_send): consolidates pending external reply drafts & decisions into a single persistent 3-Tab card in owner_bot_dm. Set enabled=false in Turbo mode to keep standalone cards."
+    },
     "callback_bus_enabled": false,
     "authorized_open_ids": []
   },
@@ -317,7 +328,14 @@
     "oc_chat_id": "",
     "owner_open_id": "",
     "bot_name": "AvatarBot",
-    "debounce_secs": 1.0
+    "debounce_secs": 1.0,
+    "custom_sink": {
+      "enabled": false,
+      "command": [],
+      "timeout_secs": 10,
+      "include_notices": true,
+      "note": "Optional pluggable external card aggregator / desktop companion hook (receives JSON on stdin; strictly fail-open back to owner_bot_dm)."
+    }
   },
   "bot_p2p_dm": {
     "enabled": false,

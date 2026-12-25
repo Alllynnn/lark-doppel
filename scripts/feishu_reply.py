@@ -49,6 +49,7 @@ import decision_gate  # noqa: E402
 import identity_policy  # noqa: E402
 import larkx_watch  # noqa: E402
 import platform_compat  # noqa: E402
+import review_workbench  # noqa: E402
 import richtext_md  # noqa: E402
 import router_state  # noqa: E402
 
@@ -1814,6 +1815,187 @@ def _send_owner_bot_dm(
     use_card = _should_use_bot_card(text, title, args, is_group=False) or bool(effective_actions)
     lark_cli = _find_lark_cli()
 
+    has_explicit_reply_target = bool(
+        str(getattr(args, "root", None) or "").strip()
+        or str(getattr(args, "reply_to", None) or "").strip()
+        or str(getattr(args, "quote", None) or "").strip()
+    )
+    has_interactive_prompt = bool(effective_actions or _has_decision(args))
+    parsed_wb_actions = _parse_card_actions(effective_actions) if effective_actions else []
+    if not parsed_wb_actions and _has_decision(args):
+        parsed_wb_actions = [
+            {"label": opt, "action": opt, "style": "primary" if idx == 0 else "default", "prompt": opt}
+            for idx, opt in enumerate(_parse_decision_options(getattr(args, "decision_options", None)))
+        ]
+
+    # Hook 1: Optional pluggable `owner_bot_dm.custom_sink` (external card aggregator / desktop companion; fail-open)
+    if (
+        bool(getattr(args, "execute", False))
+        and not has_explicit_reply_target
+        and not str(getattr(args, "update_message_id", "") or "").strip()
+    ):
+        sink_cfg = review_workbench.get_custom_sink_config(cfg_data)
+        if sink_cfg["enabled"] and (has_interactive_prompt or sink_cfg["include_notices"]):
+            sink_payload: Dict[str, Any] = {
+                "kind": "decision" if has_interactive_prompt else "notice",
+                "is_notice": not has_interactive_prompt,
+                "title": (title or "").strip(),
+                "text": text,
+                "actions": parsed_wb_actions,
+                "decision_id": str(getattr(args, "decision_id", "") or "").strip(),
+                "source_thread": str(getattr(args, "source_thread", "") or "").strip(),
+                "chat_id": str(bot_dm.get("chat_id") or getattr(args, "chat_id", "") or "").strip(),
+                "target_chat_id": str(getattr(args, "target_chat_id", "") or "").strip(),
+                "target_reply_to": str(getattr(args, "target_reply_to", "") or "").strip(),
+                "target_identity": str(getattr(args, "target_identity", "") or "").strip(),
+            }
+            handled, sink_res = review_workbench.invoke_custom_sink(cfg_data, sink_payload)
+            if handled:
+                print(json.dumps(sink_res, ensure_ascii=False))
+                if not getattr(args, "no_log", False):
+                    pmo_cfg = cfg_data.get("pmo_collaboration") or {}
+                    log_path = Path(str(pmo_cfg.get("dispatch_log_file") or DEFAULT_DISPATCH_LOG)).expanduser()
+                    summary = (getattr(args, "summary", "") or title or text.replace("\n", " "))[:120]
+                    _append_dispatch_log(
+                        log_path,
+                        {
+                            "ts": datetime.now().isoformat(timespec="seconds"),
+                            "action": getattr(args, "kind", "custom_sink"),
+                            "chat_id": bot_dm["chat_id"],
+                            "chat_name": bot_dm["bot_name"],
+                            "mode": "owner_bot_dm_custom_sink",
+                            "source_thread": str(getattr(args, "source_thread", "") or ""),
+                            "summary": summary,
+                        },
+                    )
+                return 0
+
+    # Hook 2: Native Review Mode Persistent 3-Tab Workbench Card (`interactive_cards.review_workbench`)
+    wb_cfg = review_workbench.get_workbench_config(cfg_data)
+    if (
+        wb_cfg["enabled"]
+        and not has_explicit_reply_target
+        and not str(getattr(args, "update_message_id", "") or "").strip()
+        and (has_interactive_prompt or wb_cfg["include_notices"])
+    ):
+        wb_state_path = wb_cfg["state_file"]
+        allow_custom = not (
+            bool(getattr(args, "no_custom_reply", False)) or bool(getattr(args, "no_custom_input", False))
+        )
+        if not args.execute:
+            preview_state = review_workbench.load_state(wb_state_path)
+            wb_res = review_workbench.sync_workbench_card(
+                cfg_data,
+                preview_state,
+                owner_open_id=bot_dm["owner_open_id"],
+                lark_cli=lark_cli,
+                is_new_item=True,
+                execute=False,
+            )
+            print(json.dumps(wb_res, ensure_ascii=False, indent=2))
+            return 0
+
+        wb_state, wb_item, wb_is_new = review_workbench.upsert_item(
+            wb_state_path,
+            title=(title or "").strip(),
+            body=text,
+            source_thread=str(getattr(args, "source_thread", "") or "").strip(),
+            chat_id=str(bot_dm.get("chat_id") or getattr(args, "chat_id", "") or "").strip(),
+            target_chat_id=str(getattr(args, "target_chat_id", "") or "").strip(),
+            target_reply_to=str(getattr(args, "target_reply_to", "") or "").strip(),
+            target_identity=str(getattr(args, "target_identity", "") or "").strip(),
+            decision_id=str(getattr(args, "decision_id", "") or "").strip(),
+            actions=parsed_wb_actions,
+            allow_custom_reply=allow_custom,
+            max_history=wb_cfg["max_history"],
+        )
+        wb_sync = review_workbench.sync_workbench_card(
+            cfg_data,
+            wb_state,
+            owner_open_id=bot_dm["owner_open_id"],
+            lark_cli=lark_cli,
+            is_new_item=wb_is_new,
+            new_item_summary=wb_item.get("title", ""),
+            execute=True,
+        )
+        if wb_sync.get("ok"):
+            wb_out: Dict[str, Any] = {
+                **wb_sync,
+                "chat_id": bot_dm["chat_id"],
+                "chat_name": bot_dm["bot_name"],
+                "owner_open_id": bot_dm["owner_open_id"],
+                "item_id": wb_item.get("item_id", ""),
+                "item_kind": wb_item.get("kind", ""),
+                "dedup_updated": not wb_is_new,
+                "msg_id": wb_sync.get("message_id", ""),
+            }
+            print(json.dumps(wb_out, ensure_ascii=False))
+            if not getattr(args, "no_log", False):
+                pmo_cfg = cfg_data.get("pmo_collaboration") or {}
+                log_path = Path(str(pmo_cfg.get("dispatch_log_file") or DEFAULT_DISPATCH_LOG)).expanduser()
+                summary = (getattr(args, "summary", "") or title or text.replace("\n", " "))[:120]
+                _append_dispatch_log(
+                    log_path,
+                    {
+                        "ts": datetime.now().isoformat(timespec="seconds"),
+                        "action": getattr(args, "kind", "review_workbench"),
+                        "chat_id": bot_dm["chat_id"],
+                        "chat_name": bot_dm["bot_name"],
+                        "sent_msg_id": wb_sync.get("message_id", ""),
+                        "mode": wb_sync.get("mode", "review_workbench"),
+                        "format": "bot_card",
+                        "source_thread": str(getattr(args, "source_thread", "") or ""),
+                        "item_id": wb_item.get("item_id", ""),
+                        "has_actions": True,
+                        "summary": summary,
+                    },
+                )
+            return 0
+        print(
+            f"WARN feishu_reply: review_workbench sync failed ({wb_sync.get('error', '')}); "
+            "falling back to standalone owner_bot_dm card",
+            file=sys.stderr,
+        )
+
+    # Hook 3: Standalone active decision card dedup by `(chat_id, source_thread)` (non-workbench mode)
+    src_thread_dedup = str(getattr(args, "source_thread", "") or "").strip()
+    if (
+        use_card
+        and has_interactive_prompt
+        and not has_explicit_reply_target
+        and not str(getattr(args, "update_message_id", "") or "").strip()
+        and src_thread_dedup
+    ):
+        active_rec = review_workbench.lookup_active_decision_card(
+            cfg_data,
+            bot_dm["chat_id"],
+            src_thread_dedup,
+        )
+        if active_rec and str(active_rec.get("message_id") or "").startswith("om_"):
+            prev_actions = getattr(args, "actions", "")
+            try:
+                if not prev_actions and effective_actions:
+                    args.actions = effective_actions
+                rc_dedup = _patch_bot_card(
+                    str(active_rec["message_id"]),
+                    text,
+                    title,
+                    args,
+                    cfg_data,
+                )
+            finally:
+                args.actions = prev_actions
+            if rc_dedup == 0:
+                if args.execute:
+                    review_workbench.record_active_decision_card(
+                        cfg_data,
+                        bot_dm["chat_id"],
+                        src_thread_dedup,
+                        str(active_rec["message_id"]),
+                        decision_id=str(getattr(args, "decision_id", "") or ""),
+                    )
+                return 0
+
     has_thread_hint = bool(
         not bool(getattr(args, "no_topic", False))
         and (
@@ -2112,6 +2294,15 @@ def _send_owner_bot_dm(
             sent_msg_id = str(data.get("message_id") or data.get("msg_id") or "")
     except Exception:
         pass
+
+    if sent_msg_id and use_card and has_interactive_prompt and not reply_in_thread and src_thread_dedup:
+        review_workbench.record_active_decision_card(
+            cfg_data,
+            bot_dm["chat_id"],
+            src_thread_dedup,
+            sent_msg_id,
+            decision_id=str(getattr(args, "decision_id", "") or ""),
+        )
 
     live_out: Dict[str, Any] = {
         "ok": True,

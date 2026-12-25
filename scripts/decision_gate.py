@@ -1095,6 +1095,185 @@ def _encode_pdf_part(
     )
 
 
+def _extract_media_resource_keys(row: Dict[str, Any], db_path: Path) -> List[Tuple[str, str]]:
+    """Extract `(resource_key, resource_type)` pairs from row or DB `content_data` for `lark-cli` fallback."""
+    cdata: Dict[str, Any] = {}
+    raw_cd = row.get("content_data")
+    if isinstance(raw_cd, dict):
+        cdata = raw_cd
+    elif isinstance(raw_cd, str) and raw_cd.strip():
+        try:
+            parsed = json.loads(raw_cd)
+            if isinstance(parsed, dict):
+                cdata = parsed
+        except Exception:
+            pass
+
+    if not cdata and db_path and db_path.is_file():
+        row_id = int(row.get("id") or 0)
+        msg_id = str(row.get("msg_id") or "").strip()
+        con: Optional[sqlite3.Connection] = None
+        try:
+            con = sqlite3.connect(platform_compat.sqlite_ro_uri(db_path), uri=True, timeout=3.0)
+            con.row_factory = sqlite3.Row
+            rec = None
+            if row_id > 0:
+                rec = con.execute("SELECT content_data FROM messages WHERE id = ? LIMIT 1", (row_id,)).fetchone()
+            elif msg_id:
+                rec = con.execute(
+                    "SELECT content_data FROM messages WHERE msg_id = ? ORDER BY id DESC LIMIT 1",
+                    (msg_id,),
+                ).fetchone()
+            if rec is not None and rec["content_data"]:
+                parsed = json.loads(str(rec["content_data"]))
+                if isinstance(parsed, dict):
+                    cdata = parsed
+        except Exception:
+            pass
+        finally:
+            if con is not None:
+                con.close()
+
+    out: List[Tuple[str, str]] = []
+    seen: set = set()
+
+    def _add(k: Any, rtype: str) -> None:
+        ks = str(k or "").strip()
+        if not ks or ks in seen:
+            return
+        seen.add(ks)
+        eff_type = "image" if (rtype == "image" or ks.startswith("img_")) else "file"
+        out.append((ks, eff_type))
+
+    for img_k in ("image_key", "origin_key", "key"):
+        v = cdata.get(img_k)
+        if isinstance(v, str) and v.strip():
+            _add(v, "image" if (img_k != "key" or v.strip().startswith("img_")) else "file")
+    for fk in ("file_key", "media_key", "audio_key"):
+        v = cdata.get(fk)
+        if isinstance(v, str) and v.strip():
+            _add(v, "file")
+    imgs = cdata.get("images")
+    if isinstance(imgs, list):
+        for item in imgs:
+            if isinstance(item, str):
+                _add(item, "image")
+            elif isinstance(item, dict):
+                _add(item.get("image_key") or item.get("key") or item.get("origin_key"), "image")
+    return out
+
+
+def _resolve_om_message_id_for_fallback(row: Dict[str, Any]) -> str:
+    """Resolve an `om_*` OpenAPI message_id from the row or local `om-id-cache.json`."""
+    mid = str(row.get("msg_id") or "").strip()
+    if mid.startswith("om_"):
+        return mid
+    om_explicit = str(row.get("om_message_id") or row.get("open_message_id") or "").strip()
+    if om_explicit.startswith("om_"):
+        return om_explicit
+    if not mid:
+        return ""
+    try:
+        cache_path = avatar_paths.get_state_dir() / "om-id-cache.json"
+        if cache_path.is_file():
+            data = json.loads(cache_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                cand = str(data.get(mid) or "").strip()
+                if cand.startswith("om_"):
+                    return cand
+    except Exception:
+        pass
+    return ""
+
+
+def _download_media_via_lark_cli(
+    row: Dict[str, Any],
+    db_path: Path,
+    out_dir: Path,
+    max_files: int,
+    max_bytes: int,
+    timeout_secs: float,
+) -> Tuple[List[Dict[str, Any]], str]:
+    """Fallback media downloader using official `lark-cli im +messages-resources-download`.
+
+    Useful in Docker-managed `LarkAgentX` setups where the host lacks `larkx` Python deps.
+    """
+    lark_cli = platform_compat.find_lark_cli()
+    if not lark_cli:
+        return [], "lark_cli_unavailable"
+    om_id = _resolve_om_message_id_for_fallback(row)
+    if not om_id:
+        return [], "lark_cli_missing_om_id"
+    keys = _extract_media_resource_keys(row, db_path)
+    if not keys:
+        return [], "lark_cli_missing_file_key"
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    files: List[Dict[str, Any]] = []
+    limit = max(1, int(max_files or 2))
+    per_timeout = max(2, int(timeout_secs))
+
+    for idx, (fkey, rtype) in enumerate(keys[:limit], 1):
+        ext = ".png" if rtype == "image" else ".bin"
+        dest = out_dir / f"gate_cli_{om_id}_{idx}{ext}"
+        cmd = [
+            lark_cli,
+            "im",
+            "+messages-resources-download",
+            "--as",
+            "user",
+            "--message-id",
+            om_id,
+            "--file-key",
+            fkey,
+            "--type",
+            rtype,
+            "--output",
+            str(dest),
+            "--format",
+            "json",
+        ]
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=platform_compat.utf8_env(),
+                timeout=per_timeout,
+                **platform_compat.subprocess_hidden_kwargs(),
+            )
+        except subprocess.TimeoutExpired:
+            continue
+        except Exception:
+            continue
+        if proc.returncode != 0:
+            continue
+        actual_path = dest
+        if not actual_path.is_file():
+            try:
+                parsed = json.loads((proc.stdout or "").strip())
+                data_obj = parsed.get("data") if isinstance(parsed, dict) else parsed
+                if isinstance(data_obj, dict):
+                    p_str = str(data_obj.get("path") or data_obj.get("output") or "").strip()
+                    if p_str and Path(p_str).is_file():
+                        actual_path = Path(p_str)
+            except Exception:
+                pass
+        if not actual_path.is_file():
+            continue
+        size = actual_path.stat().st_size
+        if size <= 0 or (max_bytes > 0 and size > max_bytes):
+            continue
+        ct = "image/png" if rtype == "image" else "application/octet-stream"
+        files.append({"path": str(actual_path), "content_type": ct, "bytes": size, "source": "lark_cli"})
+
+    if files:
+        return files, "ok_lark_cli_fallback"
+    return [], "lark_cli_download_failed"
+
+
 def _download_media_for_gate(
     row: Dict[str, Any],
     db_path: Path,
@@ -1104,7 +1283,8 @@ def _download_media_for_gate(
     timeout_secs: float,
     larkx_cfg: Any = None,
 ) -> Tuple[List[Dict[str, Any]], str]:
-    """Download up to `max_files` attachments for `row` using larkx_watch.DOWNLOAD_MEDIA_PY."""
+    """Download up to `max_files` attachments for `row` using larkx_watch.DOWNLOAD_MEDIA_PY,
+    falling back to official `lark-cli im +messages-resources-download` when host `larkx` fails."""
     script_dir = str(Path(__file__).resolve().parent)
     if script_dir not in sys.path:
         sys.path.insert(0, script_dir)
@@ -1127,6 +1307,7 @@ def _download_media_for_gate(
     else:
         return [], "missing_row_and_msg_id"
 
+    primary_err = ""
     try:
         rc, out, err = larkx_watch.run_larkx_py(
             cfg_obj,
@@ -1135,27 +1316,36 @@ def _download_media_for_gate(
             timeout=max(2, int(timeout_secs)),
         )
     except subprocess.TimeoutExpired:
-        return [], "download_timeout"
+        rc, out, err = -1, "", ""
+        primary_err = "download_timeout"
     except Exception as e:
-        return [], f"download_err:{type(e).__name__}"
+        rc, out, err = -1, "", ""
+        primary_err = f"download_err:{type(e).__name__}"
 
-    if rc != 0:
+    if rc == 0:
+        try:
+            data = json.loads((out or "").strip())
+            files = data.get("files") if isinstance(data, dict) else None
+            if isinstance(files, list) and files:
+                return files, "ok"
+            primary_err = "download_empty"
+        except Exception:
+            primary_err = "download_parse_error"
+    elif not primary_err:
         detail = ""
         try:
             d = json.loads((out or "").strip())
             detail = str(d.get("error") or "")
         except Exception:
             detail = (err or out or "").strip()[:120]
-        return [], f"download_failed:{detail or rc}"
+        primary_err = f"download_failed:{detail or rc}"
 
-    try:
-        data = json.loads((out or "").strip())
-        files = data.get("files") if isinstance(data, dict) else None
-        if not isinstance(files, list) or not files:
-            return [], "download_empty"
-        return files, "ok"
-    except Exception:
-        return [], "download_parse_error"
+    fb_files, fb_reason = _download_media_via_lark_cli(
+        row, db_path, out_dir, max_files, max_bytes, timeout_secs
+    )
+    if fb_files:
+        return fb_files, fb_reason
+    return [], primary_err
 
 
 def _prepare_multimodal_parts(

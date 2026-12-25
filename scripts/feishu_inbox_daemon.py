@@ -51,6 +51,7 @@ import decision_gate  # noqa: E402
 import identity_policy  # noqa: E402
 import larkx_watch  # noqa: E402
 import platform_compat  # noqa: E402
+import review_workbench  # noqa: E402
 import router_state  # noqa: E402
 
 try:
@@ -267,7 +268,14 @@ def _init_reaction_cursor(cursor_path: Path, db_path: Path) -> int:
 def _post_webhook(webhook_cfg: Dict[str, Any], payload: Dict[str, Any], timeout: float = 20.0) -> Tuple[bool, int, str]:
     url = str(webhook_cfg.get("webhook_url") or "").strip()
     secret = str(webhook_cfg.get("secret") or "").strip()
-    sig_header = str(webhook_cfg.get("signature_header") or "x-feishu-inbox-sig").strip()
+    explicit_sig_header = str(webhook_cfg.get("signature_header") or "").strip()
+    legacy_sig_header = str(webhook_cfg.get("header_signature_name") or "").strip()
+    if not explicit_sig_header and legacy_sig_header:
+        _log(
+            "WARN webhook.json uses legacy key 'header_signature_name'; "
+            "please rename it to 'signature_header' (auto-compat applied)."
+        )
+    sig_header = explicit_sig_header or legacy_sig_header or "x-feishu-inbox-sig"
     sig_prefix = str(webhook_cfg.get("signature_prefix") or "sha256=")
     if not url or not secret:
         return False, 0, "missing webhook_url or secret"
@@ -427,16 +435,16 @@ def _assess_listener_health(
     monitoring (catching even timestamp-less `AuthExpired` traceback lines without re-reading
     historical log entries) instead of falsely restarting healthy listeners after `stale_heartbeat_secs`.
     """
-    if not procs:
-        return {"healthy": False, "action": "start", "reason": "not_running"}
-    if any(p.get("has_agent") for p in procs):
-        return {"healthy": False, "action": "warn_agent", "reason": "agent_mode_running"}
-
     cfg = dict(DEFAULT_HEALTH_CFG)
     if isinstance(health_cfg, dict):
         cfg.update(health_cfg)
     if not cfg.get("enabled", True):
         return {"healthy": True, "action": "ok", "reason": "health_check_disabled"}
+
+    if not procs:
+        return {"healthy": False, "action": "start", "reason": "not_running"}
+    if any(p.get("has_agent") for p in procs):
+        return {"healthy": False, "action": "warn_agent", "reason": "agent_mode_running"}
 
     stale_secs = max(60.0, float(cfg.get("stale_heartbeat_secs") or 180.0))
     grace_secs = max(15.0, float(cfg.get("startup_grace_secs") or 90.0))
@@ -2279,6 +2287,11 @@ def _filter_events_for_flush(
                     f"chat={ev.get('chat_id')}({ev.get('chat_name')}) "
                     f"sender={ev.get('sender_name')} reason=live_chat_guard({lcg.get('reason', '')})"
                 )
+                review_workbench.maybe_supersede_for_owner_activity(
+                    gate_cfg_live,
+                    str(ev.get("chat_id") or ""),
+                    reason=str(lcg.get("reason") or "主人已亲自处理"),
+                )
                 continue
         evs.append(ev)
     return evs
@@ -2405,6 +2418,7 @@ def _run_daemon_loop(args: argparse.Namespace, paths: Optional[Dict[str, Path]] 
             _log(f"Reloaded listener.mention_names={mention_names}")
         listener_live = (gate_cfg_live.get("listener") if isinstance(gate_cfg_live, dict) else None) or {}
         include_at_all_live = bool(listener_live.get("include_at_all", False)) if isinstance(listener_live, dict) else False
+        plain_name_mention_live = bool(listener_live.get("plain_name_mention_enabled", False)) if isinstance(listener_live, dict) else False
         owner_cmd_chats_live = router_state._owner_command_chat_ids(gate_cfg_live) | set(_OWNER_COMMAND_CHAT_IDS)
 
         bot_info = decision_gate.get_bot_identity(gate_cfg_live)
@@ -2431,6 +2445,7 @@ def _run_daemon_loop(args: argparse.Namespace, paths: Optional[Dict[str, Path]] 
                     cfg=gate_cfg_live,
                     ai_sent_ids=ai_sent_ids_now,
                 ).get("active", False),
+                plain_name_mention_enabled=plain_name_mention_live,
             )
             out_summons, out_max_id = _query_outgoing_ai_summons(
                 cfg.db_path,

@@ -130,7 +130,9 @@ EOF
 ```
 
 - 若返回码为 `2`（`live_chat_guard` 触发，说明主人刚才已亲自开口），**保持静默直接收尾**，严禁强行重发。
-- 若返回码为 `3`（`confirmation_required` 或 `button_approval_required`），**立即改为先向主人发送回复草稿确认卡**，严禁私自附加 `--confirmed` 绕过审批；当启用严格仅按钮审批模式（`permissions.approval_mode = "card_button_only"`）时，必须由主人点击卡片确认按钮获取一次性 `--approval-token` 后再随 `--confirmed --execute` 传入（文本回复与表情贴纸均无效）。
+- 若返回码为 `3`（`confirmation_required` 或 `button_approval_required`），**立即改为先向主人发送回复草稿确认卡**（审阅模式下默认自动收纳进唯一常驻 3-Tab「审阅工作台」卡片，不刷屏；传 `--target-chat-id` / `--target-reply-to` / `--target-identity` 绑定目标会话），严禁私自附加 `--confirmed` 绕过审批；当启用严格仅按钮审批模式（`permissions.approval_mode = "card_button_only"`）时，必须由主人点击卡片确认按钮获取一次性 `--approval-token` 后再随 `--confirmed --execute` 传入（文本回复与表情贴纸均无效）。
+- **验收/待核验类来信的过渡回复策略**：遇到同事发「已上线，麻烦看下有没有问题」等必须由主人亲自验收的消息时，不要卡死在“缺信息不拟稿”，可拟一句**绝不编造核验结论**的简短过渡回复草稿（如「收到，我等下看一眼，确认后同步你」）推入审阅工作台，方便主人一键先稳住对方。
+- **轻拟稿 vs 重任务分层**：仅需起草简短回复的消息严禁无故新开项目线程；只有确实需要查源码、查日志、改配置、打包或核验产物时，才通过 `router_state.py launch` 拉起对应项目线程。
 - 若启用了同群双身份分流（`permissions.identity_routing.enabled = true`），请严格按事件中的 `reply_identity`（`user` / `bot`）传入 `--as user` 或 `--as bot`：同群内 `@本人` 与同时 `@本人 + @机器人` 默认走个人号审批，独立 `@机器人` 按机器人策略与隔离线程执行，互不干扰。
 - 仅当明确属于 `owner_ai_summon`（主人主动点名让 AI 回复）时，才允许传 `--force-after-owner`。
 - 若业务线程只负责把需求转交 PMO 建单，**不要抢发「已转交 PMO」的中间废话**，由 PMO 完成后统一发 1 条最终回复。

@@ -570,7 +570,51 @@ def run_doctor(state_dir: Path, config_path: Path, env_path: Path) -> int:
 
     wh_raw = ((cfg_data.get("listener") or {}).get("webhook_config_file")) or str(state_dir / "webhook.json")
     wh_path = Path(str(wh_raw)).expanduser()
-    check("Webhook config", wh_path.is_file(), str(wh_path) if wh_path.is_file() else f"Missing {wh_path}", warn_only=True)
+    if not wh_path.is_file():
+        check("Webhook config", False, f"Missing {wh_path}", warn_only=True)
+    else:
+        wh_ok = True
+        wh_notes: List[str] = []
+        try:
+            wh_data = json.loads(wh_path.read_text(encoding="utf-8"))
+            if not isinstance(wh_data, dict):
+                wh_ok = False
+                wh_notes.append("invalid JSON object")
+            else:
+                wh_url = str(wh_data.get("webhook_url") or "").strip()
+                wh_sec = str(wh_data.get("secret") or "").strip()
+                wh_hdr = str(wh_data.get("signature_header") or "").strip()
+                wh_legacy_hdr = str(wh_data.get("header_signature_name") or "").strip()
+                if not wh_url:
+                    wh_ok = False
+                    wh_notes.append("missing webhook_url")
+                if not wh_sec or "replace-with-your" in wh_sec:
+                    wh_ok = False
+                    wh_notes.append("missing/placeholder secret")
+                if not wh_hdr and wh_legacy_hdr:
+                    wh_ok = False
+                    wh_notes.append(
+                        "uses legacy key 'header_signature_name' instead of 'signature_header' "
+                        "(rename to 'signature_header' to prevent 401 mismatches)"
+                    )
+                elif not wh_hdr:
+                    wh_notes.append("signature_header omitted (defaults to x-feishu-inbox-sig)")
+        except Exception as exc:
+            wh_ok = False
+            wh_notes.append(f"parse error: {exc}")
+        wh_detail = f"{wh_path}" + (f" ({'; '.join(wh_notes)})" if wh_notes else " (valid)")
+        check("Webhook config", wh_ok, wh_detail, warn_only=True)
+
+    ic_cfg = cfg_data.get("interactive_cards") or {} if cfg_exists else {}
+    wb_cfg = ic_cfg.get("review_workbench") if isinstance(ic_cfg.get("review_workbench"), dict) else {}
+    wb_enabled = bool(wb_cfg.get("enabled", False))
+    wb_strat = str(wb_cfg.get("refresh_strategy") or "bump_on_new")
+    wb_detail = (
+        f"ENABLED (3-Tab persistent card, refresh_strategy={wb_strat})"
+        if wb_enabled
+        else "disabled (standalone decision cards; recommended ON for strict review mode)"
+    )
+    check("Review Mode Persistent Workbench Card", True, wb_detail, warn_only=True)
 
     runtimes = detect_agent_runtimes()
     if runtimes["t3_detected"]:
@@ -809,6 +853,9 @@ def main() -> int:
     parser.add_argument("--lead-ack-policy", default="heavy_only", choices=["heavy_only", "silent"], help="Lead acknowledgement policy")
     parser.add_argument("--quiet-hours", default="", help="Optional quiet hours window, e.g. 22:00-08:30")
     parser.add_argument("--model-speed-profile", default="smart_split", choices=["smart_split", "fast_economy", "deep_quality"], help="Model speed vs depth preference")
+    parser.add_argument("--review-workbench", dest="review_workbench", action="store_true", default=None, help="Enable persistent 3-Tab Review Workbench Card in owner_bot_dm (default: auto-ON for strict review mode, OFF for balanced/turbo)")
+    parser.add_argument("--no-review-workbench", dest="review_workbench", action="store_false", help="Disable persistent 3-Tab Review Workbench Card (use standalone approval cards)")
+    parser.add_argument("--workbench-refresh-strategy", default="bump_on_new", choices=["bump_on_new", "in_place_only"], help="Review Workbench Card refresh strategy: bump_on_new (default, preserves Feishu unread red dot) or in_place_only")
     parser.add_argument("--agents-md-out", default="", help="Optional path to render personalized AGENTS.md (default: <state_dir>/AGENTS.md)")
     parser.add_argument("--force", action="store_true", help="Overwrite existing config.json / webhook.json / .env / AGENTS.md")
     parser.add_argument("--doctor", action="store_true", help="Run environment diagnostics only")
@@ -1046,9 +1093,18 @@ def main() -> int:
         perms_out.setdefault("reply_threading_policy", {})["default_group_reply_in_thread"] = bool(
             persona["group_reply_in_thread"]
         )
-        cfg.setdefault("interactive_cards", {})["auto_decision_actions_enabled"] = (
-            str(persona["autonomy_mode"]).lower() != "turbo"
-        )
+        ic_out = cfg.setdefault("interactive_cards", {})
+        ic_out["auto_decision_actions_enabled"] = str(persona["autonomy_mode"]).lower() != "turbo"
+        ic_out["dedup_by_source_thread"] = True
+        wb_default_on = str(persona["autonomy_mode"]).lower() == "strict"
+        wb_enabled = wb_default_on if getattr(args, "review_workbench", None) is None else bool(args.review_workbench)
+        wb_out = ic_out.setdefault("review_workbench", {})
+        wb_out["enabled"] = wb_enabled
+        wb_out["refresh_strategy"] = str(getattr(args, "workbench_refresh_strategy", "") or "bump_on_new")
+        wb_out.setdefault("max_items_per_tab", 6)
+        wb_out.setdefault("max_history", 15)
+        wb_out.setdefault("include_notices", False)
+        wb_out.setdefault("auto_supersede_on_owner_activity", True)
         config_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         print(
             f"[OK]   Wrote {config_path} "
@@ -1091,7 +1147,8 @@ def main() -> int:
         wh_obj = {
             "webhook_url": webhook_url,
             "secret": webhook_secret,
-            "header_signature_name": "X-Webhook-Signature",
+            "signature_header": "X-Webhook-Signature",
+            "signature_prefix": "sha256=",
         }
         _write_secure(webhook_path, json.dumps(wh_obj, ensure_ascii=False, indent=2) + "\n", mode=0o600)
         print(f"[OK]   Wrote {webhook_path} (mode 600)")

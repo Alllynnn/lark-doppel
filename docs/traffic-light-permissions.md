@@ -53,3 +53,9 @@
    - 自动关闭主人私聊短确认词快捷直投（`owner_dm_short_confirm_direct`）与主人表情审批（`owner_bot_dm_approvals_enabled`）；
    - 仅当主人点击 `owner_bot_dm` 交互审批卡片的显式批准按钮（经 `card_action_handler.py` 校验 `authorized_open_ids` 与权威会话来源）后，系统才会签发一次性单次有效审批凭证（`approval_token`，可绑定目标 `chat_id`、`reply_to`、`identity` 与 `source_thread`）；
    - `feishu_reply.py` 与 `larkx_watch.py send` 在该模式下执行 `--confirmed --execute` 时必须在代码层校验 `--approval-token`，缺失、伪造、跨目标或重放一律返回退出码 `3`（`button_approval_required`）。
+3. **审阅模式原生常驻聚合审阅卡（`interactive_cards.review_workbench`，`strict` 审阅模式默认开启）**：
+   - 在非 Turbo 的审阅模式下，每条对外回复都需主人确认；开启 `review_workbench` 后，所有待审回复草稿与黄灯决策会自动收纳进 `owner_bot_dm` 中的唯一常驻 **3-Tab 卡片（`待审回复 | 待拍板 | 近期已处理`）**，彻底避免单卡刷屏与 200 节点上限报错（`ErrCode 11310`）；
+   - 默认策略 `refresh_strategy = "bump_on_new"`：有新待审项进入时自动将旧工作台卡片折叠归档（清除旧按钮）并在私聊底部发送最新工作台卡片，既保持唯一活跃卡片又保留飞书原生未读红点提醒；如需纯原地静默刷新（如搭配桌面提醒/桌宠），可设为 `"in_place_only"`；
+   - 点击 Tab 按钮直接原地切换不唤醒 T3 线程；点击条目审批按钮完全兼容 `card_button_only` 一次性 `--approval-token`；
+   - 如已有外部自研聚合卡/桌面工作台，也可配置 `owner_bot_dm.custom_sink` 插件钩子（JSON over stdin，严格 Fail-Open）无侵入接管。
+   - **Turbo 模式**（`autonomy_mode = "turbo"`）默认关闭常驻工作台，保持独立决策卡直弹，并可通过 `interactive_cards.dedup_by_source_thread: true` 自动合并同一线程的重复决策卡。

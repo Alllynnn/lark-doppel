@@ -31,6 +31,7 @@ import avatar_paths  # noqa: E402
 import feishu_reply  # noqa: E402
 import identity_policy  # noqa: E402
 import platform_compat  # noqa: E402
+import review_workbench  # noqa: E402
 import router_state  # noqa: E402
 
 DEFAULT_CONFIG_PATH = router_state.CONFIG_PATH
@@ -481,6 +482,78 @@ def handle_card_action_event(
     action_fallback = raw_action.get("value") if isinstance(raw_action, dict) else None
     val = _parse_action_value(event.get("action_value") or action_fallback)
     ctx = event.get("context") if isinstance(event.get("context"), dict) else {}
+    wb_action = str(val.get("wb_action") or "").strip().lower()
+    wb_item_id = str(val.get("wb_item_id") or "").strip()
+    wb_tab = str(val.get("wb_tab") or "").strip().lower()
+
+    # Persistent Review Workbench Tab Switch (instant in-place patch, never wakes a T3 worker thread)
+    if wb_action == "switch_tab":
+        wb_cfg = review_workbench.get_workbench_config(cfg)
+        state = review_workbench.switch_tab(wb_cfg["state_file"], wb_tab or "replies")
+        dm_cfg_wb = cfg.get("owner_bot_dm") if isinstance(cfg.get("owner_bot_dm"), dict) else {}
+        wb_mid = str(
+            event.get("message_id")
+            or event.get("open_message_id")
+            or ctx.get("open_message_id")
+            or state.get("card_message_id")
+            or ""
+        ).strip()
+        if wb_mid and wb_mid != state.get("card_message_id"):
+            state = review_workbench.record_card_message_id(
+                wb_cfg["state_file"], wb_mid, chat_id=str(val.get("chat_id") or dm_cfg_wb.get("chat_id") or "")
+            )
+        if update_card_fn is not None:
+            card_obj = review_workbench.build_workbench_card(state, cfg_data=cfg)
+            upd_ok, upd_note = update_card_fn(
+                str(event.get("token") or ""),
+                wb_mid,
+                json.dumps(card_obj, ensure_ascii=False),
+                str(((card_obj.get("header") or {}).get("title") or {}).get("content") or "审阅工作台"),
+            )
+        else:
+            sync_res = review_workbench.sync_workbench_card(
+                cfg,
+                state,
+                owner_open_id=str(dm_cfg_wb.get("owner_open_id") or op_oid),
+                lark_cli=feishu_reply._find_lark_cli(),
+                force_in_place=True,
+                execute=True,
+            )
+            upd_ok = bool(sync_res.get("ok"))
+            upd_note = str(sync_res.get("mode") or sync_res.get("error") or "")
+        return {
+            "ok": True,
+            "action": "workbench_switch_tab",
+            "tab": state.get("active_tab", "replies"),
+            "card_updated": upd_ok,
+            "card_update_via": upd_note,
+            "event_id": event_id,
+        }
+
+    # Support `#N <opinion>` targeted custom opinion on the shared workbench form
+    custom_opinion_pre = _extract_form_opinion(event)
+    if wb_action == "item_custom_opinion" and custom_opinion_pre:
+        wb_cfg = review_workbench.get_workbench_config(cfg)
+        idx_target, parsed_body = review_workbench.parse_targeted_custom_opinion(custom_opinion_pre)
+        if idx_target is not None:
+            wb_state_cur = review_workbench.load_state(wb_cfg["state_file"])
+            targeted = review_workbench.find_item_by_tab_index(
+                wb_state_cur,
+                wb_tab or str(wb_state_cur.get("active_tab") or "replies"),
+                idx_target,
+            )
+            if targeted is not None:
+                val = dict(val)
+                wb_item_id = str(targeted.get("item_id") or "")
+                val["wb_item_id"] = wb_item_id
+                val["source_thread"] = str(targeted.get("source_thread") or "")
+                val["decision_id"] = str(targeted.get("decision_id") or "")
+                val["target_chat_id"] = str(targeted.get("target_chat_id") or "")
+                val["target_reply_to"] = str(targeted.get("target_reply_to") or "")
+                val["target_identity"] = str(targeted.get("target_identity") or "")
+                val["card_title"] = str(targeted.get("title") or "")[:120]
+                custom_opinion_pre = parsed_body
+
     target_tid = str(val.get("source_thread") or val.get("thread_id") or "").strip()
     kind = str(val.get("kind") or "").strip()
     choice = str(val.get("choice") or "").strip()
@@ -511,7 +584,7 @@ def handle_card_action_event(
             "event_id": event_id,
         }
 
-    custom_opinion = _extract_form_opinion(event)
+    custom_opinion = custom_opinion_pre or _extract_form_opinion(event)
     is_custom_submit = (
         action_code.lower() in ("custom_opinion", "custom_reply", "avatar_decision_custom")
         or kind.lower() == "avatar_decision_custom"
@@ -654,29 +727,71 @@ def handle_card_action_event(
             extra={"target_thread": target_tid, "card_action": action_code},
         )
 
-    val_title = str(val.get("card_title") or "").strip()
-    val_summary = str(val.get("card_summary") or "").strip()
-    log_title, log_brief, log_body = _lookup_dispatch_card_record(message_id, cfg)
-    orig_title = val_title or log_title
-    orig_summary = log_brief or val_summary
-    updated_title, updated_body = _build_confirmed_card_content(
-        card_title=orig_title,
-        card_summary=orig_summary,
-        card_body=log_body,
-        label=label,
-        action_code=action_code,
-        prompt_text=prompt_text,
-        now_str=now_str,
-        custom_opinion=custom_opinion,
-    )
+    if wb_item_id:
+        wb_cfg = review_workbench.get_workbench_config(cfg)
+        outcome_lbl = f"已提交意见：{custom_opinion[:30]}" if custom_opinion else f"已点击「{label}」"
+        wb_state_after, _ = review_workbench.resolve_item(
+            wb_cfg["state_file"],
+            wb_item_id,
+            status=action_kind,
+            outcome_label=outcome_lbl,
+            operator_open_id=op_oid,
+            custom_opinion=custom_opinion,
+            max_history=wb_cfg["max_history"],
+        )
+        if message_id and message_id != wb_state_after.get("card_message_id"):
+            wb_state_after = review_workbench.record_card_message_id(
+                wb_cfg["state_file"], message_id, chat_id=chat_id
+            )
+        if update_card_fn is not None:
+            card_obj = review_workbench.build_workbench_card(wb_state_after, cfg_data=cfg)
+            upd_ok, upd_note = update_card_fn(
+                token,
+                message_id,
+                json.dumps(card_obj, ensure_ascii=False),
+                str(((card_obj.get("header") or {}).get("title") or {}).get("content") or "审阅工作台"),
+            )
+        else:
+            sync_res = review_workbench.sync_workbench_card(
+                cfg,
+                wb_state_after,
+                owner_open_id=str(dm_cfg.get("owner_open_id") or op_oid),
+                lark_cli=feishu_reply._find_lark_cli(),
+                force_in_place=True,
+                execute=True,
+            )
+            upd_ok = bool(sync_res.get("ok"))
+            upd_note = str(sync_res.get("mode") or sync_res.get("error") or "")
+    else:
+        review_workbench.clear_active_decision_card(
+            cfg,
+            chat_id=chat_id,
+            source_thread=target_tid,
+            message_id=message_id,
+        )
+        val_title = str(val.get("card_title") or "").strip()
+        val_summary = str(val.get("card_summary") or "").strip()
+        log_title, log_brief, log_body = _lookup_dispatch_card_record(message_id, cfg)
+        orig_title = val_title or log_title
+        orig_summary = log_brief or val_summary
+        updated_title, updated_body = _build_confirmed_card_content(
+            card_title=orig_title,
+            card_summary=orig_summary,
+            card_body=log_body,
+            label=label,
+            action_code=action_code,
+            prompt_text=prompt_text,
+            now_str=now_str,
+            custom_opinion=custom_opinion,
+        )
 
-    upd_fn = update_card_fn or _default_update_card
-    upd_ok, upd_note = upd_fn(
-        token,
-        message_id,
-        updated_body,
-        updated_title,
-    )
+        upd_fn = update_card_fn or _default_update_card
+        upd_ok, upd_note = upd_fn(
+            token,
+            message_id,
+            updated_body,
+            updated_title,
+        )
 
     out_res: Dict[str, Any] = {
         "ok": True,
@@ -689,6 +804,8 @@ def handle_card_action_event(
         "card_updated": upd_ok,
         "card_update_via": upd_note,
     }
+    if wb_item_id:
+        out_res["wb_item_id"] = wb_item_id
     if custom_opinion:
         out_res["custom_opinion"] = custom_opinion
     if choice:
@@ -828,7 +945,14 @@ def consume_loop(
             proc = None
             stderr_thread = None
             try:
+                if popen_fn is None:
+                    platform_compat.cleanup_orphan_lark_cli_consumers(
+                        "card.action.trigger",
+                        log_fn=logger,
+                    )
                 proc = spawn(cmd, **popen_kwargs)
+                if popen_fn is None and getattr(proc, "pid", None):
+                    platform_compat.bind_child_to_kill_on_close_job(int(proc.pid))
                 stderr_thread = threading.Thread(
                     target=_drain_stderr,
                     args=(getattr(proc, "stderr", None), logger),

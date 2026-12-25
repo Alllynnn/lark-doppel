@@ -217,3 +217,16 @@ powershell -ExecutionPolicy Bypass -File deploy\register-windows-task.ps1 -Unins
 **解决**：
 1. 运行 `python3 scripts/setup.py --doctor`（Windows 用 `python`），查看 `Conflicting legacy polling automations` 检查项是否给出 `[WARN]`；
 2. 在启用实时守护前，先暂停或停用所有旧的飞书定时巡检任务，再启动 `feishu_inbox_daemon.py`。
+
+---
+
+## 11. Docker 受管 `LarkAgentX` 共存、`webhook.json` 401 与 Windows 孤儿消费者排查
+
+- **Docker 容器运行 `LarkAgentX`（宿主机仅只读消费 `messages.db`）**：
+  - 在 `config.json` 中设置 `listener.health_check.enabled = false`（守护进程会先判断 `enabled`，直接跳过宿主机进程检查，不再误报 down 或尝试拉起宿主机 `ensure-listener`）；
+  - 若同机已有其他服务占用飞书 Bot 的唯一 `card.action.trigger` 长连接，注册 Windows 任务时传入 `-SkipCardCallback` 并在 `config.json` 中保持 `interactive_cards.callback_bus_enabled = false`；
+  - 若宿主机未安装 `larkx` Python 依赖导致多模态图片拉取报 `download_failed`，只要本机安装了 `lark-cli`，`decision_gate.py` 会自动尝试通过 `lark-cli im +messages-resources-download` 兜底（依然保持 Fail-Open）。
+- **Webhook 推送持续报 `401 invalid_signature`**：
+  - 请运行 `python3 scripts/setup.py --doctor` 检查 `webhook.json`：签名头字段名应为 **`signature_header`**（例如 `"signature_header": "X-Webhook-Signature"`），而不是旧键名 `header_signature_name`（新版守护进程已自动兼容旧键名并输出告警）。
+- **Windows 重启后 `lark-cli event consume` 报 `another consumer is already running`**：
+  - 新版 `card_action_handler.py` 与 `bot_p2p_watcher.py` 已接入 Win32 Job Object（父进程退出时自动回收子进程）并在启动前自动清理父进程已退出的孤儿 `lark-cli` 消费者。
