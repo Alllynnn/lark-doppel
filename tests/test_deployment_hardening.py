@@ -1217,6 +1217,7 @@ class TestDeploymentHardening(unittest.TestCase):
 
             cfg_data = {
                 "permissions": {
+                    "auto_reply_feishu": True,
                     "live_chat_guard": {
                         "enabled": True,
                         "window_secs": 180,

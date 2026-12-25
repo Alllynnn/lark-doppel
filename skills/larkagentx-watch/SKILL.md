@@ -29,7 +29,8 @@ Identify which mode the user authorized before sending anything:
    - Capturing the watermark before sending closes the race window for fast replies.
 
 4. **Send opening message (if requested and authorized)**:
-   - Prefer `python3 scripts/feishu_reply.py` for guarded replies (auto topic/quote/`@`, bot card support, `live_chat_guard`, dispatch logging), or `larkx_watch.py send --chat-id <chat_id> --text-stdin --execute`.
+   - Prefer `python3 scripts/feishu_reply.py` for guarded replies (confirm-before-send guardrail, auto topic/quote/`@`, bot card support, `live_chat_guard`, dispatch logging), or `larkx_watch.py send --chat-id <chat_id> --text-stdin --execute`.
+   - Under the default tightened policy (`permissions.auto_reply_feishu=false`), both `feishu_reply.py --execute` and `larkx_watch.py send --execute` exit with code `3` (`confirmation_required`) for external chats unless `--confirmed` is passed after explicit human approval (or the chat is allowlisted / `auto_reply_feishu=true`).
    - Preview without `--execute` when confirmation is needed.
    - Done when output returns `"ok": true` and a non-empty `msg_id`.
 

@@ -1546,7 +1546,11 @@ _INSTANT_ACK_LAST_TS: Dict[Tuple[str, str], float] = {}
 _INSTANT_ACK_LOCK = threading.Lock()
 
 
-def _maybe_dispatch_instant_ack(lane: Dict[str, Any], ev: Dict[str, Any]) -> bool:
+def _maybe_dispatch_instant_ack(
+    lane: Dict[str, Any],
+    ev: Dict[str, Any],
+    gate_cfg: Optional[Dict[str, Any]] = None,
+) -> bool:
     """Optionally send a non-blocking 1s instant ACK via feishu_reply.py for new topic/owner-DM questions."""
     if str(ev.get("event_kind") or "message") == "reaction":
         return False
@@ -1572,6 +1576,14 @@ def _maybe_dispatch_instant_ack(lane: Dict[str, Any], ev: Dict[str, Any]) -> boo
     msg_id = str(ev.get("msg_id") or "").strip()
     chat_id = str(ev.get("chat_id") or "").strip()
     if not msg_id or not chat_id or not FEISHU_REPLY_PY.is_file():
+        return False
+
+    # Respect default confirm-before-send policy before claiming an ACK was dispatched
+    if not router_state._is_chat_auto_reply_allowed(chat_id, gate_cfg):
+        _log(
+            f"INSTANT_ACK_SKIPPED_CONFIRM_POLICY lane={lane.get('name')} chat={chat_id} id={ev.get('id')} "
+            "(permissions.auto_reply_feishu is false and chat is not allowlisted)"
+        )
         return False
 
     allowed_chats = {str(x) for x in (ack_cfg.get("chat_ids") or []) if x}
@@ -2470,7 +2482,7 @@ def _run_daemon_loop(args: argparse.Namespace, paths: Optional[Dict[str, Path]] 
                     f"chat={ev.get('chat_id')}({ev.get('chat_name')}) root={ev.get('root_id') or ev.get('parent_id') or ev.get('msg_id')}"
                 )
             lane = lanes[lane_name]
-            if _maybe_dispatch_instant_ack(lane, ev):
+            if _maybe_dispatch_instant_ack(lane, ev, gate_cfg=gate_cfg_live):
                 ev["instant_ack_dispatched"] = True
             buf = pending_by_lane.get(lane_name)
             ts_now = time.time()

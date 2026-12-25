@@ -103,7 +103,7 @@ python3 scripts/memory_provider.py search "发布流程" --limit 5
 ```
 
 启用后：
-- `router_state.py pull --lane main_inbox` 会自动合流外部渠道未处理事件、注入 `recent_chat_context` / `owner_live_chat` / `memory_hints` / `reply_cmd_hint`，并在输出 JSON 的 `external_channels` 中返回各渠道游标；
+- `router_state.py pull --lane main_inbox` 会自动合流外部渠道未处理事件、注入 `recent_chat_context` / `owner_live_chat` / `memory_hints` / `reply_cmd_hint` / `auto_reply_allowed` / `reply_confirmation_required`（外部渠道默认 `default_auto_reply_allowed: false`，需先经主人确认后再执行 `reply_cmd_hint`），并在输出 JSON 的 `external_channels` 中返回各渠道游标；
 - `router_state.py ack --lane main_inbox --last-id <id> [--channel-cursor wechat=<wid>]` 会原子推进外部渠道游标并执行尾巡，避免丢消息。
 
 #### 2. `python_plugin` 自定义 Python 适配器

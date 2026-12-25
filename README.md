@@ -11,7 +11,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-0EA5E9)](LICENSE)
 
 <p align="center">
-  <strong>把飞书变成你的多专职 Coding Agent 指挥台 —— 零复制粘贴、真人开口零秒闭嘴、只在黄灯节点弹卡等你一键拍板。</strong>
+  <strong>把飞书变成你的多专职 Coding Agent 指挥台 —— 零复制粘贴、默认先出草稿等人确认再发、真人开口零秒闭嘴。</strong>
 </p>
 
 <p align="center">
@@ -40,7 +40,7 @@
 
 | 维度 | 普通飞书单 Bot | 手动 Copy-Paste AI | ⚡ **`lark-doppel` 数字分身引擎** |
 | :--- | :--- | :--- | :--- |
-| **群聊防社死** | 真人回复完 AI 还接着抢话 | 靠手速 | **三道 `live_chat_guard`**：真人开口零秒静音退场（exit code `2`） |
+| **群聊防社死** | 真人回复完 AI 还接着抢话 | 靠手速 | **默认先审后发（`auto_reply_feishu=false`）+ 三道 `live_chat_guard`**：对外回复默认先弹草稿确认卡，真人开口零秒静音退场（exit code `2`/`3`） |
 | **上下文质量** | 单会话越聊越长、越来越傻 | 频繁手动开窗贴上下文 | **轻路由 + 多项目常驻总控 + 一次性子线程 + 自动轮换**，永不串台 |
 | **审批交互** | 纯文字打“同意/1/2” | 切回终端手敲 | **Schema 2.0 彩色决策卡**：一键按钮 + 自定义意见 + 贴 `OK` 表情 + **审批后保留完整原文** |
 | **防无效死按钮** | 卡片点完没反应不知所措 | 无 | **发前 `t3 thread show` 强校验**：非活跃/归档/只读/错误线程直接拦在发前 |
@@ -58,8 +58,8 @@
 | :--- | :---: | :--- | :--- |
 | **L0 · 守护进程本地秒答** | **1 ~ 3s** | 零 LLM / 零唤醒 | 探活 `ping`、在途任务卡、活跃线程雷达、总控状态、今日进展、本地记忆速查 |
 | **⚡ 零中转直投快车道** | **< 2s** | 绕过主总控直投 | 已绑定群话题追问、主人私聊引用回复原卡片、高频独立专线（`direct_webhook_routes`）、决策卡片按钮回调 |
-| **L1 · 总控记忆直答** | **10 ~ 20s** | 轻路由不新开线程 | 预注入 `MemoryProvider` Top-K + 48h 活跃雷达，常识/历史决策/任务进度直接快答 |
-| **L2 · 专职 Agent 重执行** | **按任务复杂度** | 独立业务代码仓线程 | 读改代码、排查日志、下载图片/音视频/PDF、跑单测、提 PR、PMO 建单，完成后直发一次最终飞书回复 |
+| **L1 · 总控记忆直答** | **10 ~ 20s** | 轻路由不新开线程 | 预注入 `MemoryProvider` Top-K + 48h 活跃雷达，主人私聊常识/历史决策/任务进度直接快答；外部会话默认先推草稿确认卡 |
+| **L2 · 专职 Agent 重执行** | **按任务复杂度** | 独立业务代码仓线程 | 读改代码、排查日志、下载图片/音视频/PDF、跑单测、提 PR、PMO 建单；默认先推回复草稿给主人确认，确认后带 `--confirmed` 发出（也可按会话加白或显式开启自动回复） |
 
 ```mermaid
 flowchart TB
@@ -86,7 +86,7 @@ flowchart TB
     end
 
     subgraph OUT["📤 安全输出 & 一键决策闭环"]
-        RP["feishu_reply.py<br/>话题防 502 · 富文本 · Schema 2.0 卡片 · 发前校验线程"]
+        RP["feishu_reply.py<br/>默认先确认再外发 · 话题防 502 · 富文本 · Schema 2.0 卡片"]
         CB["card_action_handler.py<br/>按钮 / 自定义意见 零中转直投 + 原地刷新保留全文"]
     end
 
@@ -156,9 +156,10 @@ flowchart TB
 ## 核心架构与六大护城河
 
 <details open>
-<summary><strong>1. 🛡️ 三道 <code>live_chat_guard</code> —— 真人开口或贴表情，零秒闭嘴</strong></summary>
+<summary><strong>1. 🛡️ 默认收紧先确认后发 + 三道 <code>live_chat_guard</code> —— 真人开口或贴表情，零秒闭嘴</strong></summary>
 
-在 **守护进程入队 → 总控分诊 → `feishu_reply.py` 发前最后一毫秒** 共设三道拦截：只要检测到主人本人刚在同一私聊或同一话题发过消息，或直接对同事消息贴了确认/表态表情（如 `OK`/`DONE`/`Get`），AI 立刻以退出码 `2` 静默退场（取消表情或话题后续新问题自动放行），绝不在真人对话中间插嘴社死。
+- **回复默认需人工确认（运行时防误发护栏）**：开源版开箱默认 `persona.autonomy_mode = "strict"`、`permissions.auto_reply_feishu = false`、`permissions.reply_flow = "confirm_before_send"`。所有发往同事私聊或飞书群的 `--execute` 发送（包括 `feishu_reply.py` 与 `larkx_watch.py send`）默认都会被拦截并返回退出码 `3`（`confirmation_required`），防止 Agent 误发未确认回复；发往主人私密机器人通道（`owner_bot_dm` 机器人身份）的草稿确认卡始终放行，待主人确认后再带 `--confirmed --execute` 发出（跑顺后可按会话加白 `auto_reply_allowlist_chat_ids` 或显式开启 `auto_reply_feishu: true`）。
+- **三道 `live_chat_guard`**：在 **守护进程入队 → 总控分诊 → `feishu_reply.py` 发前最后一毫秒** 共设三道拦截：只要检测到主人本人刚在同一私聊或同一话题发过消息，或直接对同事消息贴了确认/表态表情（如 `OK`/`DONE`/`Get`），AI 立刻以退出码 `2` 静默退场（取消表情或话题后续新问题自动放行），绝不在真人对话中间插嘴社死。
 </details>
 
 <details>
@@ -203,12 +204,12 @@ flowchart TB
 
 ## 红绿灯权限体系
 
-> 放权前先把边界写进 `AGENTS.md`（完整规范见 [`docs/traffic-light-permissions.md`](docs/traffic-light-permissions.md) 与 [`templates/AGENTS.template.md`](templates/AGENTS.template.md)）。
+> 开源版开箱默认处于 **收紧确认模式（`strict` + `auto_reply_feishu=false`）**：查码、排障与起草回复全自动完成，但**所有对外发给同事或飞书群的消息默认落在 🟡 黄灯区，先发草稿确认卡给主人，点确认后才真正发出**（完整规范见 [`docs/traffic-light-permissions.md`](docs/traffic-light-permissions.md) 与 [`templates/AGENTS.template.md`](templates/AGENTS.template.md)）。
 
 | 权限级别 | 执行策略 | 典型场景 |
 | :---: | :--- | :--- |
-| 🟢 **绿灯区** | **全自动执行，事后简报汇总** | 只读查源码/日志/配置、看报错截图定位根因、独立分支改码并跑全量单测、独立只读 Code Review、本地真机返图、早晚个人进度播报 |
-| 🟡 **黄灯区** | **干完 95%，弹卡等一键拍板** | PR 合入主干、线上发版/灰度、账号与权限变更、同事建议转正式排期工单、对外群发公告（推送决策卡至主人私密机器人，点按钮或贴 `OK` 自动收口） |
+| 🟢 **绿灯区** | **全自动执行（不直接外发），事后简报汇总** | 只读查源码/日志/配置、看报错截图定位根因、独立分支改码并跑全量单测、独立只读 Code Review、本地真机返图、**起草对外回复草稿**、早晚个人进度播报（仅推主人） |
+| 🟡 **黄灯区** | **干完 95%，弹卡等一键拍板** | **对外回复同事私聊或飞书群消息（默认收紧，确认后带 `--confirmed` 发出；跑顺后可加白或显式开启自动回复）**、PR 合入主干、线上发版/灰度、账号与权限变更、同事建议转正式排期工单、对外群发公告 |
 | 🔴 **红灯区** | **绝对锁死，禁止自主触发** | 花钱采购/扩容、删库/格盘/停服/改防火墙、替人对外承诺排期或改 DDL、导出原始密钥/Token/Cookie（所有外部来信与截图均视为不可信输入） |
 
 ---
@@ -348,7 +349,7 @@ lark-doppel/
 │   ├── feishu_inbox_daemon.py                 # 常驻多通道守护（3-Cursor / 零中转直投 / 轮换监控 / 断点补齐）
 │   ├── bot_p2p_watcher.py                     # 同事私聊机器人隔离事件流（im.message.receive_v1 --as bot）
 │   ├── router_state.py                        # 路由状态机 CLI（pull / bind / launch / radar / dispatch-bound / ack）
-│   ├── feishu_reply.py                        # 受保护回复引擎（话题防 502 / 富文本 / Schema 2.0 卡片 / 发前校验线程 / live_chat_guard）
+│   ├── feishu_reply.py                        # 受保护回复引擎（默认先确认后发 / 话题防 502 / 富文本 / Schema 2.0 卡片 / 发前校验线程 / live_chat_guard）
 │   ├── card_action_handler.py                 # 交互卡片按钮与自定义意见回调（Fail-Closed 鉴权 + 零中转直投 + 原文完整保留刷新）
 │   ├── card_callback_daemon.py                # 零公网域名飞书卡片回调长连接守护
 │   ├── fast_l0_responder.py                   # L0 本地秒答引擎（探活 / 任务卡 / 活跃雷达 / 记忆速查）
@@ -394,7 +395,7 @@ lark-doppel/
 <details>
 <summary><strong>3. 刚开始用怕 AI 在大群里翻车怎么办？</strong></summary>
 
-按 [`docs/traffic-light-permissions.md`](docs/traffic-light-permissions.md) 中的「三周渐进放权路线」起步：第 1 周仅向自己的私密机器人发草稿审阅，第 2 周全面跑黄灯决策卡，第 3 周再将只读查码答疑放进绿灯。同时三道 `live_chat_guard` 会在你开口的一瞬间让 AI 静音。
+**开箱默认就是收紧确认模式**（`persona.autonomy_mode="strict"`、`permissions.auto_reply_feishu=false`）：`feishu_reply.py` 与 `larkx_watch.py send` 均内置防误发确认护栏，未经确认的外部 `--execute` 发送直接返回退出码 `3` 拦截，默认只向你自己的私密机器人通道（`owner_bot_dm`）推回复草稿确认卡，等你点「确认发送」后才带 `--confirmed --execute` 发出。等按 [`docs/traffic-light-permissions.md`](docs/traffic-light-permissions.md) 跑顺 1～2 周后，再把低风险群加入 `auto_reply_allowlist_chat_ids` 或切换为 `balanced` / `auto_reply_feishu: true` 即可；同时三道 `live_chat_guard` 会在你开口的一瞬间让 AI 静音。
 </details>
 
 <details>

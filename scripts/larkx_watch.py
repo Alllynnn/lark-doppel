@@ -3431,6 +3431,56 @@ def _check_owner_live_chat_guard(
     }
 
 
+def _check_send_confirmation_policy(
+    target_chat_id: str,
+    *,
+    config_path: Optional[str] = None,
+    confirmed: bool = False,
+) -> Optional[Dict[str, Any]]:
+    """Enforce the default confirm-before-send policy for `larkx_watch.py send --execute`.
+
+    Returns `None` when sending is allowed, or a structured abort dict (exit code 3) when
+    external sending requires explicit human confirmation (`--confirmed`).
+    """
+    if confirmed:
+        return None
+    cid = str(target_chat_id or "").strip()
+    cfg_file = Path(str(config_path)).expanduser() if config_path else avatar_paths.get_config_path()
+    cfg_data: Dict[str, Any] = {}
+    if cfg_file.is_file():
+        try:
+            loaded = json.loads(cfg_file.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                cfg_data = loaded
+        except Exception:
+            cfg_data = {}
+
+    perms = cfg_data.get("permissions") if isinstance(cfg_data.get("permissions"), dict) else {}
+    allowlist = {
+        str(x).strip()
+        for x in (perms.get("auto_reply_allowlist_chat_ids") or [])
+        if str(x).strip()
+    }
+    if cid and cid in allowlist:
+        return None
+    if perms.get("auto_reply_feishu") is True:
+        return None
+
+    reply_flow = str(perms.get("reply_flow") or "confirm_before_send").strip() or "confirm_before_send"
+    return {
+        "ok": False,
+        "aborted": "confirmation_required",
+        "reason": "confirmation_required_by_default",
+        "chat_id": cid,
+        "reply_flow": reply_flow,
+        "hint": (
+            "External Feishu sends require human confirmation by default (permissions.auto_reply_feishu is false). "
+            "Draft for owner approval via feishu_reply.py to owner_bot_dm, then re-run with --confirmed --execute "
+            "(or allowlist this chat_id / set permissions.auto_reply_feishu=true)."
+        ),
+    }
+
+
 def cmd_send(cfg: EnvConfig, args: argparse.Namespace) -> int:
     text = _read_text_input(args).rstrip("\n")
     if not text.strip():
@@ -3517,6 +3567,19 @@ def cmd_send(cfg: EnvConfig, args: argparse.Namespace) -> int:
         if guard_block is not None:
             print(json.dumps(guard_block, ensure_ascii=False, indent=2))
             return 2
+        confirm_block = _check_send_confirmation_policy(
+            str(target or ""),
+            config_path=getattr(args, "config", None),
+            confirmed=bool(getattr(args, "confirmed", False)),
+        )
+        if confirm_block is not None:
+            print(json.dumps(confirm_block, ensure_ascii=False))
+            print(
+                f"BLOCKED larkx_watch send: external send to chat_id={target} requires human confirmation "
+                "(permissions.auto_reply_feishu is not true; pass --confirmed after owner approval).",
+                file=sys.stderr,
+            )
+            return 3
         rc, out, err = run_larkx_py(
             cfg,
             SEND_LARKX_PY,
@@ -3553,6 +3616,19 @@ def cmd_send(cfg: EnvConfig, args: argparse.Namespace) -> int:
         return 0
 
     # backend == "lark-cli"
+    confirm_block = _check_send_confirmation_policy(
+        str(target or ""),
+        config_path=getattr(args, "config", None),
+        confirmed=bool(getattr(args, "confirmed", False)),
+    )
+    if confirm_block is not None:
+        print(json.dumps(confirm_block, ensure_ascii=False))
+        print(
+            f"BLOCKED larkx_watch send: external send to chat_id={target} requires human confirmation "
+            "(permissions.auto_reply_feishu is not true; pass --confirmed after owner approval).",
+            file=sys.stderr,
+        )
+        return 3
     lark_cli = platform_compat.find_lark_cli()
     if not lark_cli:
         print("Error: lark-cli not found on PATH.", file=sys.stderr)
@@ -3714,6 +3790,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--guard-after-ts", type=float, default=None, help="Unix timestamp (seconds or ms) of trigger event for live_chat_guard strict-after checks")
     sp.add_argument("--guard-any-recent", action="store_true", help="Fallback live_chat_guard to block on any owner reply within --live-guard-secs (disables only_block_after_message)")
     sp.add_argument("--force-after-owner", action="store_true", help="Override pre-send live_chat_guard (ONLY use on explicit owner_ai_summon)")
+    sp.add_argument("--config", default=str(avatar_paths.get_config_path()), help="Path to Feishu AI Avatar config.json (for reply confirmation policy)")
+    sp.add_argument("--confirmed", action="store_true", help="Mark that the human owner explicitly approved sending this external message")
     sp.add_argument("--idempotency-key", default=None, help="Idempotency key (lark-cli, max 50 chars)")
     tg = sp.add_mutually_exclusive_group(required=True)
     tg.add_argument("--text", default=None)

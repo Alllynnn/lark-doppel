@@ -150,6 +150,9 @@ def is_l0_candidate(ev: Dict[str, Any], cfg: Dict[str, Any]) -> bool:
     if isinstance(allowed, list) and allowed and "*" not in allowed:
         if chat_id not in {str(x) for x in allowed}:
             return False
+    # Never burn a Fast-LLM call for an external chat blocked by confirm-before-send policy
+    if not router_state._is_chat_auto_reply_allowed(chat_id, cfg):
+        return False
     return True
 
 

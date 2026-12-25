@@ -81,9 +81,9 @@ def _prompt_choice(label: str, options: List[tuple[str, str]], default_key: str)
 
 
 AUTONOMY_MODE_DESC: Dict[str, str] = {
-    "turbo": "Turbo 自动模式：只读查证 + 常规改码/建单/群回复直接执行并事后汇报，仅红灯高危操作强拦截",
-    "balanced": "Balanced 平衡模式（推荐）：绿灯全自动，黄灯（合 PR/发版/改排期/群公告）干完 95% 弹决策卡等拍板，红灯锁死",
-    "strict": "Strict 谨慎模式：除纯只读查证外，凡改代码、对外发消息、建单均先弹决策卡或出草稿待确认",
+    "strict": "Strict 谨慎模式（默认推荐）：只读查证与回复起草自动完成；凡对外回复同事/群聊消息均先发草稿/决策卡待主人确认后再发（auto_reply_feishu=false），改码/建单亦受确认约束",
+    "balanced": "Balanced 平衡模式：绿灯只读答疑可直接自动回复（auto_reply_feishu=true），黄灯（合 PR/发版/改排期/群公告）干完 95% 弹决策卡等拍板，红灯锁死",
+    "turbo": "Turbo 自动模式：只读查证 + 常规改码/建单/群回复直接执行并事后汇报（auto_reply_feishu=true），仅红灯高危操作强拦截",
 }
 
 COLLEAGUE_ADDRESS_DESC: Dict[str, str] = {
@@ -125,7 +125,7 @@ def render_personalized_agents_md(
     persona: Dict[str, Any],
 ) -> str:
     """Render `AGENTS.template.md` with workspace variables and personalized persona rules."""
-    autonomy = str(persona.get("autonomy_mode") or "balanced").strip().lower()
+    autonomy = str(persona.get("autonomy_mode") or "strict").strip().lower()
     colleague_style = str(persona.get("colleague_address_style") or "surname_teacher").strip()
     owner_style = str(persona.get("owner_address_style") or "surname_teacher").strip()
     tone = str(persona.get("reply_tone") or "concise_direct").strip()
@@ -133,12 +133,18 @@ def render_personalized_agents_md(
     lead_ack = str(persona.get("lead_ack_policy") or "heavy_only").strip()
     quiet_hours = str(persona.get("quiet_hours") or "").strip()
     speed_profile = str(persona.get("model_speed_profile") or "smart_split").strip()
+    reply_policy_desc = (
+        "收紧确认模式（`auto_reply_feishu=false` / `confirm_before_send`）：对外回复同事或群聊前必须先向主人私密机器人通道发草稿决策卡，待主人确认后再带 `--confirmed --execute` 发送（白名单会话除外）"
+        if autonomy == "strict"
+        else "已显式开启绿灯直发（`auto_reply_feishu=true`）：经核实的常规答疑可直发原会话，黄灯高影响变更仍须弹决策卡确认"
+    )
 
     persona_block = "\n".join(
         [
             "## 个性化协作偏好（由 `scripts/setup.py` 自动生成）",
             "",
             f"- **执行自治模式**：`{autonomy}` — {AUTONOMY_MODE_DESC.get(autonomy, autonomy)}",
+            f"- **对外回复消息策略**：{reply_policy_desc}",
             f"- **称呼同事方式**：`{colleague_style}` — {COLLEAGUE_ADDRESS_DESC.get(colleague_style, f'自定义：{colleague_style}')}",
             f"- **称呼主人方式**：`{owner_style}` — {OWNER_ADDRESS_DESC.get(owner_style, f'自定义：{owner_style}')}",
             f"- **回复语气与篇幅**：`{tone}` — {REPLY_TONE_DESC.get(tone, tone)}",
@@ -621,14 +627,55 @@ def run_doctor(state_dir: Path, config_path: Path, env_path: Path) -> int:
         warn_only=True,
     )
 
+    perms_cfg = cfg_data.get("permissions") or {} if cfg_exists else {}
+    auto_reply_enabled = perms_cfg.get("auto_reply_feishu") is True
+    allowlist_cnt = len([x for x in (perms_cfg.get("auto_reply_allowlist_chat_ids") or []) if str(x).strip()])
+    persona_cfg = cfg_data.get("persona") or {} if cfg_exists else {}
+    autonomy_mode = str(persona_cfg.get("autonomy_mode") or "strict").strip().lower()
+
     owner_bot = cfg_data.get("owner_bot_dm") or {} if cfg_exists else {}
-    has_owner_bot = bool(owner_bot.get("chat_id") and owner_bot.get("owner_open_id"))
+    owner_bot_ids = [str(x).strip() for x in (owner_bot.get("chat_ids") or []) if str(x).strip()]
+    if str(owner_bot.get("chat_id") or "").strip():
+        owner_bot_ids.insert(0, str(owner_bot["chat_id"]).strip())
+    has_owner_chat = bool(owner_bot_ids)
+    has_owner_open_id = bool(str(owner_bot.get("owner_open_id") or "").strip())
+    has_owner_bot = has_owner_chat and has_owner_open_id
+    if has_owner_bot:
+        owner_bot_detail = f"Configured (chat_id={owner_bot_ids[0]}, bot={owner_bot.get('bot_name', '')})"
+    elif has_owner_chat and not has_owner_open_id:
+        owner_bot_detail = (
+            f"INCOMPLETE: chat_id={owner_bot_ids[0]} is set, but owner_open_id (ou_...) is missing — "
+            "feishu_reply.py will reject bot DM pushes with OWNER_OPEN_ID_MISSING until owner_open_id is configured!"
+        )
+    elif not auto_reply_enabled:
+        owner_bot_detail = (
+            "NOT CONFIGURED (recommended in default confirm_before_send mode so draft reply approval cards "
+            "can reach you in Feishu; configure both --owner-bot-chat-id and --owner-open-id via setup.py)"
+        )
+    else:
+        owner_bot_detail = "Not configured (optional; configure owner_bot_dm via setup.py to receive approval cards)"
     check(
         "Built-in Owner Bot DM approval channel",
         has_owner_bot,
-        f"Configured (chat_id={owner_bot.get('chat_id')}, bot={owner_bot.get('bot_name', '')})"
-        if has_owner_bot
-        else "Not configured (optional; configure owner_bot_dm via setup.py instead of writing a custom bot.py)",
+        owner_bot_detail,
+        warn_only=True,
+    )
+
+    policy_consistent = not (
+        (autonomy_mode == "strict" and auto_reply_enabled)
+        or (autonomy_mode in ("balanced", "turbo") and not auto_reply_enabled)
+    )
+    policy_detail = (
+        f"confirm_before_send (auto_reply_feishu=false, human confirmation required before external sends; allowlist={allowlist_cnt})"
+        if not auto_reply_enabled
+        else f"auto_reply_feishu=true (direct external replies enabled; reply_flow={perms_cfg.get('reply_flow', 'direct_reply_via_feishu_reply_wrapper')})"
+    )
+    if cfg_exists and not policy_consistent:
+        policy_detail += f" — WARNING: persona.autonomy_mode='{autonomy_mode}' disagrees with permissions.auto_reply_feishu={auto_reply_enabled}"
+    check(
+        "External reply policy",
+        policy_consistent,
+        policy_detail,
         warn_only=True,
     )
 
@@ -715,7 +762,7 @@ def main() -> int:
     parser.add_argument("--gate-model", default="gpt-4o-mini", help="Layer-2 LLM gate model")
     parser.add_argument("--gate-api-key", default="", help="Optional Layer-2 LLM gate API key (prefer env GATE_API_KEY in scripts)")
     parser.add_argument("--install-launchagent", action="store_true", help="Render macOS LaunchAgent plist")
-    parser.add_argument("--autonomy-mode", default="balanced", choices=["turbo", "balanced", "strict"], help="Execution autonomy mode: turbo / balanced / strict")
+    parser.add_argument("--autonomy-mode", default="strict", choices=["strict", "balanced", "turbo"], help="Execution & reply autonomy mode: strict (default, confirm external replies) / balanced / turbo")
     parser.add_argument("--colleague-address-style", default="surname_teacher", help="How AI addresses colleagues (surname_teacher / last_two_chars / full_name / custom)")
     parser.add_argument("--owner-address-style", default="surname_teacher", help="How AI addresses owner (surname_teacher / boss / first_name / custom)")
     parser.add_argument("--reply-tone", default="concise_direct", choices=["concise_direct", "warm_polite"], help="Reply tone preference")
@@ -779,8 +826,14 @@ def main() -> int:
                 mention_names.append(s)
 
         bot_name = _prompt("2. Feishu Bot display name (optional, for built-in dual-identity & approval cards)", default_bot)
-        owner_bot_chat_id = _prompt("   Owner <-> Bot P2P chat_id (optional, enables built-in owner_bot_dm approval cards)", args.owner_bot_chat_id)
-        owner_open_id = _prompt("   Owner Feishu open_id (ou_..., optional, required for bot DM cards)", args.owner_open_id)
+        owner_bot_chat_id = _prompt("   Owner <-> Bot P2P chat_id (recommended for default draft approval cards)", args.owner_bot_chat_id)
+        if owner_bot_chat_id:
+            owner_open_id = _prompt(
+                "   Owner Feishu open_id (ou_..., REQUIRED together with chat_id for bot DM cards)",
+                args.owner_open_id,
+            )
+        else:
+            owner_open_id = _prompt("   Owner Feishu open_id (ou_..., optional if chat_id is empty)", args.owner_open_id)
         larkx_dir = Path(_prompt("3. Local LarkAgentX directory", default_larkx)).expanduser()
         webhook_url = _prompt(
             "4. Agent wakeup Webhook URL (T3 Code Scheduled Task / local bridge / custom HTTP)",
@@ -797,11 +850,11 @@ def main() -> int:
         )
         print("\n--- 7. Personalization & Autonomy Preferences (press Enter for recommended defaults) ---")
         autonomy_mode = _prompt_choice(
-            "   7a. Execution autonomy mode:",
+            "   7a. Execution & external reply autonomy mode:",
             [
-                ("turbo", "Turbo — auto-execute green + routine tasks, block red-light only"),
-                ("balanced", "Balanced — green auto, yellow pauses with approval card, red locked"),
-                ("strict", "Strict — confirm before code edits, external replies, or tickets"),
+                ("strict", "Strict (recommended default) — confirm external replies via draft/approval card before sending"),
+                ("balanced", "Balanced — green-light Q&A auto-replies directly, yellow pauses with approval card, red locked"),
+                ("turbo", "Turbo — auto-execute green + routine tasks & replies, block red-light only"),
             ],
             args.autonomy_mode,
         )
@@ -896,6 +949,10 @@ def main() -> int:
         cfg["owner_bot_dm"]["bot_name"] = bot_name
         if owner_bot_chat_id:
             cfg["owner_bot_dm"]["chat_id"] = owner_bot_chat_id
+            existing_ids = [str(x).strip() for x in (cfg["owner_bot_dm"].get("chat_ids") or []) if str(x).strip()]
+            if owner_bot_chat_id not in existing_ids:
+                existing_ids.append(owner_bot_chat_id)
+            cfg["owner_bot_dm"]["chat_ids"] = existing_ids
         if owner_open_id:
             cfg["owner_bot_dm"]["owner_open_id"] = owner_open_id
         cfg["bot_identity"]["bot_name"] = bot_name
@@ -903,7 +960,13 @@ def main() -> int:
         cfg["auto_shard_pool"]["auto_bindings_file"] = str(state_dir / "auto-bindings.json")
         cfg["pmo_collaboration"]["dispatch_log_file"] = str(state_dir / "dispatch-log.jsonl")
         cfg["persona"] = persona
-        cfg.setdefault("permissions", {}).setdefault("reply_threading_policy", {})["default_group_reply_in_thread"] = bool(
+        auto_reply_enabled = str(persona["autonomy_mode"]).lower() != "strict"
+        perms_out = cfg.setdefault("permissions", {})
+        perms_out["auto_reply_feishu"] = auto_reply_enabled
+        perms_out["reply_flow"] = (
+            "direct_reply_via_feishu_reply_wrapper" if auto_reply_enabled else "confirm_before_send"
+        )
+        perms_out.setdefault("reply_threading_policy", {})["default_group_reply_in_thread"] = bool(
             persona["group_reply_in_thread"]
         )
         cfg.setdefault("interactive_cards", {})["auto_decision_actions_enabled"] = (
@@ -915,6 +978,11 @@ def main() -> int:
             f"(larkx tier={lx_caps['tier']}, incremental_backfill={lx_caps['incremental_backfill']}, "
             f"reaction_fallback_poll={lx_caps['reaction_watch_fallback']})"
         )
+        if bool(owner_bot_chat_id) != bool(owner_open_id):
+            print(
+                "[WARN] owner_bot_dm is incomplete: both --owner-bot-chat-id and --owner-open-id (ou_...) "
+                "must be configured together so feishu_reply.py can deliver draft approval cards."
+            )
 
     # 2. Generate .env (chmod 600)
     if env_path.is_file() and not args.force:

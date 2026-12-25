@@ -32,7 +32,11 @@ Always present the two supported modes clearly so the user knows what they are c
    - Explicitly ask the user for an OpenAI-compatible `GATE_BASE_URL` / `GATE_MODEL` / `GATE_API_KEY`, or explicitly confirm setting `decision_gate.enabled=false`.
 3. **Do NOT silently disable `multimodal` just because `ffmpeg` is missing.**
    - Prompt the user to install `ffmpeg` (Windows: `winget install Gyan.FFmpeg`; macOS: `brew install ffmpeg`; Linux: `apt install ffmpeg`) and re-run tests.
-4. **Windows background execution & proxy hygiene:**
+4. **Do NOT silently loosen the default external-reply confirmation policy.**
+   - By default, this open-source repo ships tightened for outgoing Feishu replies: `persona.autonomy_mode = "strict"`, `permissions.auto_reply_feishu = false`, `permissions.reply_flow = "confirm_before_send"`.
+   - `scripts/feishu_reply.py` enforces this in code (blocking unconfirmed `--execute` sends to external chats with exit code `3` / `aborted: "confirmation_required"` while always allowing `owner_bot_dm` for draft approval cards).
+   - Never flip `permissions.auto_reply_feishu` to `true` or switch `--autonomy-mode` to `balanced`/`turbo` without explicit confirmation from the user.
+5. **Windows background execution & proxy hygiene:**
    - Use `powershell -ExecutionPolicy Bypass -File deploy\register-windows-task.ps1 -Install` (windowless `pythonw.exe` Task Scheduler job) instead of ad-hoc foreground `.cmd` windows.
    - Always run in a **standard (non-admin)** PowerShell window.
    - If the user runs Clash / Meta TUN proxy on Windows, remind them to exclude Feishu domains (`*.feishu.cn`, `*.larkoffice.com`) and private/Tailscale CIDRs (RFC 1918 LAN ranges, `100.64.0.0/10`) from TUN hijacking if WebSocket disconnects or local/LAN connections time out.

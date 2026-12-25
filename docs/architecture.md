@@ -42,8 +42,8 @@ flowchart LR
         PM2 -.拆分并发子任务.-> W1
     end
 
-    subgraph L4["4. 受保护直发层（feishu_reply.py）"]
-        RP["feishu_reply.py\n话题防502 / 富文本&卡片 / 零秒live_chat_guard / 审计落账"]
+    subgraph L4["4. 受保护发送层（feishu_reply.py）"]
+        RP["feishu_reply.py\n默认先确认后发 / 话题防502 / 富文本&卡片 / 零秒live_chat_guard / 审计落账"]
         PM1 --> RP
         PM2 --> RP
         PM3 --> RP
@@ -72,8 +72,8 @@ flowchart LR
 - **单窗口反模式**：把所有飞书消息都塞进一个 Agent 对话里，10 轮之后上下文就会被无关截图、日志和不同项目的代码彻底污染，响应越来越慢、串台频发。
 - **本框架解法（三级响应）**：
   - **L0 守护进程本地秒答（`fast_l0_responder.py`，1～8 秒，免唤醒总控）**：守护进程内置非阻塞 L0 工作线程与自动回落队列；主人私聊探活（「还在吗 / 在不在 / 正常吗 / ping」，实时探测接收监听心跳与总控负载）或查询「在途任务/任务卡」「近 48 小时活跃线程」「总控状态」「今日进展」「查记忆 <关键词>」时，直接由本地脚本秒级出结果，未命中无缝回落 `main_inbox`。
-  - **L1 主控记忆直答（15～35 秒，免新线程冷启动）**：`router_state.py` 通过 `classify_intent_tier` 自动将事件划分为 `bound_direct` / `l1_master_direct` / `l2_readonly_light` / `l2_heavy_exec` 并附带 `recommended_thought_level`；命中 `l1_master_direct` 时，前台总控直接利用预注入的 `memory_summary` / `memory_hints` / `open_task_cards` / `recent_active_threads` 回复飞书，不再冷启动新业务线程。
-  - **L2 轻重分流专职执行线程（Worker Threads）**：纯只读外部查询（`l2_readonly_light`）以低思考档位快查快回；凡涉及读改代码、SSH/部署、媒体下载或复杂排障（`l2_heavy_exec`），前台总控 10～20 秒精准派发至对应真实代码仓的独立执行线程，由其独立查证并直接调用 `feishu_reply.py --execute` 回复原飞书会话/话题（支持 `--progress-stage` 进度条、`--actions` / `--decision-id` 交互按钮卡片与 `--update-message-id` 原地刷新）。
+  - **L1 主控记忆直答（15～35 秒，免新线程冷启动）**：`router_state.py` 通过 `classify_intent_tier` 自动将事件划分为 `bound_direct` / `l1_master_direct` / `l2_readonly_light` / `l2_heavy_exec` 并附带 `recommended_thought_level` 与 `auto_reply_allowed`（默认外部会话为 `false`，主人私密机器人通道始终为 `true`）；命中 `l1_master_direct` 时，前台总控直接利用预注入的 `memory_summary` / `memory_hints` / `open_task_cards` / `recent_active_threads` 组织回复（主人通道直发，外部会话默认先推草稿确认卡）。
+  - **L2 轻重分流专职执行线程（Worker Threads）**：纯只读外部查询（`l2_readonly_light`）以低思考档位快查快起草；凡涉及读改代码、SSH/部署、媒体下载或复杂排障（`l2_heavy_exec`），前台总控 10～20 秒精准派发至对应真实代码仓的独立执行线程，由其独立查证并通过 `feishu_reply.py` 交付（默认收紧模式下先发回复草稿确认卡至主人私密机器人通道，确认后再带 `--confirmed --execute` 发回原会话；白名单会话或显式开启 `auto_reply_feishu=true` 后可直接发送；支持 `--progress-stage` 进度条、`--actions` / `--decision-id` 交互按钮卡片与 `--update-message-id` 原地刷新）。
   - **控制面零中转直投（Zero-Hop Direct Dispatch）与卡片回调闭环**：配置 `fast_path.zero_hop_direct_dispatch` 后，已绑定群话题、主人私聊引用/多轮话题追问（四层回溯 `sent_msg_id` → `om-id-cache.json` → SQLite `±20s` → `topic_root_dispatch`，自动优先查 `parent_id` 再回退 `root_id`）与唯一活跃卡片短确认词（含冲突窗口与人工插话保护）均由守护进程直接调用 `t3 thread send`（<1 秒零 LLM 中转）投送目标线程，遇瞬时异常自动回落 Webhook；搭配 `card_action_handler.py` / `card_callback_daemon.py` 支持 Fail-Closed 授权校验（兼容 `operator_id` 顶层及嵌套结构）、严格 JSON 响应校验的卡片原地更新，以及带 `stderr` 异步排空与先关 `stdin` 再 `SIGTERM` 的优雅退出。
   - **账号故障转移感知与多 Provider 自适应拉起**：`router_state.py launch` 默认 `--provider auto`，动态调用 `resolve_active_provider` 并自动感知可选的 `T3_FAILOVER_ACTIVE_POOL_FILE`（`active-pool.json`）健康快照，自动跳过已耗尽/冷却的 Provider 并兼容不同 Provider 的模型命名与思考档位参数；`pull`/`ack` 同时维护系统告警时间戳游标（`last_processed_alert_ts`）防止陈旧告警重复弹出，并提供 `router_state.py radar` 独立查询 48h 活跃线程雷达。
   - **长效防膨胀、硬上限轮换与深度周检雷达**：① `pull` 自动注入 48 小时活跃线程雷达与增强型上下文窗口（默认 16 条 × 400 字）；② 守护进程内置事件驱动零 Token 轮换监控（`auto_rotation`）+ `master_rotation.py` 空闲保护（`min_idle_secs`）与防饿死硬上限（`hard_threshold`，达到后即使不满足空闲时长也安全轮换）；③ `router_health_report.py` 支持 5 阶段 Span 链路埋点分析（`ingest / wake / startup / routing / execution`）及 `--deep` 全窗深度巡检（逐日趋势、潜在漏回核对、决策门控指标、审批卡片闭环率、同事 Bot 私聊权限隔离审计与绑定陈旧度）。
@@ -98,9 +98,14 @@ flowchart LR
   - 支持任意 OpenAI 兼容 `/chat/completions` 接口（如 `gpt-4o-mini`、`gemini-2.5-flash` 等），或支持原生多模态图片/语音/视频/PDF 文档的 `/decisions` 端点，并区分需跟进工作请求与单向知会公告（`fyi_notice`）。
   - **严格 Fail-Open**：超时、网络异常、未配 Key、文件超限或低置信度 `IGNORE` 一律安全放行，宁可多唤醒一次，绝不漏掉工作求助。
 
-### 3. 三道 `live_chat_guard`（真人开口，AI 零秒闭嘴）
+### 3. 默认收紧外发确认门控 + 三道 `live_chat_guard`（先确认再外发，真人开口零秒闭嘴）
 
-自动化最怕「主人本人正在群里或私聊里打字沟通，AI 却在几秒后突然插嘴」。本框架在 3 个时间点做硬拦截：
+- **代码层默认收紧确认门控（`permissions.auto_reply_feishu=false`）**：开源模板默认 `permissions.auto_reply_feishu = false`、`permissions.reply_flow = "confirm_before_send"`、`persona.autonomy_mode = "strict"`。
+  - 发往主人本人私密机器人通道（`owner_bot_dm`）的回报/草稿确认卡始终放行；
+  - 发往外部同事私聊、同事 Bot 私聊（`oc_*`）或飞书群的 `--execute` 发送，若目标不在 `permissions.auto_reply_allowlist_chat_ids` 且未显式开启 `auto_reply_feishu: true`，且未携带 `--confirmed`，`feishu_reply.py` 会在发前直接返回退出码 `3`（`{"ok": false, "aborted": "confirmation_required", ...}`）中止外发；
+  - `router_state.py pull` 同时向总控与执行线程暴露顶层 `reply_policy` 与逐条事件的 `auto_reply_allowed` / `reply_confirmation_required`，保证代码门控与提示词指引完全一致。
+
+自动化同样怕「主人本人正在群里或私聊里打字沟通，AI 却在几秒后突然插嘴」。本框架在 3 个时间点做硬拦截：
 1. **入队拦截（`feishu_inbox_daemon.py`）**：准备入队唤醒前检查 `messages.db` 与 `message_reactions`，若主人刚在当前私聊/同话题发出人工消息，或已对该同事消息贴出确认/表态表情，直接静默不唤醒。
 2. **分诊拦截（`router_state.py pull`）**：每条事件附带 `owner_live_chat.blocked` 字段，总控看到 `true` 直接跳过不派发。
 3. **发前零秒拦截（`feishu_reply.py` / `larkx_watch.py send`）**：即使执行线程已经查了 2 分钟正准备发出回复，发送前最后一毫秒再次只读扫描 `messages.db` 与活跃 `message_reactions`；若主人已人工介入或已对目标消息贴表态表情（不含机器人审批卡，且已撤回或更早话题表情不误拦新提问），**直接返回退出码 `2` 静默中止发送**（绝不覆写或打断真人对话）。

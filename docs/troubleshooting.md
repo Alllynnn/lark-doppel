@@ -32,7 +32,7 @@ python3 scripts/larkx_watch.py ensure-listener
 **原因**：飞书协议中对**已有话题内的子消息**同时传 `--root <root_id>` 和 `--quote <child_msg_id>` 会触发 502。
 
 **解决**：
-- 始终通过 `scripts/feishu_reply.py --chat-id <cid> --reply-to <msg_id> --text-stdin --execute` 发送，而不是手拼底层参数。
+- 始终通过 `scripts/feishu_reply.py --chat-id <cid> --reply-to <msg_id> --text-stdin --execute`（默认收紧模式下经主人确认后加 `--confirmed`）发送，而不是手拼底层参数。
 - `feishu_reply.py` 已内置防 502 策略：
   - 话题内子消息自动只传 `--root <root_id> --at <uid:name>`；
   - `force_topic_chat_ids` 主群新消息自动建话题；
@@ -49,6 +49,19 @@ python3 scripts/larkx_watch.py ensure-listener
 **处理**：
 - 普通来信场景：直接保持静默并收尾，**不要重试**。
 - 仅当明确属于主人主动点名（`owner_ai_summon`）时，才可显式传入 `--force-after-owner`。
+
+---
+
+## 3.5 `feishu_reply.py` 返回退出码 `3`（`confirmation_required`）
+
+**症状**：执行 `feishu_reply.py --execute` 向同事私聊或群聊发送消息时返回 exit code `3`，JSON 显示 `"aborted": "confirmation_required"`。
+
+**说明**：**这是开源版默认的回复收紧防误发保护，不是报错！** 本项目开箱默认 `permissions.auto_reply_feishu = false`（`reply_flow: "confirm_before_send"`），`feishu_reply.py` 与 `larkx_watch.py send` 均会拦截未确认的外部 `--execute` 发送（发往主人本人私密机器人通道 `owner_bot_dm` 的机器人身份推送不受此限制；若显式传 `--as user` 给 `owner_bot_dm` 则按安全兜底同样受拦截，且 `owner_bot_dm` 若缺少 `owner_open_id` 会报 `OWNER_OPEN_ID_MISSING`）。
+
+**处理方式**（按需三选一）：
+1. **保持默认先审后发（推荐）**：先将回复草稿推给 `owner_bot_dm` 决策卡等待主人确认，取得确认后再带 `--confirmed --execute` 执行发送；
+2. **仅放开指定低风险会话**：将目标 `chat_id` 加入 `~/.config/feishu-ai-avatar/config.json` 的 `permissions.auto_reply_allowlist_chat_ids`；
+3. **显式开启自动回复**：确认已校准好过滤规则与 `AGENTS.md` 后，将 `permissions.auto_reply_feishu` 设为 `true`（或在运行 `setup.py` 时显式选择 `--autonomy-mode balanced`）。
 
 ---
 

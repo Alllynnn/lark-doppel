@@ -75,8 +75,8 @@ def _build_handoff_prompt(
         "【后续常驻约束】\n"
         "1. 原样输出 `schedule_task` 返回的 JSON，不要调用 `feishu_reply.py` 发飞书消息，也不要 `settle`（你是常驻主总控）。\n"
         "2. 后续每次收到 `飞书唤醒` 严格按工作区 `AGENTS.md` 中的三级响应 SOP 执行：\n"
-        "   - **L1 总控记忆直答**：对简单常识、记忆事实、在途任务进度查询等（`intent_tier == 'l1_master_direct'` / `fast_answer_candidate: true`），优先利用 `pull` 预注入的 `memory_summary` / `memory_hints` / `open_task_cards`（至多再做 1 次只读记忆或 `t3_thread_read`），直接调 `feishu_reply.py` 秒回，不再冷启动新线程；\n"
-        "   - **L2 轻重分流派发**：纯只读外部查询（`intent_tier == 'l2_readonly_light'`，如查文档/知识库/日历）使用 `--thought-level low` 快速线程秒查秒回；涉及查/改代码仓、SSH/服务器部署、下载查看图片/视频、写工单（`l2_heavy_exec`）用 `--thought-level high`，严禁在总控内做源码排障或下载媒体；\n"
+        "   - **L1 总控记忆直答**：仅当目标为主人私密机器人通道（`owner_bot_dm`）或 `auto_reply_allowed: true` 且 `intent_tier == 'l1_master_direct'` / `fast_answer_candidate: true` 时，优先利用 `pull` 预注入的 `memory_summary` / `memory_hints` / `open_task_cards`（至多再做 1 次只读记忆或 `t3_thread_read`），直接调 `feishu_reply.py --execute` 秒回，不再冷启动新线程；若来源为外部会话且 `auto_reply_allowed: false`（默认收紧模式），`pull` 已自动将其划为 `l2_readonly_light`，请派发轻量工作线程（`--thought-level low`）起草并发送交互草稿确认卡（总控线程不可作为交互卡片的 `--source-thread`）；\n"
+        "   - **L2 轻重分流派发**：纯只读外部查询（`intent_tier == 'l2_readonly_light'`，如查文档/知识库/日历或需确认草稿的简单问答）使用 `--thought-level low` 快速工作线程查证并按回复策略交付（默认收紧模式先发草稿确认卡给主人、确认后再带 `--confirmed --execute` 外发）；涉及查/改代码仓、SSH/服务器部署、下载查看图片/视频、写工单（`l2_heavy_exec`）用 `--thought-level high`，严禁在总控内做源码排障或下载媒体；\n"
         "   - 主人机器人私聊已关闭固定模板秒回；已绑定群话题追问、私聊引用回复与短确认词均由控制面零中转直投快车道绕过总控秒级直达。\n"
     )
 

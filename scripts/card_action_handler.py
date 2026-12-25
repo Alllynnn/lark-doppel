@@ -281,6 +281,8 @@ def _lookup_dispatch_card_record(message_id: str, cfg: Dict[str, Any]) -> Tuple[
                 continue
             if not isinstance(rec, dict) or str(rec.get("sent_msg_id") or "").strip() != mid:
                 continue
+            if str(rec.get("mode") or "").strip() == "bot_card_patch":
+                continue
             ct = str(rec.get("card_title") or "").strip()
             cb = str(rec.get("card_brief") or "").strip()
             cbody = str(rec.get("card_body") or "").strip()
@@ -299,6 +301,33 @@ def _lookup_dispatch_card_context(message_id: str, cfg: Dict[str, Any]) -> Tuple
     return ct, (cbody or cb)
 
 
+def _classify_card_action(action_code: str, label: str, custom_opinion: str = "") -> str:
+    """Shared action classifier for both post-click card status and worker dispatch prompt."""
+    clean_action = str(action_code or "").strip().lower()
+    clean_label = str(label or "").strip()
+    clean_opinion = str(custom_opinion or "").strip()
+    if clean_opinion or clean_action in ("custom_opinion", "custom_reply", "avatar_decision_custom"):
+        return "custom"
+    if clean_action in ("approve_reply", "confirm_send", "send_reply"):
+        return "approve_reply"
+    if clean_action in ("owner_handle", "skip_reply"):
+        return "owner_handle"
+    if clean_action in ("reject", "cancel", "deny"):
+        return "reject"
+    if clean_action in ("defer", "hold", "postpone"):
+        return "defer"
+    # Explicit approve action codes take precedence over label substrings (e.g. "确认取消订单")
+    if clean_action in ("approve", "confirm", "yes", "ok", "proceed"):
+        return "approve"
+    if any(k in clean_label for k in ("我亲自回", "亲自处理", "不用发", "不发")):
+        return "owner_handle"
+    if any(k in clean_label for k in ("不同意", "不批准", "拒绝", "驳回", "取消")):
+        return "reject"
+    if "暂缓" in clean_label:
+        return "defer"
+    return "approve"
+
+
 def _build_confirmed_card_content(
     *,
     card_title: str,
@@ -315,20 +344,23 @@ def _build_confirmed_card_content(
     clean_summary = str(card_summary or "").strip()
     clean_body = str(card_body or "").strip()
     clean_label = str(label or "确认").strip()
-    clean_action = str(action_code or "").strip().lower()
     clean_prompt = str(prompt_text or "").strip()
     clean_opinion = str(custom_opinion or "").strip()
 
-    is_custom = bool(clean_opinion) or clean_action in ("custom_opinion", "custom_reply", "avatar_decision_custom")
+    action_kind = _classify_card_action(action_code, clean_label, clean_opinion)
+    is_custom = action_kind == "custom"
     if is_custom:
         status_verb = "已提交意见"
         action_tail = "自定义意见已秒级直投原任务处理。"
-    elif clean_action in ("reject", "cancel", "deny") or any(k in clean_label for k in ("拒绝", "驳回", "取消")):
+    elif action_kind == "reject":
         status_verb = "已取消"
         action_tail = "操作已按您的选择取消/拒绝，并已同步原任务。"
-    elif clean_action in ("defer", "hold", "postpone") or "暂缓" in clean_label:
+    elif action_kind == "defer":
         status_verb = "已暂缓"
         action_tail = "已按您的选择暂缓处理，指令已同步原任务。"
+    elif action_kind == "owner_handle":
+        status_verb = "已转主人处理"
+        action_tail = "已通知原任务不要发送外部回复，交由您亲自处理。"
     else:
         status_verb = "已确认"
         action_tail = "指令已秒级直投原任务执行。"
@@ -401,7 +433,13 @@ def handle_card_action_event(
     action_code = str(val.get("action") or kind or choice or event.get("action_name") or "").strip()
     label = str(val.get("label") or choice or action_code or "确认").strip()
     prompt_text = str(val.get("prompt") or choice or label).strip()
-    owner_dm_chat = str(((cfg.get("owner_bot_dm") or {}).get("chat_id")) or "").strip()
+    dm_cfg = cfg.get("owner_bot_dm") if isinstance(cfg.get("owner_bot_dm"), dict) else {}
+    dm_chat_ids = [str(x).strip() for x in (dm_cfg.get("chat_ids") or []) if str(x).strip()]
+    owner_dm_chat = (
+        str(dm_cfg.get("chat_id") or "").strip()
+        or (dm_chat_ids[0] if dm_chat_ids else "")
+        or str(dm_cfg.get("oc_chat_id") or "").strip()
+    )
     chat_id = str(val.get("chat_id") or event.get("chat_id") or ctx.get("open_chat_id") or owner_dm_chat).strip()
     message_id = str(
         event.get("message_id") or event.get("open_message_id") or ctx.get("open_message_id") or ""
@@ -435,18 +473,51 @@ def handle_card_action_event(
 
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     decision_line = [f"- 决策编号：`{decision_id}`"] if decision_id else []
-    if custom_opinion:
+    action_kind = _classify_card_action(action_code, label, custom_opinion)
+    if action_kind == "custom":
         dispatch_msg = "\n".join(
             [
                 "【飞书卡片自定义意见 · 零中转直投】",
                 f"- 操作时间：{now_str}",
-                f"- 会话：`chat_id={chat_id}`，原卡片：`{message_id or 'unknown'}`",
+                f"- 审批卡片会话：`chat_id={chat_id}`，原卡片：`{message_id or 'unknown'}`",
                 *decision_line,
                 f"- 主人提交的其他意见：{custom_opinion}",
                 "",
                 "【执行要求】",
-                "1. 主人已通过飞书决策卡片输入框提交了上述自定义意见/补充要求，请严格按该意见推进处理。",
-                "2. 完成后直接调用 `feishu_reply.py`（带 `--force-after-owner`）汇报，或使用 `--update-message-id` 原地刷新进度卡片（勿回传总控）。",
+                "1. 主人已通过飞书决策卡片输入框提交了上述自定义意见/补充要求，请严格按该意见处理。",
+                "2. 若本卡片是外部回复草稿确认卡：仅当主人明确指示修改后直接发出时，再使用原外部会话的 `chat_id`/`reply_to` 带 `--confirmed --text-stdin --execute` 发出（**对外部同事/群会话不要加 `--force-after-owner`**，保留 `live_chat_guard`）；若存在较大改动或未明确放行，请先修订草稿再次发卡确认，切勿擅自外发。",
+                "3. 处理完成后向主人私密机器人通道调用 `feishu_reply.py`（带 `--force-after-owner`）汇报，或使用 `--update-message-id` 原地刷新进度卡片（勿回传总控）。",
+            ]
+        )
+    elif action_kind == "approve_reply":
+        dispatch_msg = "\n".join(
+            [
+                "【飞书回复草稿已获主人批准 · 零中转直投】",
+                f"- 操作时间：{now_str}",
+                f"- 审批卡片会话：`chat_id={chat_id}`，原卡片：`{message_id or 'unknown'}`",
+                *decision_line,
+                f"- 点击按钮：**{label}**（`action={action_code}`）",
+                f"- 指令内容：{prompt_text}",
+                "",
+                "【执行要求】",
+                "1. 主人已批准发送本线程提交的回复草稿，请使用**原外部会话的 `chat_id` 与 `reply_to`**（切勿发回主人私聊），调用 `feishu_reply.py --chat-id <原会话chat_id> --reply-to <原消息msg_id> --source-thread \"<当前线程ID>\" --confirmed --text-stdin --execute` 发出已确认正文。",
+                "2. **对外部同事或群会话发送时不要加 `--force-after-owner`**（保留 `live_chat_guard`，若主人在审批期间已亲自回复则静默收尾）。",
+                "3. 发出完成后，可向主人私密机器人通道（带 `--force-after-owner`）简短回执或使用 `--update-message-id` 刷新状态（勿回传总控）。",
+            ]
+        )
+    elif action_kind in ("defer", "reject", "owner_handle"):
+        dispatch_msg = "\n".join(
+            [
+                "【飞书卡片决策结果（暂缓/取消/主人亲自处理）· 零中转直投】",
+                f"- 操作时间：{now_str}",
+                f"- 审批卡片会话：`chat_id={chat_id}`，原卡片：`{message_id or 'unknown'}`",
+                *decision_line,
+                f"- 点击按钮：**{label}**（`action={action_code}`）",
+                f"- 指令内容：{prompt_text}",
+                "",
+                "【执行要求】",
+                f"1. 主人已选择「{label}」，**请不要向原外部同事或群会话发送回复，也不要执行被暂缓/拒绝的操作**。",
+                "2. 如需给主人简短确认收到，仅向主人私密机器人通道调用 `feishu_reply.py`（带 `--force-after-owner`）回复即可（勿回传总控）。",
             ]
         )
     else:
@@ -460,8 +531,8 @@ def handle_card_action_event(
                 f"- 指令内容：{prompt_text}",
                 "",
                 "【执行要求】",
-                "1. 主人已通过飞书交互卡片一键拍板，请立刻按该选项推进执行。",
-                "2. 完成后直接调用 `feishu_reply.py`（带 `--force-after-owner`）汇报，或使用 `--update-message-id` 原地刷新进度卡片（勿回传总控）。",
+                "1. 主人已通过飞书交互卡片一键拍板，请立刻按该选项推进执行；若该选项包含对外发送已确认的飞书回复，请使用原外部会话的 `chat_id`/`reply_to` 并带 `--confirmed --text-stdin --execute`（外部会话不加 `--force-after-owner`）。",
+                "2. 完成后向主人私密机器人通道调用 `feishu_reply.py`（带 `--force-after-owner`）汇报，或使用 `--update-message-id` 原地刷新进度卡片（勿回传总控）。",
             ]
         )
 

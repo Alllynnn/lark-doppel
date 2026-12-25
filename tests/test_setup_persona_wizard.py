@@ -63,6 +63,8 @@ class TestSetupPersonaWizard(unittest.TestCase):
             self.assertEqual(cfg["persona"]["colleague_address_style"], "last_two_chars")
             self.assertEqual(cfg["persona"]["owner_address_style"], "boss")
             self.assertEqual(cfg["persona"]["quiet_hours"], "22:30-08:30")
+            self.assertTrue(cfg["permissions"]["auto_reply_feishu"])
+            self.assertEqual(cfg["permissions"]["reply_flow"], "direct_reply_via_feishu_reply_wrapper")
             self.assertFalse(cfg["permissions"]["reply_threading_policy"]["default_group_reply_in_thread"])
             self.assertFalse(cfg["interactive_cards"]["auto_decision_actions_enabled"])
 
@@ -75,7 +77,7 @@ class TestSetupPersonaWizard(unittest.TestCase):
             self.assertIn("TestOwner", md)
             self.assertIn("TestBot", md)
 
-    def test_balanced_default_keeps_auto_decision_actions_enabled(self) -> None:
+    def test_strict_default_tightens_external_replies_and_keeps_auto_decision_actions_enabled(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             state_dir = Path(td) / "state"
             proc = subprocess.run(
@@ -94,7 +96,40 @@ class TestSetupPersonaWizard(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 0, msg=proc.stderr + proc.stdout)
             cfg = json.loads((state_dir / "config.json").read_text(encoding="utf-8"))
+            self.assertEqual(cfg["persona"]["autonomy_mode"], "strict")
+            self.assertFalse(cfg["permissions"]["auto_reply_feishu"])
+            self.assertEqual(cfg["permissions"]["reply_flow"], "confirm_before_send")
+            self.assertTrue(cfg["interactive_cards"]["auto_decision_actions_enabled"])
+            agents_path = state_dir / "AGENTS.md"
+            self.assertTrue(agents_path.is_file())
+            md = agents_path.read_text(encoding="utf-8")
+            self.assertIn("`strict`", md)
+            self.assertIn("auto_reply_feishu=false", md)
+
+    def test_explicit_balanced_mode_enables_auto_reply_and_keeps_decision_actions(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            state_dir = Path(td) / "state"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPTS_DIR / "setup.py"),
+                    "--non-interactive",
+                    "--state-dir",
+                    str(state_dir),
+                    "--owner-name",
+                    "Alice",
+                    "--autonomy-mode",
+                    "balanced",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr + proc.stdout)
+            cfg = json.loads((state_dir / "config.json").read_text(encoding="utf-8"))
             self.assertEqual(cfg["persona"]["autonomy_mode"], "balanced")
+            self.assertTrue(cfg["permissions"]["auto_reply_feishu"])
+            self.assertEqual(cfg["permissions"]["reply_flow"], "direct_reply_via_feishu_reply_wrapper")
             self.assertTrue(cfg["interactive_cards"]["auto_decision_actions_enabled"])
             self.assertTrue((state_dir / "AGENTS.md").is_file())
 

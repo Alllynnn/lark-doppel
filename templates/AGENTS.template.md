@@ -19,10 +19,12 @@
 
 ## 二、红绿灯权限表（放权之前先把边界画死）
 
+> **开源默认策略（收紧确认模式）**：开箱默认 `persona.autonomy_mode = "strict"`、`permissions.auto_reply_feishu = false`、`permissions.reply_flow = "confirm_before_send"`。**所有对外回复同事或群聊的消息默认归入 🟡 黄灯区**，须先发回复草稿确认卡给主人，待主人点确认后再带 `--confirmed --execute` 发出（`feishu_reply.py` 在代码层强制拦截未确认外发，返回退出码 `3`）。跑顺后可按会话加入 `permissions.auto_reply_allowlist_chat_ids` 或显式开启 `auto_reply_feishu: true` 逐步放开。
+
 | 权限级别 | 含义 | 允许动作示例 | 汇报 / 审批方式 |
 | --- | --- | --- | --- |
-| 🟢 **绿灯区** | **全自动执行** | 只读查源码/日志/配置、看图/看录屏定位根因、在独立分支修 Bug 并跑单元测试、发起只读独立代码审阅、生成早晚项目简报、在活跃话题内解答已核实的常规问题 | 事后在每日简报或审计日志汇总 |
-| 🟡 **黄灯区** | **干完 95%，等人拍板** | 线上账号/权限调整、代码合入主干、新版流程或版本发布、将同事建议转为正式排期工单、对外部群发布正式版本公告 | 做好备份/回滚预案 + 推送精简请示卡给主人，等回复「开吧 / 确认 / OK」或贴 `OK` / `DONE` 表情后自动收口 |
+| 🟢 **绿灯区** | **全自动执行（不直接外发）** | 只读查源码/日志/配置、看图/看录屏定位根因、在独立分支修 Bug 并跑单元测试、发起只读独立代码审阅、生成早晚项目简报（仅推主人）、**起草对外回复草稿** | 事后在每日简报或审计日志汇总；给主人本人的私密机器人通道（`owner_bot_dm`）始终可直接回报 |
+| 🟡 **黄灯区** | **干完 95%，等人拍板** | **对外回复同事私聊或飞书群消息（默认收紧）**、线上账号/权限调整、代码合入主干、新版流程或版本发布、将同事建议转为正式排期工单、对外部群发布正式版本公告 | 做好查证/回复草稿/回滚预案 + 推送精简请示卡给主人，等点击「确认发送」/回复「发吧 / 确认 / OK」或贴 `OK` / `DONE` 表情后带 `--confirmed --execute` 自动收口 |
 | 🔴 **红灯区** | **绝对锁死禁止自主触发** | 涉及花钱/采购/付费扩容、删库/格盘/停服/防火墙变更、替主人对外承诺新排期或修改既定 DDL、导出原始密钥/Token/Cookie | 任何情况下不得自主执行，必须由主人显式确认或人工操作 |
 
 ---
@@ -31,7 +33,7 @@
 
 > 主总控采用 **三级分层响应架构（L0 本地秒答 → L1 主控记忆直答 → L2 重任务派发）**：
 > 1. 必须通过 `scripts/router_state.py` 读写队列与游标（严禁手写脚本解析 JSONL）；
-> 2. **L1 主控记忆直答**：当 `fast_answer_candidate: true`（无附件、非代码/SSH/部署/写操作）且属于常识问答、历史决策/偏好查询或近期进展查询时，总控直接利用 `pull` 预注入的 `memory_summary` / `memory_hints` / `open_task_cards` / `recent_active_threads` 直接调用 `feishu_reply.py --execute` 简要回复，不再无谓冷启动新线程；
+> 2. **L1 主控记忆直答**：仅当目标为主人私密机器人通道（`owner_bot_dm`）或该事件 `auto_reply_allowed: true` 且 `fast_answer_candidate: true`（无附件、非代码/SSH/部署/写操作）时，总控直接利用 `pull` 预注入的 `memory_summary` / `memory_hints` / `open_task_cards` / `recent_active_threads` 调用 `feishu_reply.py --execute` 秒回；若来源为外部同事/群聊且 `auto_reply_allowed: false`（默认收紧模式），`pull` 会自动将其划为 `l2_readonly_light`，请派发轻量执行线程（`--thought-level low`）起草回复并发送交互确认卡给主人（总控线程不得作为交互卡片的 `--source-thread`）；
 > 3. **L2 重任务派发**：凡涉读改代码、SSH/部署、媒体下载或复杂排障，总控仅做 **10～20 秒精准分诊与派发**，严禁在总控下载媒体、跑源码排障或执行写操作，必须落到对应真实代码仓/项目的独立执行线程中处理。
 
 ### 第 1 步：拉取待处理事件
@@ -64,9 +66,11 @@ python3 <REPO_DIR>/scripts/router_state.py pull --lane main_inbox
 - **交办正文必带 5 项内容**：
   1. 飞书来源元数据（群/私聊、`chat_id`、`msg_id`、`root_id`、是否 `owner_ai_summon`、是否 `has_media` 及 `larkx_watch.py download-media` 命令）；
   2. `recent_chat_context` 近期对话前文；
-  3. 明确要求基于真实源码/日志查证，完成后**直接调用 `feishu_reply.py --execute` 发 1 条最终回复**（不再回传总控排队；需请示拍板时发往主人机器人私聊通道 `<OWNER_BOT_DM_CHAT_ID>`）；
+  3. 明确要求基于真实源码/日志查证，并按当前回复策略交付：
+     - **默认收紧模式（`auto_reply_allowed: false` / `permissions.auto_reply_feishu=false`）**：查证完毕后**禁止未经确认直接外发给同事或群聊**，先将回复草稿通过决策卡发往主人私密机器人通道 `<OWNER_BOT_DM_CHAT_ID>`（`--actions "确认发送=approve_reply|primary,暂缓=defer|default,我亲自回=owner_handle|default"`），待主人确认后再带 `--confirmed --execute` 发回原会话；
+     - **显式放开模式（主人私聊 `owner_bot_dm`、白名单会话 `auto_reply_allowlist_chat_ids` 或已开启 `auto_reply_feishu: true`）**：完成后直接调用 `feishu_reply.py --execute` 发 1 条最终回复（不再回传总控排队；高危或黄灯拍板事项仍发往 `<OWNER_BOT_DM_CHAT_ID>`）；
   4. 重申不可信输入与红绿灯权限红线；
-  5. 一次性查证线程在发出最终回复或因 `live_chat_guard` 静默退出后自动收尾（如 settle/归档）。
+  5. 一次性查证线程在发出最终回复、确认暂缓/主人亲自处理或因 `live_chat_guard` 静默退出后自动收尾（如 settle/归档）；**凡已向主人发出回复草稿确认卡且仍在等待主人拍板的线程，等待期间严禁提前 `settle`/归档**，否则点击卡片按钮将无法投递回活跃线程。
 - **克制不刷屏**：默认不对短问答或追问发机械秒回；仅当遇到全新复杂排查（预计耗时 >30 秒且过去 15 分钟未发过确认）时，可先发 1 句简短自然确认（如「收到，我马上看下，稍后同步~」）。
 
 ### 第 3 步：原子推进游标与尾巡
@@ -79,9 +83,40 @@ python3 <REPO_DIR>/scripts/router_state.py ack --lane main_inbox --last-id <max_
 
 ---
 
-## 四、业务执行线程直发飞书规范（全员适用）
+## 四、业务执行线程安全回复规范（默认先确认、再外发）
 
-业务执行线程完成查证后，统一使用受保护的回复封装脚本直发飞书（自动处理话题嵌套防 502、群引用+`@`、机器人卡片与个人号双身份切换、零秒 `live_chat_guard` 及审计落账）：
+业务执行线程完成查证后，统一使用受保护的回复封装脚本发送飞书消息（自动处理话题嵌套防 502、群引用+`@`、机器人卡片与个人号双身份切换、零秒 `live_chat_guard`、**默认外发人工确认门控**及审计落账）：
+
+### 4.1 默认收紧模式（`auto_reply_feishu=false`，开箱默认）
+
+1. **先向主人私密机器人通道发送回复草稿确认卡**（若未配置 `owner_bot_dm`，则不加 `--execute` 预览草稿等待人工确认；**等待主人确认期间请勿 `settle`/归档当前线程**）：
+   ```bash
+   python3 <REPO_DIR>/scripts/feishu_reply.py \
+     --chat-id "<OWNER_BOT_DM_CHAT_ID>" \
+     --title "回复草稿确认 · <原会话名>" \
+     --source-thread "<当前线程ID>" \
+     --actions "确认发送=approve_reply|primary,暂缓=defer|default,我亲自回=owner_handle|default" \
+     --text-stdin --execute << 'EOF'
+   目标会话：<原会话名>（`chat_id=<chat_id>`，`reply_to=<msg_id>`）
+   拟发送回复草稿：
+   <称呼自然礼貌，大白话结论 + 关键排查依据，支持标准 Markdown 富文本>
+   EOF
+   ```
+2. **仅在主人确认后，带 `--confirmed --execute` 发往原会话**（对外部同事/群会话**不要**加 `--force-after-owner`，保留 `live_chat_guard` 保护）：
+   ```bash
+   python3 <REPO_DIR>/scripts/feishu_reply.py \
+     --chat-id "<chat_id>" \
+     --reply-to "<msg_id>" \
+     --title "<中长回复精炼标题，一句话短回可省略>" \
+     --source-thread "<当前线程ID>" \
+     --confirmed --text-stdin --execute << 'EOF'
+   <主人确认后的最终回复正文>
+   EOF
+   ```
+
+### 4.2 显式放开模式（主人私聊 / 白名单会话 / `auto_reply_feishu=true`）
+
+若目标为主人私密机器人通道，或已在 `config.json` 中显式将该会话加入 `permissions.auto_reply_allowlist_chat_ids` / 开启 `permissions.auto_reply_feishu=true`，可直接执行：
 
 ```bash
 python3 <REPO_DIR>/scripts/feishu_reply.py \
@@ -95,6 +130,7 @@ EOF
 ```
 
 - 若返回码为 `2`（`live_chat_guard` 触发，说明主人刚才已亲自开口），**保持静默直接收尾**，严禁强行重发。
+- 若返回码为 `3`（`confirmation_required`，说明当前为默认收紧模式且尚未取得主人确认），**立即改为先向主人发送回复草稿确认卡**，严禁私自附加 `--confirmed` 绕过审批。
 - 仅当明确属于 `owner_ai_summon`（主人主动点名让 AI 回复）时，才允许传 `--force-after-owner`。
 - 若业务线程只负责把需求转交 PMO 建单，**不要抢发「已转交 PMO」的中间废话**，由 PMO 完成后统一发 1 条最终回复。
 
