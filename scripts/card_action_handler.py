@@ -30,6 +30,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 import avatar_paths  # noqa: E402
+import bot_p2p_watcher  # noqa: E402
 import feishu_reply  # noqa: E402
 import identity_policy  # noqa: E402
 import platform_compat  # noqa: E402
@@ -692,6 +693,144 @@ def _invoke_update_card_fn(
     return upd_fn(token, message_id, updated_body, updated_title)
 
 
+def _handle_bot_p2p_approval_action(
+    *,
+    event_id: str,
+    val: Dict[str, Any],
+    cfg: Dict[str, Any],
+    op_oid: str,
+    token: str,
+    message_id: str,
+    update_card_fn: Optional[Callable[..., Tuple[bool, str]]] = None,
+) -> Dict[str, Any]:
+    """Handle the owner's approval/rejection button click for a new colleague's bot P2P DM."""
+    decision = str(val.get("action") or "").strip().lower()
+    approval_id = str(val.get("approval_id") or "").strip()
+    sender_open_id = str(val.get("sender_open_id") or "").strip()
+    sender_name_hint = str(val.get("sender_name") or "").strip()
+
+    res = bot_p2p_watcher.resolve_pending_approval(
+        decision=decision,
+        sender_open_id=sender_open_id,
+        approval_id=approval_id,
+        sender_name=sender_name_hint,
+        operator_open_id=op_oid,
+        gate_cfg=cfg,
+    )
+    if not res.get("ok"):
+        return {
+            "ok": False,
+            "action": "rejected",
+            "reason": str(res.get("reason") or "bot_p2p_approval_failed"),
+            "event_id": event_id,
+            "approval_id": approval_id,
+            "sender_open_id": sender_open_id,
+        }
+
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    bot_name = bot_p2p_watcher._get_bot_display_name(cfg)
+    eff_name = str(res.get("sender_name") or sender_name_hint or sender_open_id or "同事").strip()
+    eff_aid = str(res.get("approval_id") or approval_id).strip()
+    replayed_count = int(res.get("replayed_count") or 0)
+    discarded_count = int(res.get("discarded_count") or 0)
+    already_resolved = bool(res.get("already_resolved"))
+    previews = res.get("messages_preview") if isinstance(res.get("messages_preview"), list) else []
+
+    preview_md = (
+        bot_p2p_watcher._format_pending_messages_markdown(previews, max_items=5)
+        if previews
+        else ""
+    )
+
+    if already_resolved:
+        prev_dec = str(res.get("previous_decision") or "").strip()
+        prev_at = str(res.get("previous_resolved_at") or "").strip()
+        updated_title = f"已处理 · {eff_name}"
+        if prev_dec:
+            dec_label = {
+                "approve_permanent": "同意并永久放行（已加入白名单）",
+                "approve_once": "仅放行本次",
+                "reject": "拒绝（静默拦截）",
+            }.get(prev_dec, prev_dec)
+            body_lines = [
+                f"**审批记录**：该申请（`{eff_aid}`）此前已于 `{prev_at or now_str}` 处理为 **「{dec_label}」**，本次重复点击已忽略。",
+                f"- **发信同事**：**{eff_name}**（`{sender_open_id}`）",
+            ]
+        elif res.get("allowlisted"):
+            body_lines = [
+                f"**审批记录**：主人已于 `{now_str}` 将 **{eff_name}**（`{sender_open_id}`）加入机器人「{bot_name}」私聊白名单（原暂存消息此前已清空，无待重投消息）。",
+            ]
+        else:
+            body_lines = [
+                f"**审批记录**：该申请（`{eff_aid or 'unknown'}`）已无待处理暂存记录，状态已同步更新。",
+                f"- **发信同事**：**{eff_name}**（`{sender_open_id}`）",
+            ]
+    elif decision == bot_p2p_watcher.APPROVAL_DECISION_ALLOW_PERMANENT:
+        updated_title = f"已同意并永久放行 · {eff_name}"
+        body_lines = [
+            f"**审批记录**：主人已于 `{now_str}` 点击 **「✅ 同意并永久放行（加入白名单）」**。",
+            f"- **已加入白名单**：**{eff_name}**（`{sender_open_id}`），后续私聊机器人「{bot_name}」将直接自动放行。",
+            f"- **消息重投**：已将暂存的 **{replayed_count} 条** 消息重新投递进 `main_inbox` 唤醒总控处理。",
+        ]
+    elif decision == bot_p2p_watcher.APPROVAL_DECISION_ALLOW_ONCE:
+        updated_title = f"已放行本次 · {eff_name}"
+        body_lines = [
+            f"**审批记录**：主人已于 `{now_str}` 点击 **「⚡ 仅放行本次」**。",
+            f"- **白名单状态**：未将 **{eff_name}**（`{sender_open_id}`）加入白名单，下次该同事私聊机器人「{bot_name}」仍会弹出审批卡片。",
+            f"- **消息重投**：已将暂存的 **{replayed_count} 条** 消息重新投递进 `main_inbox` 唤醒总控处理。",
+        ]
+    else:
+        updated_title = f"已取消 · 拒绝 {eff_name} 私聊"
+        body_lines = [
+            f"**审批记录**：主人已于 `{now_str}` 点击 **「❌ 拒绝（静默拦截）」**。",
+            f"- **处理结果**：已静默丢弃暂存的 **{discarded_count} 条** 消息，未向 **{eff_name}**（`{sender_open_id}`）发送任何回复，且未加入白名单。",
+        ]
+
+    if preview_md:
+        body_lines.extend(["", "---", "**原消息内容预览**：", preview_md])
+    updated_body = "\n".join(body_lines)
+
+    eff_msg_id = message_id or str(res.get("card_message_id") or "").strip()
+    upd_fn = update_card_fn or _default_update_card
+    upd_ok, upd_note = _invoke_update_card_fn(
+        upd_fn,
+        token,
+        eff_msg_id,
+        updated_body,
+        updated_title,
+    )
+
+    if eff_msg_id:
+        router_state.record_span_events(
+            "bot_p2p_approval_resolved",
+            "card_action",
+            [eff_msg_id],
+            extra={
+                "approval_id": eff_aid,
+                "decision": decision,
+                "sender_open_id": sender_open_id,
+                "replayed_count": replayed_count,
+                "already_resolved": already_resolved,
+            },
+        )
+
+    return {
+        "ok": True,
+        "action": "bot_p2p_approval_resolved",
+        "event_id": event_id,
+        "decision": decision,
+        "approval_id": eff_aid,
+        "sender_open_id": sender_open_id,
+        "sender_name": eff_name,
+        "allowlisted": bool(res.get("allowlisted")),
+        "replayed_count": replayed_count,
+        "discarded_count": discarded_count,
+        "already_resolved": already_resolved,
+        "card_updated": upd_ok,
+        "card_update_via": upd_note,
+    }
+
+
 def handle_card_action_event(
     event: Dict[str, Any],
     cfg: Dict[str, Any],
@@ -815,6 +954,17 @@ def handle_card_action_event(
         event.get("message_id") or event.get("open_message_id") or ctx.get("open_message_id") or ""
     ).strip()
     token = str(event.get("token") or "").strip()
+
+    if kind == "bot_p2p_approval":
+        return _handle_bot_p2p_approval_action(
+            event_id=event_id,
+            val=val,
+            cfg=cfg,
+            op_oid=op_oid,
+            token=token,
+            message_id=message_id,
+            update_card_fn=update_card_fn,
+        )
 
     excluded = router_state._excluded_master_threads(cfg)
     if router_state._is_non_worker_source_thread(target_tid, excluded):

@@ -182,7 +182,7 @@ flowchart TB
 <summary><strong>4. 🤖 双引擎双身份 + 同事私聊 Bot 严格权限隔离</strong></summary>
 
 - **`LarkAgentX`（只收不回）+ 官方 `lark-cli` 互补**：`LarkAgentX` 接管个人号全私聊/全群/跨租户 WebSocket 与媒体下载；`lark-cli` 提供带真实未读红点的机器人私聊、P2P 话题自动 `--reply-in-thread` 跟进、Schema 2.0 交互卡片与 Digest 分组卡片（失败自动降级 Markdown）。
-- **同事私聊机器人隔离通道（`bot_p2p_watcher.py`）**：允许团队成员直接私聊机器人提问，同时在代码层严格剥离主人特权、自动剔除交互审批按钮、禁止越权访问主人私聊或代审批。
+- **同事私聊机器人隔离通道与新同事审批门控（`bot_p2p_watcher.py`）**：允许团队成员直接私聊机器人提问，同时在代码层严格剥离主人特权、自动剔除交互审批按钮、禁止越权访问主人私聊或代审批；默认开启 `require_approval_for_new_users`，未在白名单的新同事首次私聊会自动拦截暂存并向主人推送单张合并防刷屏 Schema 2.0 审批卡（一键「同意并永久加白 / 仅放行本次 / 静默拒绝」+ 跨进程原子重投 + CLI 白名单管理）。
 </details>
 
 <details>
@@ -348,7 +348,7 @@ lark-doppel/
 │   └── register-windows-task.ps1              # Windows 无黑窗任务计划程序托管脚本
 ├── scripts/
 │   ├── feishu_inbox_daemon.py                 # 常驻多通道守护（3-Cursor / 零中转直投 / 轮换监控 / 断点补齐）
-│   ├── bot_p2p_watcher.py                     # 同事私聊机器人隔离事件流（im.message.receive_v1 --as bot）
+│   ├── bot_p2p_watcher.py                     # 同事私聊机器人隔离事件流与新同事白名单审批门控（im.message.receive_v1 --as bot）
 │   ├── router_state.py                        # 路由状态机 CLI（pull / bind / launch / radar / dispatch-bound / ack）
 │   ├── feishu_reply.py                        # 受保护回复引擎（默认先确认后发 / 话题防 502 / 富文本 / Schema 2.0 卡片 / 发前校验线程 / live_chat_guard）
 │   ├── card_action_handler.py                 # 交互卡片按钮与自定义意见回调（Fail-Closed 鉴权 + 零中转直投 + 原文完整保留刷新）

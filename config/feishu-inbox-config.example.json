@@ -345,7 +345,11 @@
     "max_event_age_secs": 600,
     "fetch_recent_context": true,
     "recent_context_limit": 6,
-    "note": "Optional colleague P2P bot DM listener via `lark-cli event consume im.message.receive_v1 --as bot` with strict non-owner privilege isolation (excludes owner_bot_dm & strips approval cards)."
+    "require_approval_for_new_users": true,
+    "approval_card_max_preview_msgs": 5,
+    "approval_max_pending_msgs": 20,
+    "initial_allowlist": {},
+    "note": "Optional colleague P2P bot DM listener via `lark-cli event consume im.message.receive_v1 --as bot` with strict non-owner privilege isolation (excludes owner_bot_dm, strips approval cards, and intercepts unapproved new colleagues behind an owner Schema 2.0 approval card gate with permanent allowlist / one-time allow / silent reject)."
   },
   "bot_identity": {
     "bot_name": "AvatarBot",

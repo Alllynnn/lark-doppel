@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import ast
 import json
 import subprocess
 import sys
@@ -18,6 +19,7 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import bot_p2p_watcher  # noqa: E402
+import card_action_handler  # noqa: E402
 import fast_l0_responder  # noqa: E402
 import feishu_inbox_daemon  # noqa: E402
 import master_rotation  # noqa: E402
@@ -217,9 +219,14 @@ class TestBotP2PFilteringAndSecurity(unittest.TestCase):
 
 class TestBotP2PWatcherPersistenceAndRouterState(unittest.TestCase):
     def test_watcher_dedup_persists_across_restarts(self) -> None:
-        cfg = _sample_cfg()
         with tempfile.TemporaryDirectory() as td:
-            state_file = Path(td) / "bot-p2p-state.json"
+            td_path = Path(td)
+            cfg = _sample_cfg()
+            cfg["bot_p2p_dm"]["initial_allowlist"] = {"ou_colleague_alice_001": "Alice"}
+            cfg["bot_p2p_dm"]["allowlist_file"] = str(td_path / "bot-p2p-allowlist.json")
+            cfg["bot_p2p_dm"]["pending_file"] = str(td_path / "bot-p2p-pending.json")
+            cfg["bot_p2p_dm"]["replay_queue_file"] = str(td_path / "bot-p2p-replay-queue.jsonl")
+            state_file = td_path / "bot-p2p-state.json"
             w1 = bot_p2p_watcher.BotP2PWatcher(
                 cfg_loader=lambda: cfg,
                 log_fn=lambda _m: None,
@@ -562,6 +569,461 @@ class TestAutoRotationHardThresholdAndDeepAudit(unittest.TestCase):
                 self.assertEqual(da["channel_and_security_audit"]["bot_p2p_isolation"]["colleague_bot_p2p_dispatches"], 1)
                 self.assertEqual(da["channel_and_security_audit"]["bot_p2p_isolation"]["action_card_leaks_to_colleagues"], 0)
                 self.assertEqual(da["lanes_and_services_health"]["auto_rotation_hard_threshold"], 120)
+
+
+class TestBotP2PNewUserApprovalGate(unittest.TestCase):
+    def _cfg_with_dir(self, td_path: Path, *, initial_allowlist: dict | None = None) -> dict:
+        cfg = _sample_cfg()
+        cfg["bot_p2p_dm"]["require_approval_for_new_users"] = True
+        cfg["bot_p2p_dm"]["allowlist_file"] = str(td_path / "bot-p2p-allowlist.json")
+        cfg["bot_p2p_dm"]["pending_file"] = str(td_path / "bot-p2p-pending.json")
+        cfg["bot_p2p_dm"]["replay_queue_file"] = str(td_path / "bot-p2p-replay-queue.jsonl")
+        if initial_allowlist is not None:
+            cfg["bot_p2p_dm"]["initial_allowlist"] = dict(initial_allowlist)
+        return cfg
+
+    def _extract_button_values(self, card_json: str) -> dict:
+        card = json.loads(card_json)
+        self.assertEqual(card["schema"], "2.0")
+        out = {}
+        for el in card["body"]["elements"]:
+            if isinstance(el, dict) and el.get("tag") == "button":
+                val = el["behaviors"][0]["value"]
+                out[val["action"]] = val
+        return out
+
+    def test_cross_platform_no_direct_fcntl_import(self) -> None:
+        src = (SCRIPTS_DIR / "bot_p2p_watcher.py").read_text(encoding="utf-8")
+        tree = ast.parse(src)
+        imported = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    imported.add(alias.name.split(".")[0])
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                imported.add(node.module.split(".")[0])
+        self.assertNotIn("fcntl", imported)
+
+    def test_initial_seed_allowlist_passes_seeded_colleagues_directly(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            seeds = {
+                "ou_test_seeded_alice": "Alice",
+                "ou_test_seeded_bob": "Bob",
+            }
+            cfg = self._cfg_with_dir(td_path, initial_allowlist=seeds)
+            sent_cards = []
+            watcher = bot_p2p_watcher.BotP2PWatcher(
+                cfg_loader=lambda: cfg,
+                log_fn=lambda _m: None,
+                state_file=td_path / "bot-p2p-state.json",
+                user_lookup_fn=lambda oid: seeds.get(oid, oid),
+                context_fetch_fn=lambda *a, **kw: [],
+                send_approval_card_fn=lambda oid, cj: (sent_cards.append((oid, cj)), (True, "om_test_card_1", "ok"))[1],
+            )
+            al_doc = bot_p2p_watcher.load_allowlist(td_path / "bot-p2p-allowlist.json")
+            self.assertIn("ou_test_seeded_alice", al_doc["approved"])
+            self.assertIn("ou_test_seeded_bob", al_doc["approved"])
+
+            ev_a, r_a = watcher.process_raw_event(
+                _make_raw_p2p_event(
+                    sender_id="ou_test_seeded_alice",
+                    message_id="om_test_alice_1",
+                    content="AvatarBot帮我看个需求",
+                )
+            )
+            self.assertIsNotNone(ev_a)
+            self.assertEqual(r_a, "ok")
+            self.assertEqual(ev_a["sender_name"], "Alice")
+
+            ev_b, r_b = watcher.process_raw_event(
+                _make_raw_p2p_event(
+                    sender_id="ou_test_seeded_bob",
+                    message_id="om_test_bob_1",
+                    content="AvatarBot查下状态",
+                )
+            )
+            self.assertIsNotNone(ev_b)
+            self.assertEqual(r_b, "ok")
+            self.assertEqual(ev_b["sender_name"], "Bob")
+            self.assertEqual(len(sent_cards), 0)
+
+    def test_new_user_intercepted_sends_single_card_and_merges_followups(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            cfg = self._cfg_with_dir(td_path)
+            sent_cards = []
+            patched_cards = []
+            watcher = bot_p2p_watcher.BotP2PWatcher(
+                cfg_loader=lambda: cfg,
+                log_fn=lambda _m: None,
+                state_file=td_path / "bot-p2p-state.json",
+                user_lookup_fn=lambda _oid: "Charlie",
+                context_fetch_fn=lambda *a, **kw: [],
+                send_approval_card_fn=lambda oid, cj: (
+                    sent_cards.append((oid, cj)),
+                    (True, "om_test_approval_card_1", "ok"),
+                )[1],
+                patch_approval_card_fn=lambda mid, cj: (
+                    patched_cards.append((mid, cj)),
+                    (True, "messages_patch"),
+                )[1],
+            )
+
+            ev1, r1 = watcher.process_raw_event(
+                _make_raw_p2p_event(
+                    sender_id="ou_test_new_charlie",
+                    chat_id="oc_test_new_charlie",
+                    message_id="om_test_charlie_1",
+                    content="AvatarBot你好，请问测试环境地址是多少？",
+                )
+            )
+            self.assertIsNone(ev1)
+            self.assertEqual(r1, "pending_owner_approval")
+            self.assertEqual(watcher.drain_events(), [])
+            self.assertEqual(len(sent_cards), 1)
+            self.assertEqual(sent_cards[0][0], "ou_owner_example_001")
+            btns = self._extract_button_values(sent_cards[0][1])
+            self.assertEqual(set(btns.keys()), {"approve_permanent", "approve_once", "reject"})
+            self.assertEqual(btns["approve_permanent"]["kind"], "bot_p2p_approval")
+            self.assertEqual(btns["approve_permanent"]["sender_open_id"], "ou_test_new_charlie")
+            self.assertIn("Charlie", sent_cards[0][1])
+            self.assertIn("测试环境地址", sent_cards[0][1])
+
+            ev2, r2 = watcher.process_raw_event(
+                _make_raw_p2p_event(
+                    sender_id="ou_test_new_charlie",
+                    chat_id="oc_test_new_charlie",
+                    message_id="om_test_charlie_2",
+                    content="还有账号密码能给一下吗",
+                )
+            )
+            self.assertIsNone(ev2)
+            self.assertEqual(r2, "pending_owner_approval_merged")
+            self.assertEqual(len(sent_cards), 1)
+            self.assertEqual(len(patched_cards), 1)
+            self.assertEqual(patched_cards[0][0], "om_test_approval_card_1")
+            self.assertIn("共暂存 **2 条**", patched_cards[0][1])
+            self.assertIn("账号密码", patched_cards[0][1])
+
+            pending_doc = bot_p2p_watcher.load_pending_state(td_path / "bot-p2p-pending.json")
+            self.assertEqual(len(pending_doc["pending"]["ou_test_new_charlie"]["messages"]), 2)
+
+    def test_card_action_approve_permanent_updates_allowlist_and_replays_even_stale(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            cfg = self._cfg_with_dir(td_path)
+            sent_cards = []
+            watcher = bot_p2p_watcher.BotP2PWatcher(
+                cfg_loader=lambda: cfg,
+                log_fn=lambda _m: None,
+                state_file=td_path / "bot-p2p-state.json",
+                user_lookup_fn=lambda _oid: "David",
+                context_fetch_fn=lambda *a, **kw: [],
+                send_approval_card_fn=lambda oid, cj: (sent_cards.append((oid, cj)), (True, "om_test_card_d", "ok"))[1],
+                patch_approval_card_fn=lambda mid, cj: (True, "messages_patch"),
+            )
+
+            now_ts = time.time()
+            watcher.process_raw_event(
+                _make_raw_p2p_event(
+                    sender_id="ou_test_new_david",
+                    chat_id="oc_test_new_david",
+                    message_id="om_test_d_1",
+                    content="第一条消息",
+                    create_time=str(int((now_ts - 20) * 1000)),
+                ),
+                now_ts=now_ts,
+            )
+            watcher.process_raw_event(
+                _make_raw_p2p_event(
+                    sender_id="ou_test_new_david",
+                    chat_id="oc_test_new_david",
+                    message_id="om_test_d_2",
+                    content="第二条消息",
+                    create_time=str(int((now_ts - 10) * 1000)),
+                ),
+                now_ts=now_ts,
+            )
+            btns = self._extract_button_values(sent_cards[0][1])
+
+            updated_cards = []
+            cb_event = {
+                "event_id": "ev_cb_perm_1",
+                "operator_open_id": "ou_owner_example_001",
+                "token": "tok_perm_1",
+                "message_id": "om_test_card_d",
+                "action": {"value": btns["approve_permanent"]},
+            }
+            res = card_action_handler.handle_card_action_event(
+                cb_event,
+                cfg,
+                update_card_fn=lambda tok, mid, body, title, **kw: (
+                    updated_cards.append((tok, mid, body, title)),
+                    (True, "card_update_token"),
+                )[1],
+            )
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["action"], "bot_p2p_approval_resolved")
+            self.assertEqual(res["decision"], "approve_permanent")
+            self.assertTrue(res["allowlisted"])
+            self.assertEqual(res["replayed_count"], 2)
+            self.assertEqual(len(updated_cards), 1)
+            self.assertIn("已同意并永久放行", updated_cards[0][3])
+            self.assertIn("2 条", updated_cards[0][2])
+
+            al_doc = bot_p2p_watcher.load_allowlist(td_path / "bot-p2p-allowlist.json")
+            self.assertIn("ou_test_new_david", al_doc["approved"])
+            self.assertEqual(al_doc["approved"]["ou_test_new_david"]["name"], "David")
+            pend_doc = bot_p2p_watcher.load_pending_state(td_path / "bot-p2p-pending.json")
+            self.assertNotIn("ou_test_new_david", pend_doc["pending"])
+
+            drained = watcher.drain_events()
+            self.assertEqual(len(drained), 2)
+            self.assertEqual([e["msg_id"] for e in drained], ["om_test_d_1", "om_test_d_2"])
+            self.assertEqual([e["bot_p2p_id"] for e in drained], [1, 2])
+            self.assertEqual(drained[0]["approval_gate"]["mode"], "approve_permanent")
+            self.assertFalse(drained[0]["is_owner"])
+
+            self.assertEqual(watcher.drain_events(), [])
+
+            ev3, r3 = watcher.process_raw_event(
+                _make_raw_p2p_event(
+                    sender_id="ou_test_new_david",
+                    chat_id="oc_test_new_david",
+                    message_id="om_test_d_3",
+                    content="谢谢AvatarBot，再帮我看一个问题",
+                )
+            )
+            self.assertIsNotNone(ev3)
+            self.assertEqual(r3, "ok")
+            self.assertEqual(ev3["bot_p2p_id"], 3)
+            self.assertEqual(len(sent_cards), 1)
+
+    def test_card_action_approve_once_replays_without_adding_allowlist(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            cfg = self._cfg_with_dir(td_path)
+            sent_cards = []
+            watcher = bot_p2p_watcher.BotP2PWatcher(
+                cfg_loader=lambda: cfg,
+                log_fn=lambda _m: None,
+                state_file=td_path / "bot-p2p-state.json",
+                user_lookup_fn=lambda _oid: "Eve",
+                context_fetch_fn=lambda *a, **kw: [],
+                send_approval_card_fn=lambda oid, cj: (
+                    sent_cards.append((oid, cj)),
+                    (True, f"om_test_card_{len(sent_cards)}", "ok"),
+                )[1],
+                patch_approval_card_fn=lambda mid, cj: (True, "messages_patch"),
+            )
+            watcher.process_raw_event(
+                _make_raw_p2p_event(
+                    sender_id="ou_test_new_eve",
+                    chat_id="oc_test_new_eve",
+                    message_id="om_test_e_1",
+                    content="临时问个问题",
+                )
+            )
+            btns = self._extract_button_values(sent_cards[0][1])
+
+            updated_cards = []
+            res = card_action_handler.handle_card_action_event(
+                {
+                    "event_id": "ev_cb_once_1",
+                    "operator_open_id": "ou_owner_example_001",
+                    "token": "tok_once_1",
+                    "message_id": "om_test_card_1",
+                    "action": {"value": btns["approve_once"]},
+                },
+                cfg,
+                update_card_fn=lambda tok, mid, body, title, **kw: (
+                    updated_cards.append((tok, mid, body, title)),
+                    (True, "card_update_token"),
+                )[1],
+            )
+            self.assertTrue(res["ok"])
+            self.assertFalse(res["allowlisted"])
+            self.assertEqual(res["replayed_count"], 1)
+            self.assertIn("已放行本次", updated_cards[0][3])
+
+            al_doc = bot_p2p_watcher.load_allowlist(td_path / "bot-p2p-allowlist.json")
+            self.assertNotIn("ou_test_new_eve", al_doc["approved"])
+
+            drained = watcher.drain_events()
+            self.assertEqual(len(drained), 1)
+            self.assertEqual(drained[0]["msg_id"], "om_test_e_1")
+            self.assertEqual(drained[0]["approval_gate"]["mode"], "approve_once")
+
+            ev_next, r_next = watcher.process_raw_event(
+                _make_raw_p2p_event(
+                    sender_id="ou_test_new_eve",
+                    chat_id="oc_test_new_eve",
+                    message_id="om_test_e_2",
+                    content="再来问第二个问题",
+                )
+            )
+            self.assertIsNone(ev_next)
+            self.assertEqual(r_next, "pending_owner_approval")
+            self.assertEqual(len(sent_cards), 2)
+
+    def test_card_action_reject_discards_pending_and_updates_card(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            cfg = self._cfg_with_dir(td_path)
+            sent_cards = []
+            watcher = bot_p2p_watcher.BotP2PWatcher(
+                cfg_loader=lambda: cfg,
+                log_fn=lambda _m: None,
+                state_file=td_path / "bot-p2p-state.json",
+                user_lookup_fn=lambda _oid: "Stranger",
+                context_fetch_fn=lambda *a, **kw: [],
+                send_approval_card_fn=lambda oid, cj: (sent_cards.append((oid, cj)), (True, "om_test_card_rej", "ok"))[1],
+                patch_approval_card_fn=lambda mid, cj: (True, "messages_patch"),
+            )
+            watcher.process_raw_event(
+                _make_raw_p2p_event(
+                    sender_id="ou_test_stranger",
+                    chat_id="oc_test_stranger",
+                    message_id="om_test_stranger_1",
+                    content="帮我导出数据库",
+                )
+            )
+            btns = self._extract_button_values(sent_cards[0][1])
+
+            updated_cards = []
+            res = card_action_handler.handle_card_action_event(
+                {
+                    "event_id": "ev_cb_rej_1",
+                    "operator_open_id": "ou_owner_example_001",
+                    "token": "tok_rej_1",
+                    "message_id": "om_test_card_rej",
+                    "action": {"value": btns["reject"]},
+                },
+                cfg,
+                update_card_fn=lambda tok, mid, body, title, **kw: (
+                    updated_cards.append((tok, mid, body, title)),
+                    (True, "card_update_token"),
+                )[1],
+            )
+            self.assertTrue(res["ok"])
+            self.assertFalse(res["allowlisted"])
+            self.assertEqual(res["replayed_count"], 0)
+            self.assertEqual(res["discarded_count"], 1)
+            self.assertTrue(updated_cards[0][3].startswith("已取消"))
+
+            self.assertEqual(watcher.drain_events(), [])
+            al_doc = bot_p2p_watcher.load_allowlist(td_path / "bot-p2p-allowlist.json")
+            self.assertNotIn("ou_test_stranger", al_doc["approved"])
+            pend_doc = bot_p2p_watcher.load_pending_state(td_path / "bot-p2p-pending.json")
+            self.assertNotIn("ou_test_stranger", pend_doc["pending"])
+
+    def test_card_action_rejects_unauthorized_operator_and_dedups_double_click(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            cfg = self._cfg_with_dir(td_path)
+            sent_cards = []
+            watcher = bot_p2p_watcher.BotP2PWatcher(
+                cfg_loader=lambda: cfg,
+                log_fn=lambda _m: None,
+                state_file=td_path / "bot-p2p-state.json",
+                user_lookup_fn=lambda _oid: "Frank",
+                context_fetch_fn=lambda *a, **kw: [],
+                send_approval_card_fn=lambda oid, cj: (sent_cards.append((oid, cj)), (True, "om_test_card_f", "ok"))[1],
+            )
+            watcher.process_raw_event(
+                _make_raw_p2p_event(
+                    sender_id="ou_test_new_frank",
+                    chat_id="oc_test_new_frank",
+                    message_id="om_test_f_1",
+                    content="你好AvatarBot",
+                )
+            )
+            btns = self._extract_button_values(sent_cards[0][1])
+
+            res_unauth = card_action_handler.handle_card_action_event(
+                {
+                    "event_id": "ev_unauth_1",
+                    "operator_open_id": "ou_test_new_frank",
+                    "token": "tok_bad",
+                    "message_id": "om_test_card_f",
+                    "action": {"value": btns["approve_permanent"]},
+                },
+                cfg,
+                update_card_fn=lambda *a, **kw: (True, "noop"),
+            )
+            self.assertFalse(res_unauth["ok"])
+            self.assertEqual(res_unauth["reason"], "unauthorized_operator")
+            self.assertEqual(watcher.drain_events(), [])
+
+            res1 = card_action_handler.handle_card_action_event(
+                {
+                    "event_id": "ev_owner_1",
+                    "operator_open_id": "ou_owner_example_001",
+                    "token": "tok_1",
+                    "message_id": "om_test_card_f",
+                    "action": {"value": btns["approve_once"]},
+                },
+                cfg,
+                update_card_fn=lambda *a, **kw: (True, "card_update_token"),
+            )
+            self.assertTrue(res1["ok"])
+            self.assertFalse(res1["already_resolved"])
+            self.assertEqual(res1["replayed_count"], 1)
+
+            res2 = card_action_handler.handle_card_action_event(
+                {
+                    "event_id": "ev_owner_2_after_restart",
+                    "operator_open_id": "ou_owner_example_001",
+                    "token": "tok_2",
+                    "message_id": "om_test_card_f",
+                    "action": {"value": btns["approve_once"]},
+                },
+                cfg,
+                update_card_fn=lambda *a, **kw: (True, "card_update_token"),
+            )
+            self.assertTrue(res2["ok"])
+            self.assertTrue(res2["already_resolved"])
+            self.assertEqual(res2["replayed_count"], 0)
+            self.assertEqual(len(watcher.drain_events()), 1)
+
+    def test_cli_allowlist_management(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            al_path = Path(td) / "bot-p2p-allowlist.json"
+            pend_path = Path(td) / "bot-p2p-pending.json"
+            rc_add = bot_p2p_watcher._cli_main(
+                [
+                    "--allowlist-file",
+                    str(al_path),
+                    "--pending-file",
+                    str(pend_path),
+                    "allowlist",
+                    "add",
+                    "--open-id",
+                    "ou_test_cli_user",
+                    "--name",
+                    "TestColleague",
+                ]
+            )
+            self.assertEqual(rc_add, 0)
+            doc = bot_p2p_watcher.load_allowlist(al_path)
+            self.assertIn("ou_test_cli_user", doc["approved"])
+            self.assertEqual(doc["approved"]["ou_test_cli_user"]["name"], "TestColleague")
+            rc_rm = bot_p2p_watcher._cli_main(
+                [
+                    "--allowlist-file",
+                    str(al_path),
+                    "--pending-file",
+                    str(pend_path),
+                    "allowlist",
+                    "remove",
+                    "--open-id",
+                    "ou_test_cli_user",
+                ]
+            )
+            self.assertEqual(rc_rm, 0)
+            doc2 = bot_p2p_watcher.load_allowlist(al_path)
+            self.assertNotIn("ou_test_cli_user", doc2["approved"])
 
 
 if __name__ == "__main__":
