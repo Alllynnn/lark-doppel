@@ -27,10 +27,10 @@
       <stop offset="55%" stop-color="#818CF8"/>
       <stop offset="100%" stop-color="#10B981"/>
     </linearGradient>
-    <linearGradient id="edgeGrad" x1="650" y1="170" x2="1120" y2="170" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.85"/>
-      <stop offset="50%" stop-color="#818CF8" stop-opacity="0.85"/>
-      <stop offset="100%" stop-color="#10B981" stop-opacity="0.9"/>
+    <linearGradient id="stepFlow" x1="0" y1="0" x2="0" y2="210" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.9"/>
+      <stop offset="50%" stop-color="#818CF8" stop-opacity="0.9"/>
+      <stop offset="100%" stop-color="#10B981" stop-opacity="0.95"/>
     </linearGradient>
     <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse">
       <path d="M 32 0 L 0 0 0 32" fill="none" stroke="#94A3B8" stroke-opacity="0.07" stroke-width="1"/>
@@ -45,100 +45,68 @@
   <rect x="1" y="1" width="1198" height="338" rx="22" fill="url(#glowEmerald)"/>
 
   <!-- Top Eyebrow Pill -->
-  <g transform="translate(76, 48)">
-    <rect width="268" height="28" rx="14" fill="#0F172A" fill-opacity="0.85" stroke="#38BDF8" stroke-opacity="0.45"/>
-    <circle cx="16" cy="14" r="4" fill="#10B981"/>
-    <text x="30" y="18.5" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="600" fill="#BAE6FD" letter-spacing="0.4">FEISHU-FIRST MULTI-AGENT OS</text>
+  <g transform="translate(76, 46)">
+    <rect width="268" height="30" rx="15" fill="#0F172A" fill-opacity="0.88" stroke="#38BDF8" stroke-opacity="0.45"/>
+    <circle cx="17" cy="15" r="4.5" fill="#10B981"/>
+    <text x="32" y="19.5" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12.5" font-weight="700" fill="#BAE6FD" letter-spacing="0.5">PERSONAL AI WORK DOUBLE</text>
   </g>
 
   <!-- Brand Title -->
-  <text x="74" y="142" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="64" font-weight="800" fill="url(#titleGrad)" letter-spacing="-1.6">lark-doppel</text>
-  <rect x="76" y="158" width="210" height="4" rx="2" fill="url(#accentLine)"/>
+  <text x="74" y="144" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif" font-size="66" font-weight="800" fill="url(#titleGrad)" letter-spacing="-1.6">lark-doppel</text>
+  <rect x="76" y="160" width="220" height="4" rx="2" fill="url(#accentLine)"/>
 
   <!-- Subtitle -->
-  <text x="76" y="198" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="21" font-weight="600" fill="#E2E8F0">
-    飞书统一入口 · 多专职 Agent 数字分身编排引擎
+  <text x="76" y="202" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="22" font-weight="700" fill="#F1F5F9">
+    你的个人工作分身：活它干，话你点头才发。
   </text>
-  <text x="76" y="228" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="14.5" fill="#94A3B8">
-    告别「人肉复制粘贴员」：三级路由极速分诊 · 真人开口零秒闭嘴 · 黄灯卡片一键拍板
+  <text x="76" y="234" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="15.5" fill="#94A3B8">
+    飞书深度优先 · 支持微信等多 IM 入口 · 真实代码仓多 Agent 闭环
   </text>
 
   <!-- Feature Pills -->
-  <g transform="translate(76, 256)" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif" font-size="12.5" font-weight="600">
-    <rect x="0" y="0" width="154" height="32" rx="9" fill="#0C1B2E" stroke="#38BDF8" stroke-opacity="0.45"/>
-    <text x="14" y="20.5" fill="#7DD3FC">⚡ L0 秒答 / L1 / L2</text>
+  <g transform="translate(76, 260)" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif" font-size="13.5" font-weight="600">
+    <rect x="0" y="0" width="166" height="34" rx="10" fill="#0C1B2E" stroke="#38BDF8" stroke-opacity="0.5"/>
+    <text x="16" y="21.5" fill="#7DD3FC">🛡️ 不抢话 · 不乱发</text>
 
-    <rect x="166" y="0" width="176" height="32" rx="9" fill="#131836" stroke="#818CF8" stroke-opacity="0.45"/>
-    <text x="180" y="20.5" fill="#C7D2FE">🛡️ 3× live_chat_guard</text>
+    <rect x="178" y="0" width="176" height="34" rx="10" fill="#131836" stroke="#818CF8" stroke-opacity="0.5"/>
+    <text x="194" y="21.5" fill="#C7D2FE">🔁 飞书 / 微信多入口</text>
 
-    <rect x="354" y="0" width="186" height="32" rx="9" fill="#0A2420" stroke="#10B981" stroke-opacity="0.45"/>
-    <text x="368" y="20.5" fill="#6EE7B7">🧩 记忆 &amp; 多渠道插件化</text>
+    <rect x="366" y="0" width="172" height="34" rx="10" fill="#0A2420" stroke="#10B981" stroke-opacity="0.5"/>
+    <text x="382" y="21.5" fill="#6EE7B7">🎛️ 一张卡一键拍板</text>
   </g>
 
-  <!-- Right Side Stylized Architecture Graphic -->
-  <g transform="translate(650, 42)">
-    <!-- Outer glass panel -->
-    <rect x="0" y="0" width="490" height="256" rx="16" fill="#0B1222" fill-opacity="0.72" stroke="#334155" stroke-opacity="0.65"/>
+  <!-- Right Side Clean 3-Step Visual -->
+  <g transform="translate(676, 38)">
+    <rect x="0" y="0" width="464" height="264" rx="18" fill="#0B1222" fill-opacity="0.78" stroke="#334155" stroke-opacity="0.7"/>
 
-    <!-- Panel header dots -->
-    <circle cx="20" cy="20" r="4.5" fill="#F87171" fill-opacity="0.85"/>
-    <circle cx="35" cy="20" r="4.5" fill="#FBBF24" fill-opacity="0.85"/>
-    <circle cx="50" cy="20" r="4.5" fill="#34D399" fill-opacity="0.85"/>
-    <text x="68" y="24" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#64748B">closed-loop-pipeline :: zero-copy-paste</text>
-    <line x1="12" y1="36" x2="478" y2="36" stroke="#1E293B" stroke-width="1"/>
+    <!-- Vertical flow line -->
+    <line x1="56" y1="62" x2="56" y2="202" stroke="url(#stepFlow)" stroke-width="3" stroke-dasharray="5 5"/>
 
-    <!-- Connecting paths -->
-    <path d="M 142 96 C 174 96, 174 128, 200 128" stroke="url(#edgeGrad)" stroke-width="2" fill="none"/>
-    <path d="M 142 184 C 174 184, 174 152, 200 152" stroke="url(#edgeGrad)" stroke-width="2" fill="none"/>
-    <path d="M 316 128 C 344 128, 344 82, 366 82" stroke="url(#edgeGrad)" stroke-width="2" fill="none"/>
-    <path d="M 316 140 L 366 140" stroke="url(#edgeGrad)" stroke-width="2" fill="none"/>
-    <path d="M 316 152 C 344 152, 344 198, 366 198" stroke="url(#edgeGrad)" stroke-width="2" fill="none"/>
-
-    <!-- Left Input Nodes -->
-    <g transform="translate(22, 66)">
-      <rect width="120" height="60" rx="10" fill="#0F1D35" stroke="#38BDF8" stroke-opacity="0.55"/>
-      <text x="12" y="25" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="12.5" font-weight="700" fill="#E0F2FE">飞书全场景</text>
-      <text x="12" y="44" font-family="ui-monospace, monospace" font-size="10" fill="#7DD3FC">群/私聊/话题/表情</text>
+    <!-- Step 1 -->
+    <g transform="translate(26, 26)">
+      <rect width="412" height="62" rx="12" fill="#0F1D35" stroke="#38BDF8" stroke-opacity="0.55"/>
+      <circle cx="30" cy="31" r="15" fill="#38BDF8" fill-opacity="0.2" stroke="#38BDF8" stroke-width="1.5"/>
+      <text x="30" y="36" text-anchor="middle" font-family="ui-monospace, monospace" font-size="14" font-weight="800" fill="#7DD3FC">1</text>
+      <text x="60" y="27" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="16" font-weight="700" fill="#F0F9FF">聊天收单</text>
+      <text x="60" y="48" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="13" fill="#93C5FD">飞书群 / 私聊 / 微信消息进来，自动过滤噪音</text>
     </g>
 
-    <g transform="translate(22, 154)">
-      <rect width="120" height="60" rx="10" fill="#161935" stroke="#818CF8" stroke-opacity="0.55"/>
-      <text x="12" y="25" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="12.5" font-weight="700" fill="#E0E7FF">外部渠道插件</text>
-      <text x="12" y="44" font-family="ui-monospace, monospace" font-size="10" fill="#A5B4FC">ChannelAdapter</text>
+    <!-- Step 2 -->
+    <g transform="translate(26, 101)">
+      <rect width="412" height="62" rx="12" fill="#151936" stroke="#818CF8" stroke-opacity="0.55"/>
+      <circle cx="30" cy="31" r="15" fill="#818CF8" fill-opacity="0.2" stroke="#818CF8" stroke-width="1.5"/>
+      <text x="30" y="36" text-anchor="middle" font-family="ui-monospace, monospace" font-size="14" font-weight="800" fill="#C7D2FE">2</text>
+      <text x="60" y="27" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="16" font-weight="700" fill="#EEF2FF">专职 Agent 在代码仓干活</text>
+      <text x="60" y="48" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="13" fill="#A5B4FC">Claude Code / Codex 查源码、跑测试、拟回复</text>
     </g>
 
-    <!-- Center Router Core -->
-    <g transform="translate(200, 94)">
-      <rect width="116" height="92" rx="12" fill="#111C38" stroke="#6366F1" stroke-width="1.6"/>
-      <text x="58" y="27" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="12.5" font-weight="700" fill="#F8FAFC">三级路由内核</text>
-      <text x="58" y="47" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10" fill="#93C5FD">3-Cursor + Gate</text>
-      <text x="58" y="64" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10" fill="#A5B4FC">Memory Hybrid</text>
-      <rect x="16" y="72" width="84" height="12" rx="6" fill="#10B981" fill-opacity="0.22"/>
-      <text x="58" y="81.5" text-anchor="middle" font-family="ui-monospace, monospace" font-size="8.5" font-weight="700" fill="#6EE7B7">LIVE GUARD ON</text>
+    <!-- Step 3 -->
+    <g transform="translate(26, 176)">
+      <rect width="412" height="62" rx="12" fill="#0B2520" stroke="#10B981" stroke-opacity="0.6"/>
+      <circle cx="30" cy="31" r="15" fill="#10B981" fill-opacity="0.2" stroke="#10B981" stroke-width="1.5"/>
+      <text x="30" y="36" text-anchor="middle" font-family="ui-monospace, monospace" font-size="14" font-weight="800" fill="#6EE7B7">3</text>
+      <text x="60" y="27" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="16" font-weight="700" fill="#ECFDF5">你点头，回复才发出去</text>
+      <text x="60" y="48" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="13" fill="#6EE7B7">手机卡片一键确认 · 你已亲自回复则自动退场</text>
     </g>
-
-    <!-- Right Output / Worker Nodes -->
-    <g transform="translate(366, 58)">
-      <rect width="106" height="46" rx="9" fill="#0D2622" stroke="#10B981" stroke-opacity="0.6"/>
-      <text x="10" y="20" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="11.5" font-weight="700" fill="#D1FAE5">🟢 专职 Agent</text>
-      <text x="10" y="36" font-family="ui-monospace, monospace" font-size="9.5" fill="#6EE7B7">独立仓查码/测试</text>
-    </g>
-
-    <g transform="translate(366, 117)">
-      <rect width="106" height="46" rx="9" fill="#2A200D" stroke="#F59E0B" stroke-opacity="0.65"/>
-      <text x="10" y="20" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="11.5" font-weight="700" fill="#FEF3C7">🟡 决策卡片</text>
-      <text x="10" y="36" font-family="ui-monospace, monospace" font-size="9.5" fill="#FCD34D">一键拍板/全文保留</text>
-    </g>
-
-    <g transform="translate(366, 176)">
-      <rect width="106" height="46" rx="9" fill="#28121B" stroke="#F43F5E" stroke-opacity="0.6"/>
-      <text x="10" y="20" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif" font-size="11.5" font-weight="700" fill="#FFE4E6">🔴 安全红线</text>
-      <text x="10" y="36" font-family="ui-monospace, monospace" font-size="9.5" fill="#FDA4AF">高危隔离/零泄露</text>
-    </g>
-
-    <!-- Footer status bar -->
-    <text x="22" y="241" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#64748B">
-      T3 Code · Claude Code · Codex · Pure Python 3.10+ Stdlib · macOS / Linux / Windows
-    </text>
   </g>
 </svg>
