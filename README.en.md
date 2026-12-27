@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="docs/assets/hero.svg" alt="lark-doppel — Your personal AI work double" width="100%"/>
+<img src="docs/assets/hero.png" alt="lark-doppel — Your personal AI work double" width="100%"/>
 
 <br/>
 

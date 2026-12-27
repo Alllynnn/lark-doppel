@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="docs/assets/hero.svg" alt="lark-doppel：你的个人工作分身" width="100%"/>
+<img src="docs/assets/hero.png" alt="lark-doppel：你的个人工作分身" width="100%"/>
 
 <br/>
 
