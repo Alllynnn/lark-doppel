@@ -19,6 +19,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -36,9 +37,93 @@ import platform_compat  # noqa: E402
 
 DEFAULT_BASE_URL = "https://api.openai.com/v1"
 DEFAULT_MODEL = "gpt-4o-mini"
+DEFAULT_FALLBACK_MODELS: Tuple[str, ...] = ()
+DEFAULT_CIRCUIT_BREAKER_SECS = 180.0
 DEFAULT_TIMEOUT_SECS = 20.0
 DEFAULT_LOG_PATH = str(avatar_paths.get_state_dir() / "gate-decisions.log")
 _NO_API_KEY_WARNED = False
+
+_MODEL_CIRCUIT_LOCK = threading.Lock()
+_MODEL_CIRCUIT_OPEN_UNTIL: Dict[str, float] = {}
+
+_GROUP_DEGRADED_WORK_HINT_RE = re.compile(
+    r"(?:报错|异常|故障|挂了|崩溃|超时|502|503|404|429|bug|修复|排查|求助|部署|上线|发版|"
+    r"服务器|怎么办|怎么弄|帮看|帮查|紧急|急|告警|失败|断了|连不上|打不开|卡死|？|\?)",
+    re.IGNORECASE,
+)
+
+
+def _clear_model_circuits() -> None:
+    """Reset in-memory model circuit breaker state (for tests or manual recovery)."""
+    with _MODEL_CIRCUIT_LOCK:
+        _MODEL_CIRCUIT_OPEN_UNTIL.clear()
+
+
+def _is_model_circuit_open(model: str, now: Optional[float] = None) -> bool:
+    t = time.monotonic() if now is None else float(now)
+    with _MODEL_CIRCUIT_LOCK:
+        until = _MODEL_CIRCUIT_OPEN_UNTIL.get(model, 0.0)
+        if until <= t:
+            _MODEL_CIRCUIT_OPEN_UNTIL.pop(model, None)
+            return False
+        return True
+
+
+def _trip_model_circuit(
+    model: str,
+    cooldown_secs: float = DEFAULT_CIRCUIT_BREAKER_SECS,
+    now: Optional[float] = None,
+) -> None:
+    if not model or cooldown_secs <= 0:
+        return
+    t = time.monotonic() if now is None else float(now)
+    with _MODEL_CIRCUIT_LOCK:
+        _MODEL_CIRCUIT_OPEN_UNTIL[model] = max(
+            _MODEL_CIRCUIT_OPEN_UNTIL.get(model, 0.0),
+            t + float(cooldown_secs),
+        )
+
+
+def _reset_model_circuit(model: str) -> None:
+    with _MODEL_CIRCUIT_LOCK:
+        _MODEL_CIRCUIT_OPEN_UNTIL.pop(model, None)
+
+
+def _get_candidate_models(
+    primary_model: str,
+    gate_cfg: Dict[str, Any],
+    env_vals: Optional[Dict[str, str]] = None,
+) -> List[str]:
+    """Build ordered healthy candidate model list (primary -> fallbacks), short-circuiting open circuits."""
+    raw_fb = (
+        os.environ.get("GATE_FALLBACK_MODELS")
+        or (env_vals or {}).get("GATE_FALLBACK_MODELS")
+        or os.environ.get("OPENAI_GATE_FALLBACK_MODELS")
+        or (env_vals or {}).get("OPENAI_GATE_FALLBACK_MODELS")
+        or gate_cfg.get("fallback_models")
+    )
+    fb_list: List[str] = []
+    if isinstance(raw_fb, str):
+        fb_list = [x.strip() for x in raw_fb.split(",") if x.strip()]
+    elif isinstance(raw_fb, (list, tuple)):
+        fb_list = [str(x).strip() for x in raw_fb if str(x).strip()]
+    elif raw_fb is None:
+        fb_list = list(DEFAULT_FALLBACK_MODELS)
+
+    ordered: List[str] = []
+    for m in [str(primary_model or "").strip(), *fb_list]:
+        if m and m not in ordered:
+            ordered.append(m)
+    if not ordered:
+        return [DEFAULT_MODEL]
+    now = time.monotonic()
+    return [m for m in ordered if not _is_model_circuit_open(m, now)]
+
+
+def _is_circuit_tripping_error(exc: BaseException) -> bool:
+    if isinstance(exc, urllib.error.HTTPError):
+        return exc.code in (429, 500, 502, 503, 504)
+    return isinstance(exc, (urllib.error.URLError, TimeoutError, OSError))
 
 
 def _warn_missing_gate_api_key(env_file: Path) -> None:
@@ -102,9 +187,13 @@ DEFAULT_SYSTEM_NAMES = {
     "飞书团队",
     "云文档助手",
     "飞书日历",
+    "日历助手",
+    "多维表格助手",
     "审批",
     "考勤打卡",
     "Pin了",
+    "飞书问卷",
+    "投票助手",
     "飞书安全",
     "任务助手",
     "日程助手",
@@ -615,9 +704,17 @@ def _fetch_recent_context(db_path: Path, chat_id: str, before_id: int, limit: in
 
 def _append_log(log_path: Path, record: Dict[str, Any]) -> None:
     try:
+        log_path = Path(log_path).expanduser()
         log_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(log_path, "a", encoding="utf-8") as f:
-            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+        line = json.dumps(record, ensure_ascii=False) + "\n"
+        if platform_compat.IS_WINDOWS:
+            with open(log_path, "a", encoding="utf-8") as f:
+                f.write(line)
+        else:
+            fd = os.open(str(log_path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            with os.fdopen(fd, "a", encoding="utf-8") as f:
+                f.write(line)
+            platform_compat.safe_chmod(log_path, 0o600)
     except Exception:
         pass
 
@@ -1587,6 +1684,12 @@ def _call_decisions_api(
                 raw = resp.read().decode("utf-8", errors="replace")
             last_err = None
             break
+        except urllib.error.HTTPError as e:
+            last_err = e
+            # Never retry 429 rate limits on the same model — trip circuit & fail over immediately
+            if e.code == 429 or attempt > 0:
+                raise
+            continue
         except (urllib.error.URLError, TimeoutError) as e:
             last_err = e
             if attempt == 0:
@@ -2311,38 +2414,85 @@ def evaluate_row(
     context_msgs = _fetch_recent_context(db_path, chat_id, int(r.get("id") or 0), limit=5)
     project_titles = [str(p.get("title") or "") for p in (cfg.get("project_routes") or []) if p.get("title")]
 
-    try:
-        call_kwargs: Dict[str, Any] = {}
-        if media_parts:
-            call_kwargs["media_parts"] = media_parts
-        llm_res = _call_decision_model(
-            base_url=base_url,
-            api_key=api_key,
-            model=model,
-            timeout_secs=timeout_secs,
-            row=r,
-            context_msgs=context_msgs,
-            project_titles=project_titles,
-            **call_kwargs,
-        )
-        llm_res["layer"] = "llm"
-        llm_res["model"] = model
-        if mm_meta is not None:
-            llm_res["multimodal"] = mm_meta
-        _log_decision(log_path, r, llm_res)
-        return llm_res
-    except (urllib.error.URLError, TimeoutError, Exception) as e:
+    candidate_models = _get_candidate_models(str(model), gate_cfg, env_vals)
+    cb_secs = float(gate_cfg.get("circuit_breaker_secs") or DEFAULT_CIRCUIT_BREAKER_SECS)
+    total_budget_secs = float(gate_cfg.get("total_budget_secs") or (20.0 if media_parts else 14.0))
+    loop_t0 = time.monotonic()
+    last_err: Optional[Exception] = None
+    tried_models: List[str] = []
+    call_kwargs: Dict[str, Any] = {}
+    if media_parts:
+        call_kwargs["media_parts"] = media_parts
+
+    for cand_model in candidate_models:
+        remaining_budget = total_budget_secs - (time.monotonic() - loop_t0)
+        if tried_models and remaining_budget <= 1.0:
+            last_err = TimeoutError(f"gate_total_budget_exhausted({total_budget_secs}s)")
+            break
+        eff_timeout = min(timeout_secs, max(2.0, remaining_budget))
+        tried_models.append(cand_model)
+        try:
+            llm_res = _call_decision_model(
+                base_url=base_url,
+                api_key=api_key,
+                model=cand_model,
+                timeout_secs=eff_timeout,
+                row=r,
+                context_msgs=context_msgs,
+                project_titles=project_titles,
+                **call_kwargs,
+            )
+            _reset_model_circuit(cand_model)
+            llm_res["layer"] = "llm"
+            llm_res["model"] = cand_model
+            if cand_model != str(model):
+                llm_res["failover_from"] = str(model)
+                llm_res["reason"] = f"[failover:{cand_model}]{llm_res.get('reason') or ''}"
+            if mm_meta is not None:
+                llm_res["multimodal"] = mm_meta
+            _log_decision(log_path, r, llm_res)
+            return llm_res
+        except (urllib.error.URLError, TimeoutError, Exception) as e:
+            last_err = e
+            if _is_circuit_tripping_error(e):
+                _trip_model_circuit(cand_model, cooldown_secs=cb_secs)
+            continue
+
+    if not candidate_models and last_err is None:
+        err_name = "AllModelsCircuitOpen"
+    else:
+        err_name = type(last_err).__name__ if last_err is not None else "UnknownError"
+    is_p2p_row = str(r.get("chat_type") or "").strip().upper() in ("1", "P2P")
+    has_at_mention = "@" in content or bool(r.get("mentioned_me")) or bool(r.get("is_mention"))
+    group_degraded_filter = bool(gate_cfg.get("degraded_group_noise_filter", True))
+    if (
+        group_degraded_filter
+        and not is_p2p_row
+        and not has_at_mention
+        and not media_parts
+        and not _GROUP_DEGRADED_WORK_HINT_RE.search(content)
+    ):
+        dec = {
+            "action": "IGNORE",
+            "layer": "fail_open",
+            "category": "fail_open_group_noise_suppressed",
+            "route_hint": "",
+            "tried_models": tried_models,
+            "reason": f"门控全通道异常({err_name})，非@群聊无故障词降级静默",
+        }
+    else:
         dec = {
             "action": "WAKE",
             "layer": "fail_open",
             "category": "llm_error",
             "route_hint": "",
-            "reason": f"门控异常fail-open:{type(e).__name__}",
+            "tried_models": tried_models,
+            "reason": f"门控异常fail-open:{err_name}",
         }
-        if mm_meta is not None:
-            dec["multimodal"] = mm_meta
-        _log_decision(log_path, r, dec)
-        return dec
+    if mm_meta is not None:
+        dec["multimodal"] = mm_meta
+    _log_decision(log_path, r, dec)
+    return dec
 
 
 def _log_decision(log_path: Path, row: Dict[str, Any], dec: Dict[str, Any]) -> None:
@@ -3164,25 +3314,41 @@ def evaluate_reaction_row(
         except Exception:
             context_msgs = []
 
-    try:
-        llm_res = _call_reaction_decision_model(
-            base_url=str(base_url),
-            api_key=str(api_key),
-            model=str(model),
-            timeout_secs=float(llm_cfg["timeout_secs"]),
-            row=r,
-            context_msgs=context_msgs,
-            min_confidence=float(llm_cfg["min_confidence"]),
-        )
-    except Exception as e:
+    candidate_models = _get_candidate_models(str(model), gate_cfg, env_vals)
+    cb_secs = float(gate_cfg.get("circuit_breaker_secs") or DEFAULT_CIRCUIT_BREAKER_SECS)
+    llm_res: Optional[Dict[str, Any]] = None
+    used_model = str(model)
+    last_err: Optional[Exception] = None
+    for cand_model in candidate_models:
+        try:
+            llm_res = _call_reaction_decision_model(
+                base_url=str(base_url),
+                api_key=str(api_key),
+                model=cand_model,
+                timeout_secs=float(llm_cfg["timeout_secs"]),
+                row=r,
+                context_msgs=context_msgs,
+                min_confidence=float(llm_cfg["min_confidence"]),
+            )
+            _reset_model_circuit(cand_model)
+            used_model = cand_model
+            break
+        except Exception as e:
+            last_err = e
+            if _is_circuit_tripping_error(e):
+                _trip_model_circuit(cand_model, cooldown_secs=cb_secs)
+            continue
+
+    if llm_res is None:
         return _finish({
             "action": "IGNORE",
             "layer": "reaction_llm",
             "category": "reaction_llm_error_ignore",
             "route_hint": "",
-            "reason": f"确认表情决策模型异常降级忽略({emoji_raw}): {str(e)[:80]}",
+            "reason": f"确认表情决策模型异常降级忽略({emoji_raw}): {str(last_err)[:80]}",
         })
 
+    fo_tag = f"[failover:{used_model}]" if used_model != str(model) else ""
     if str(llm_res.get("action") or "").upper() == "WAKE":
         wake_cat = "p2p_reaction_confirm" if scope_kind == "p2p" else "group_reaction_confirm"
         return _finish({
@@ -3190,8 +3356,9 @@ def evaluate_reaction_row(
             "layer": "reaction_llm",
             "category": wake_cat,
             "route_hint": "",
+            "model": used_model,
             "confidence": llm_res.get("confidence"),
-            "reason": f"{llm_res.get('reason') or 'confirm_to_proceed'}[{emoji_raw}]",
+            "reason": f"{fo_tag}{llm_res.get('reason') or 'confirm_to_proceed'}[{emoji_raw}]",
         })
 
     return _finish({
@@ -3199,8 +3366,9 @@ def evaluate_reaction_row(
         "layer": "reaction_llm",
         "category": str(llm_res.get("category") or "reaction_llm_passive_ack"),
         "route_hint": "",
+        "model": used_model,
         "confidence": llm_res.get("confidence"),
-        "reason": f"{llm_res.get('reason') or 'passive_ack'}[{emoji_raw}]",
+        "reason": f"{fo_tag}{llm_res.get('reason') or 'passive_ack'}[{emoji_raw}]",
     })
 
 

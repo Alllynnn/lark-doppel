@@ -422,6 +422,15 @@ def _append_dispatch_log(log_path: Path, record: Dict[str, Any]) -> None:
                 f.flush()
     except Exception as e:
         print(f"WARN failed writing dispatch log {log_path}: {e}", file=sys.stderr)
+    try:
+        resolved_log = Path(log_path).expanduser().resolve()
+        default_dir = avatar_paths.get_state_dir().resolve()
+        if resolved_log == DEFAULT_DISPATCH_LOG.expanduser().resolve() or resolved_log.parent == default_dir:
+            import state_ledger  # noqa: WPS433
+
+            state_ledger.record_receipt(record)
+    except Exception:
+        pass
 
 
 def _resolve_owner_bot_dm(cfg_data: Dict[str, Any], chat_id: str) -> Optional[Dict[str, str]]:
@@ -1270,7 +1279,8 @@ _AUTO_ACTION_BROADCAST_TITLE_RE = re.compile(
 )
 
 _AUTO_ACTION_DONE_TITLE_RE = re.compile(
-    r"(?:已完成|已上线|已开通|已移除|已触发|已合并|验收完成|排查完成|补签完成|恢复正常|已收官)[)）!！。]?$",
+    r"(?:已完成|已上线|已开通|已移除|已触发|已合并|已启用|已优化|已结单|已[^，,。]{0,8}结单|已落地|已收尾|已交付|已处理|已解决|已发布|已下线|已关闭|"
+    r"验收完成|排查完成|补签完成|恢复正常|已收官)[)）!！。]?$",
     re.IGNORECASE,
 )
 
@@ -1298,6 +1308,19 @@ _AUTO_ACTION_STRONG_BODY_RE = re.compile(
 _AUTO_ACTION_EXTERNAL_PORTAL_RE = re.compile(
     r"(?:飞书管理后台|手动放行|手动点击|打开链接|自行操作)"
 )
+
+
+def _extra_dispatch_audit_fields(args: argparse.Namespace) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    raw_extra = str(getattr(args, "reply_to_extra", "") or "").strip()
+    if raw_extra:
+        extras = [x.strip() for x in raw_extra.split(",") if x.strip()]
+        if extras:
+            out["related_msg_ids"] = extras
+    origin_cid = str(getattr(args, "origin_chat_id", "") or "").strip()
+    if origin_cid:
+        out["origin_chat_id"] = origin_cid
+    return out
 
 
 def _is_valid_decision_source_thread(source_thread: str, cfg_data: Dict[str, Any]) -> bool:
@@ -2533,6 +2556,7 @@ def _send_owner_bot_dm(
             "format": fmt_name,
             "source_thread": args.source_thread,
             "summary": summary,
+            **_extra_dispatch_audit_fields(args),
         }
         if effective_actions or _has_decision(args):
             log_rec["has_actions"] = True
@@ -3145,6 +3169,7 @@ def _send_group_bot_reply(
             "source_thread": args.source_thread,
             "summary": summary,
             **({"human_confirmed": True} if getattr(args, "confirmed", False) else {}),
+            **_extra_dispatch_audit_fields(args),
         }
         if str(getattr(args, "actions", "") or "").strip() or _has_decision(args):
             group_log_rec["has_actions"] = True
@@ -3473,6 +3498,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Unified guarded Feishu reply wrapper")
     parser.add_argument("--chat-id", required=True, help="Numeric Feishu chat_id")
     parser.add_argument("--reply-to", default=None, help="Target msg_id being replied to (auto-resolves topic/quote/@)")
+    parser.add_argument("--reply-to-extra", default="", help="Comma-separated sibling msg_ids covered by this coalesced reply (audit log only)")
+    parser.add_argument("--origin-chat-id", default="", help="Original chat_id when delivering cross-chat (e.g. group summon -> owner DM)")
     parser.add_argument("--root", default=None, help="Explicit topic root msg_id (optional)")
     parser.add_argument("--quote", default=None, help="Explicit quote msg_id (optional)")
     parser.add_argument("--at", action="append", default=[], help="Explicit @mention user_id[:DisplayName] (repeatable)")
@@ -3966,6 +3993,7 @@ def main() -> int:
                 "source_thread": args.source_thread,
                 "summary": summary,
                 **({"human_confirmed": True} if getattr(args, "confirmed", False) else {}),
+                **_extra_dispatch_audit_fields(args),
             },
         )
 

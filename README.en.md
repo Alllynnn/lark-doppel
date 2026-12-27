@@ -78,7 +78,7 @@ flowchart LR
     G --> H["Reply in Original Thread"]
 ```
 
-Core orchestration runs on **Python 3.10+ stdlib only** (cross-platform file locks, atomic writes, windowless subprocesses, covered by 227 cross-platform unit tests). See [`docs/architecture.md`](docs/architecture.md) for the deep dive (in Chinese).
+Core orchestration runs on **Python 3.10+ stdlib only** (SQLite WAL state ledger, cross-platform file locks, atomic writes, windowless subprocesses, covered by 239 cross-platform unit tests). See [`docs/architecture.md`](docs/architecture.md) for the deep dive (in Chinese).
 
 ---
 

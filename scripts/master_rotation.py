@@ -165,13 +165,16 @@ def rotate_if_needed(
         }
 
     force_hard = eff_hard_threshold > 0 and run_count >= eff_hard_threshold
-    if not force and not force_hard and eff_min_idle > 0:
+    raw_hard_idle = ar_cfg.get("hard_min_idle_secs")
+    eff_hard_min_idle = max(0.0, float(raw_hard_idle)) if raw_hard_idle is not None else 0.0
+    req_idle = eff_hard_min_idle if force_hard else eff_min_idle
+    if not force and req_idle > 0:
         updated_raw = str(thread_info.get("updatedAt") or "").strip()
         if updated_raw:
             try:
                 upd_dt = datetime.fromisoformat(updated_raw.replace("Z", "+00:00"))
                 idle_s = max(0.0, datetime.now(upd_dt.tzinfo).timestamp() - upd_dt.timestamp())
-                if idle_s < eff_min_idle:
+                if idle_s < req_idle:
                     return {
                         "ok": True,
                         "action": "skip",
@@ -180,8 +183,9 @@ def rotate_if_needed(
                         "run_count": run_count,
                         "threshold": eff_threshold,
                         "hard_threshold": eff_hard_threshold,
+                        "force_hard": force_hard,
                         "idle_secs": round(idle_s, 1),
-                        "min_idle_secs": eff_min_idle,
+                        "min_idle_secs": req_idle,
                     }
             except Exception:
                 pass

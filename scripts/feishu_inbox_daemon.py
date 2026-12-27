@@ -55,6 +55,11 @@ import review_workbench  # noqa: E402
 import router_state  # noqa: E402
 
 try:
+    import state_ledger  # noqa: E402
+except Exception:
+    state_ledger = None  # type: ignore[assignment]
+
+try:
     import fast_l0_responder  # noqa: E402
 except Exception:
     fast_l0_responder = None  # type: ignore[assignment]
@@ -308,17 +313,77 @@ def _post_webhook(webhook_cfg: Dict[str, Any], payload: Dict[str, Any], timeout:
         return False, 0, str(e)
 
 
-def _append_queue(queue_path: Path, payload: Dict[str, Any]) -> None:
+def _line_has_unconsumed_events(
+    raw_line: str,
+    last_proc_id: int,
+    last_proc_react: int,
+    last_proc_bp: int,
+) -> bool:
+    try:
+        obj = json.loads(raw_line)
+    except Exception:
+        return False
+    for ev in (obj.get("events") or []):
+        if not isinstance(ev, dict):
+            continue
+        kind = str(ev.get("event_kind") or "message").strip().lower()
+        if kind == "reaction":
+            if int(ev.get("reaction_id") or 0) > last_proc_react:
+                return True
+        elif kind == "bot_p2p_message":
+            if int(ev.get("bot_p2p_id") or 0) > last_proc_bp:
+                return True
+        else:
+            if int(ev.get("id") or 0) > last_proc_id:
+                return True
+    return False
+
+
+def _append_queue(
+    queue_path: Path,
+    payload: Dict[str, Any],
+    processed_cursor_file: Optional[Path] = None,
+) -> bool:
+    lock_path = queue_path.with_suffix(f"{queue_path.suffix}.lock")
     try:
         queue_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(queue_path, "a", encoding="utf-8") as f:
-            f.write(json.dumps(payload, ensure_ascii=False) + "\n")
-        # Keep queue bounded (trim to last 200 entries if > 500 lines)
-        lines = queue_path.read_text(encoding="utf-8", errors="replace").splitlines()
-        if len(lines) > 500:
-            platform_compat.atomic_write_text(queue_path, "\n".join(lines[-200:]) + "\n")
+        with open(lock_path, "a+", encoding="utf-8") as lf:
+            with platform_compat.file_lock(lf, exclusive=True):
+                with open(queue_path, "a", encoding="utf-8") as f:
+                    f.write(json.dumps(payload, ensure_ascii=False) + "\n")
+                    f.flush()
+                    try:
+                        os.fsync(f.fileno())
+                    except OSError:
+                        pass
+                # Keep queue bounded (trim to last 200 entries if > 500 lines),
+                # NEVER discarding any batch with unconsumed events.
+                lines = queue_path.read_text(encoding="utf-8", errors="replace").splitlines()
+                if len(lines) > 500:
+                    last_proc_id = 0
+                    last_proc_react = 0
+                    last_proc_bp = 0
+                    if processed_cursor_file is not None and Path(processed_cursor_file).is_file():
+                        try:
+                            pdata = json.loads(Path(processed_cursor_file).read_text(encoding="utf-8"))
+                            last_proc_id = int(pdata.get("last_processed_id") or 0)
+                            last_proc_react = int(pdata.get("last_processed_reaction_id") or 0)
+                            last_proc_bp = int(pdata.get("last_processed_bot_p2p_id") or 0)
+                        except Exception:
+                            pass
+                    head = lines[:-200]
+                    tail = lines[-200:]
+                    kept_unconsumed = [
+                        ln
+                        for ln in head
+                        if _line_has_unconsumed_events(ln, last_proc_id, last_proc_react, last_proc_bp)
+                    ]
+                    new_lines = kept_unconsumed + tail
+                    platform_compat.atomic_write_text(queue_path, "\n".join(new_lines) + "\n")
+        return True
     except Exception as e:
-        _log(f"WARN failed appending queue {queue_path}: {e}")
+        _log(f"ERROR failed appending queue {queue_path}: {e}")
+        return False
 
 
 _LOG_TS_RE = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})")
@@ -1387,8 +1452,10 @@ def _evaluate_inbound_rows_batch(
     gate_cfg_path: Path,
     gate_env_path: Optional[Path],
     max_workers: int = 3,
+    per_item_timeout_secs: float = 22.0,
+    priority_chat_ids: Optional[set] = None,
 ) -> List[Tuple[Any, Optional[Dict[str, Any]], Dict[str, Any]]]:
-    """Evaluate inbound rows through placeholder refetch + decision gate (parallelized on bursts, preserving order)."""
+    """Evaluate inbound rows with owner-DM priority & bounded per-item timeout so slow colleague media never blocks the main loop."""
     if not rows:
         return []
 
@@ -1413,12 +1480,76 @@ def _evaluate_inbound_rows_batch(
             }
         return r_eff, refetch_meta, dec
 
-    if len(rows) == 1 or max_workers <= 1:
-        return [_eval_one(r) for r in rows]
+    prio_chats: set = set(_OWNER_COMMAND_CHAT_IDS)
+    if priority_chat_ids is not None:
+        prio_chats |= {str(x).strip() for x in priority_chat_ids if str(x).strip()}
+    elif gate_cfg_path is not None and Path(gate_cfg_path).is_file():
+        loaded_cfg = _load_json(Path(gate_cfg_path))
+        if isinstance(loaded_cfg, dict):
+            prio_chats |= router_state._owner_command_chat_ids(loaded_cfg)
 
-    workers = min(int(max_workers), len(rows))
-    with concurrent.futures.ThreadPoolExecutor(max_workers=workers, thread_name_prefix="gate-eval") as pool:
-        return list(pool.map(_eval_one, rows))
+    def _row_chat_id(r: Any) -> str:
+        try:
+            return str(r["chat_id"] or "").strip()
+        except Exception:
+            return ""
+
+    indexed = list(enumerate(rows))
+    priority_items = [(idx, r) for idx, r in indexed if _row_chat_id(r) in prio_chats]
+    normal_items = [(idx, r) for idx, r in indexed if _row_chat_id(r) not in prio_chats]
+
+    results_by_idx: Dict[int, Tuple[Any, Optional[Dict[str, Any]], Dict[str, Any]]] = {}
+
+    # 1) Fast-path priority rows immediately (typically rule-layer <5ms)
+    for idx, r in priority_items:
+        results_by_idx[idx] = _eval_one(r)
+
+    # 2) Bounded concurrent pool for normal rows with strict per-item timeout
+    if normal_items:
+        if len(normal_items) == 1 or max_workers <= 1:
+            for idx, r in normal_items:
+                results_by_idx[idx] = _eval_one(r)
+        else:
+            workers = min(int(max_workers), len(normal_items))
+            pool = concurrent.futures.ThreadPoolExecutor(max_workers=workers, thread_name_prefix="gate-eval")
+            try:
+                fut_map = {pool.submit(_eval_one, r): (idx, r) for idx, r in normal_items}
+                for fut, (idx, r) in fut_map.items():
+                    try:
+                        results_by_idx[idx] = fut.result(timeout=float(per_item_timeout_secs))
+                    except concurrent.futures.TimeoutError:
+                        rid = r["id"] if isinstance(r, dict) or hasattr(r, "__getitem__") else "?"
+                        _log(
+                            f"WARN GATE_ITEM_TIMEOUT id={rid} cap={per_item_timeout_secs}s; "
+                            "fail-open WAKE without blocking loop"
+                        )
+                        results_by_idx[idx] = (
+                            r,
+                            None,
+                            {
+                                "action": "WAKE",
+                                "layer": "fail_open",
+                                "category": "gate_pool_timeout",
+                                "route_hint": "",
+                                "reason": f"门控单条超时({per_item_timeout_secs}s)防阻塞放行",
+                            },
+                        )
+                    except Exception as exc:
+                        results_by_idx[idx] = (
+                            r,
+                            None,
+                            {
+                                "action": "WAKE",
+                                "layer": "daemon",
+                                "category": "error_fail_open",
+                                "route_hint": "",
+                                "reason": str(exc),
+                            },
+                        )
+            finally:
+                pool.shutdown(wait=False, cancel_futures=True)
+
+    return [results_by_idx[i] for i in range(len(rows))]
 
 
 def _build_lanes(
@@ -2015,6 +2146,8 @@ def _check_and_trigger_auto_rotation(
     cooldown_secs = max(300.0, float(ar_cfg.get("cooldown_secs") or 1800.0))
     if (now - float(rot_state.get("last_check_ts") or 0.0)) < check_interval:
         return
+    if now < float(rot_state.get("next_probe_ts") or 0.0):
+        return
     if rot_state.get("in_flight"):
         return
     if (now - float(rot_state.get("last_trigger_ts") or 0.0)) < cooldown_secs:
@@ -2035,6 +2168,8 @@ def _check_and_trigger_auto_rotation(
     raw_hard = ar_cfg.get("hard_threshold")
     hard_threshold = max(threshold, int(raw_hard)) if raw_hard is not None and int(raw_hard) > 0 else 0
     min_idle_secs = max(30.0, float(ar_cfg.get("min_idle_secs") or 180.0))
+    raw_hard_idle = ar_cfg.get("hard_min_idle_secs")
+    hard_min_idle_secs = max(0.0, float(raw_hard_idle)) if raw_hard_idle is not None else 0.0
     t3_bin = router_state._resolve_t3_bin(gate_cfg)
     rot_state["last_check_ts"] = now
     rot_state["in_flight"] = True
@@ -2043,8 +2178,17 @@ def _check_and_trigger_auto_rotation(
         try:
             ok, data, err = router_state.t3_cli_thread_show(master_tid, t3_bin=t3_bin, timeout=12)
             if not ok or not isinstance(data, dict):
-                _log(f"WARN AUTO_ROTATION_PROBE_ERR master={master_tid} err={err}")
+                fails = int(rot_state.get("probe_fail_count") or 0) + 1
+                rot_state["probe_fail_count"] = fails
+                backoff = min(600.0, check_interval * (2 ** min(fails - 1, 3)))
+                rot_state["next_probe_ts"] = time.time() + backoff
+                _log(
+                    f"WARN AUTO_ROTATION_PROBE_ERR master={master_tid} attempt={fails} "
+                    f"next_retry={backoff:.0f}s err={err}"
+                )
                 return
+            rot_state["probe_fail_count"] = 0
+            rot_state["next_probe_ts"] = 0.0
             tinfo = data.get("thread") if isinstance(data.get("thread"), dict) else {}
             run_count = int(tinfo.get("runCount") or 0)
             active_run = tinfo.get("activeRunId")
@@ -2059,11 +2203,12 @@ def _check_and_trigger_auto_rotation(
                 except Exception:
                     idle_secs = min_idle_secs
             force_hard = hard_threshold > 0 and run_count >= hard_threshold
-            if not force_hard and idle_secs < min_idle_secs:
+            req_idle = hard_min_idle_secs if force_hard else min_idle_secs
+            if idle_secs < req_idle:
                 hard_note = f" hard_ceiling={hard_threshold}" if hard_threshold > 0 else ""
                 _log(
                     f"AUTO_ROTATION_WAIT_IDLE master={master_tid} run_count={run_count}/{threshold} "
-                    f"idle={idle_secs:.0f}s<{min_idle_secs:.0f}s{hard_note}"
+                    f"idle={idle_secs:.0f}s<{req_idle:.0f}s{hard_note}"
                 )
                 return
             wh_cfg = _load_json(wh_path)
@@ -2581,6 +2726,7 @@ def _run_daemon_loop(args: argparse.Namespace, paths: Optional[Dict[str, Path]] 
                 gate_cfg_path=gate_cfg_path,
                 gate_env_path=gate_env_path,
                 max_workers=3,
+                priority_chat_ids=owner_cmd_chats_live,
             )
             for r_eff, refetch_meta, dec in eval_results:
                 mm_info = dec.get("multimodal") if isinstance(dec.get("multimodal"), dict) else None
@@ -2750,7 +2896,24 @@ def _run_daemon_loop(args: argparse.Namespace, paths: Optional[Dict[str, Path]] 
                 "count": len(evs),
                 "events": evs,
             }
-            _append_queue(lane["queue_file"], payload)
+            if not _append_queue(
+                lane["queue_file"],
+                payload,
+                processed_cursor_file=lane.get("processed_cursor_file"),
+            ):
+                # Re-queue events in RAM so scan cursors DO NOT advance on write failure (prevent silent drop)
+                pending_by_lane[lane_name] = {
+                    "events": evs,
+                    "first_ts": now,
+                    "last_ts": now,
+                }
+                _log(f"ERROR QUEUE_WRITE_FAILED lane={lane['name']} count={len(evs)}; cursor held back for retry")
+                continue
+            if state_ledger is not None:
+                try:
+                    state_ledger.record_queued_events(lane["name"], evs)
+                except Exception:
+                    pass
             st = push_state.setdefault(
                 lane["name"],
                 {

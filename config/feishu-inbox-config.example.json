@@ -53,6 +53,9 @@
     "enabled": true,
     "base_url": "https://api.openai.com/v1",
     "model": "gpt-4o-mini",
+    "fallback_models": [],
+    "circuit_breaker_secs": 180,
+    "degraded_group_noise_filter": true,
     "env_file": "~/.config/feishu-ai-avatar/.env",
     "timeout_secs": 20.0,
     "log_file": "~/.config/feishu-ai-avatar/gate-decisions.log",
@@ -90,9 +93,13 @@
       "飞书团队",
       "云文档助手",
       "飞书日历",
+      "日历助手",
+      "多维表格助手",
       "审批",
       "考勤打卡",
       "Pin了",
+      "飞书问卷",
+      "投票助手",
       "飞书安全",
       "任务助手",
       "日程助手",
@@ -280,11 +287,28 @@
     "threshold": 90,
     "hard_threshold": 120,
     "min_idle_secs": 180,
+    "hard_min_idle_secs": 15,
     "check_interval_secs": 300,
     "cooldown_secs": 1800,
     "webhook_kind": "master_auto_rotation",
     "webhook_config_file": "~/.config/feishu-ai-avatar/webhook-master-rotation.json"
   },
+  "lane_rotations": {
+    "enabled": false,
+    "root_project_id": "",
+    "handoff_dir": "~/.config/feishu-ai-avatar/lane-handoffs",
+    "lanes": {
+      "vip_project_direct": {
+        "enabled": false,
+        "title": "VIP Project Master",
+        "threshold": 250,
+        "min_idle_secs": 300,
+        "model": "gemini-4-neon",
+        "thought_level": "high"
+      }
+    }
+  },
+  "thread_aliases": {},
   "interactive_cards": {
     "in_place_patch_enabled": true,
     "auto_decision_actions_enabled": true,

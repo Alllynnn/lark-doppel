@@ -34,19 +34,24 @@ FEISHU_REPLY_PY = SCRIPT_DIR / "feishu_reply.py"
 DEFAULT_FAST_QA_ENV = Path.home() / ".config" / "feishu-inbox-daemon" / "fast-qa.env"
 
 _CMD_TASK_CARDS_RE = re.compile(
-    r"^(?:查一下|看下|看一下|查下)?\s*(?:在途任务|任务卡|待拍板|阻塞任务|任务列表|卡点清单)[？?！!。.\s]*$"
+    r"^(?:查一下|看下|看一下|查下|帮我查下|帮我看下)?\s*"
+    r"(?:在途任务|任务卡|待拍板|有什么待拍板|阻塞任务|任务列表|卡点清单|当前卡点|查进度|看进度|项目进度|在途进度|进展汇总|待办|待办清单)[？?！!。.\s]*$"
 )
 _CMD_ACTIVE_THREADS_RE = re.compile(
-    r"^(?:查一下|看下|看一下|查下)?\s*(?:活跃线程|最近对话|正在跑什么|活跃任务|活跃雷达)[？?！!。.\s]*$"
+    r"^(?:查一下|看下|看一下|查下)?\s*(?:活跃线程|最近对话|正在跑什么|活跃任务|活跃雷达|最近都在忙什么|现在在跑什么)[？?！!。.\s]*$"
 )
 _CMD_SEARCH_MEMORY_RE = re.compile(
     r"^(?:查记忆|搜记忆|检索记忆|知识库搜索|搜知识库|查知识库)\s*[:：]?\s*(.+?)\s*$"
 )
 _CMD_ROUTER_HEALTH_RE = re.compile(
-    r"^(?:查一下|看下|看一下|查下)?\s*(?:总控状态|路由状态|总控健康|巡检状态|巡检数据|今天响应怎么样|系统状态|服务正常吗|飞书总控状态)[？?！!。.\s]*$"
+    r"^(?:查一下|看下|看一下|查下)?\s*"
+    r"(?:总控状态|路由状态|总控健康|总控健康度|巡检状态|巡检数据|巡检报告|通道状态|专线状态|今天响应怎么样|系统状态|服务正常吗|飞书总控状态)[？?！!。.\s]*$"
 )
 _CMD_TODAY_DIGEST_RE = re.compile(
     r"^(?:查一下|看下|看一下|查下)?\s*(?:今天干了啥|今天做了什么|今日进展|今日动态|今天完成了什么|最近完成了什么|今日交付)[？?！!。.\s]*$"
+)
+_CMD_RECENT_DECISIONS_RE = re.compile(
+    r"^(?:查一下|看下|看一下|查下)?\s*(?:近期拍板|最近拍板|历史拍板|拍板记录|最近放行|近期放行|近期决策)[？?！!。.\s]*$"
 )
 _CMD_PING_PROBE_RE = re.compile(
     r"^(?:"
@@ -102,6 +107,8 @@ def _match_deterministic_command(content: str) -> Tuple[str, str]:
         return "router_health", ""
     if _CMD_TODAY_DIGEST_RE.match(txt):
         return "today_digest", ""
+    if _CMD_RECENT_DECISIONS_RE.match(txt):
+        return "recent_decisions", ""
     if _CMD_PING_PROBE_RE.match(txt):
         return "ping_probe", ""
     m = _CMD_SEARCH_MEMORY_RE.match(txt)
@@ -202,11 +209,12 @@ def _format_active_threads_reply(cfg: Dict[str, Any]) -> Optional[Tuple[str, str
     lines = [f"近 48 小时活跃执行动态共 **{len(threads)}** 条（秒级本地直出）：", ""]
     for idx, t in enumerate(threads, 1):
         ago = t.get("ago") or t.get("last_ts") or ""
-        chat = t.get("chat_name") or t.get("chat_id") or ""
-        title = t.get("title") or t.get("summary") or "未命名任务"
-        summ = t.get("summary") or ""
+        chat = t.get("chat_name") or t.get("title_or_chat") or t.get("chat_id") or ""
+        title = t.get("title") or t.get("title_or_chat") or t.get("last_summary") or t.get("summary") or "未命名任务"
+        summ = t.get("last_summary") or t.get("summary") or ""
         extra = f" — {summ[:60]}" if summ and summ != title else ""
-        lines.append(f"{idx}. **{title}**（{chat}，{ago}）{extra}")
+        chat_part = f"{chat}，" if chat and chat != title else ""
+        lines.append(f"{idx}. **{title}**（{chat_part}{ago}）{extra}")
     return "近 48 小时活跃任务速览", "\n".join(lines)
 
 
@@ -334,7 +342,7 @@ def _probe_listener_live_status() -> Dict[str, Any]:
                 return {"ok": True, "label": "在线正常"}
         return {"ok": True, "label": "运行中"}
     except Exception:
-        return {"ok": True, "label": "运行中"}
+        return {"ok": False, "label": "探活异常(状态未知)"}
 
 
 def _probe_master_session_status(cfg: Dict[str, Any], timeout: float = 4.0) -> Dict[str, Any]:
@@ -438,6 +446,32 @@ def _format_today_digest_reply(
         return "今日动态速览", "今天暂未记录到已完成的飞书外发进展。"
     lines = [f"今天（{today_prefix}）最新 **{len(items)}** 项动态（秒级本地直出）：", ""] + items
     return f"今日进展速览 · {today_prefix}", "\n".join(lines)
+
+
+def _format_recent_decisions_reply(
+    memory_md_path: Path = router_state.MEMORY_MD_FILE,
+) -> Optional[Tuple[str, str]]:
+    if not memory_md_path.is_file():
+        return None
+    lines_out: List[str] = []
+    in_section = False
+    try:
+        for raw in memory_md_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            s = raw.strip()
+            if s.startswith("### 近期关键拍板"):
+                in_section = True
+                continue
+            if in_section:
+                if s.startswith("### ") or s.startswith("<!--"):
+                    break
+                if s.startswith("- "):
+                    lines_out.append(s)
+    except Exception:
+        return None
+    if not lines_out:
+        return "近期拍板记录", "近期自动整理的记忆中暂无新增拍板记录。"
+    body = "\n".join([f"最近 **{len(lines_out)}** 条关键拍板与放行记录（本地秒出）：", ""] + lines_out[:10])
+    return "近期拍板与放行速览", body
 
 
 def _call_fast_llm_qa(
@@ -643,6 +677,8 @@ def try_handle_event(
                 rendered = _format_router_health_reply(cfg)
             elif cmd_kind == "today_digest":
                 rendered = _format_today_digest_reply(cfg)
+            elif cmd_kind == "recent_decisions":
+                rendered = _format_recent_decisions_reply(memory_md_path=memory_md_path)
             elif cmd_kind == "ping_probe":
                 rendered = _format_ping_probe_reply(cfg)
             elif cmd_kind == "search_memory":

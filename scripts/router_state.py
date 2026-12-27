@@ -24,7 +24,7 @@ import sqlite3
 import subprocess
 import sys
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -39,6 +39,11 @@ import identity_policy  # noqa: E402
 import larkx_watch  # noqa: E402
 import memory_provider  # noqa: E402
 import platform_compat  # noqa: E402
+
+try:
+    import state_ledger  # noqa: E402
+except Exception:
+    state_ledger = None  # type: ignore[assignment]
 
 STATE_DIR = avatar_paths.get_state_dir()
 CONFIG_PATH = avatar_paths.get_config_path()
@@ -743,6 +748,10 @@ def _excluded_master_threads(cfg: Dict[str, Any]) -> Set[str]:
     master_tid = str(cfg.get("master_thread_id") or "").strip()
     if master_tid:
         excluded.add(master_tid)
+    for rtid in (cfg.get("retired_master_thread_ids") or []):
+        s = str(rtid or "").strip()
+        if s:
+            excluded.add(s)
     for r in (cfg.get("direct_webhook_routes") or []):
         if isinstance(r, dict):
             dtid = str(r.get("dispatcher_thread_id") or "").strip()
@@ -750,6 +759,44 @@ def _excluded_master_threads(cfg: Dict[str, Any]) -> Set[str]:
             if dtid and dtid != ttid:
                 excluded.add(dtid)
     return excluded
+
+
+def resolve_thread_alias(tid: str, cfg: Optional[Dict[str, Any]] = None) -> str:
+    """Resolve rotated old thread IDs to their live successor thread ID (chained with cycle guard)."""
+    cur = str(tid or "").strip()
+    if not cur or not isinstance(cfg, dict):
+        return cur
+    aliases: Dict[str, str] = {}
+    raw_aliases = cfg.get("thread_aliases")
+    if isinstance(raw_aliases, dict):
+        for k, v in raw_aliases.items():
+            ks, vs = str(k or "").strip(), str(v or "").strip()
+            if ks and vs and ks != vs:
+                aliases[ks] = vs
+    # Fallback: also derive aliases from lane_rotations.lanes.*.previous_thread_id
+    lr_cfg = cfg.get("lane_rotations")
+    if isinstance(lr_cfg, dict) and isinstance(lr_cfg.get("lanes"), dict):
+        routes_by_name = {
+            str(r.get("name") or ""): str(r.get("target_thread_id") or "").strip()
+            for r in (cfg.get("direct_webhook_routes") or [])
+            if isinstance(r, dict)
+        }
+        pmo_tid = str((cfg.get("pmo_collaboration") or {}).get("pmo_thread_id") or "").strip()
+        for lname, lspec in lr_cfg["lanes"].items():
+            if not isinstance(lspec, dict):
+                continue
+            prev = str(lspec.get("previous_thread_id") or "").strip()
+            live = pmo_tid if lname == "pmo" else routes_by_name.get(lname, "")
+            if prev and live and prev != live and prev not in aliases:
+                aliases[prev] = live
+    visited: Set[str] = {cur}
+    for _ in range(10):
+        nxt = aliases.get(cur)
+        if not nxt or nxt in visited:
+            break
+        visited.add(nxt)
+        cur = nxt
+    return cur
 
 
 def _is_non_worker_source_thread(tid: str, excluded: Set[str]) -> bool:
@@ -1676,14 +1723,17 @@ def _load_open_task_cards_summary(path: Path = TASK_CARDS_FILE, limit: int = 10)
     waiting: List[Dict[str, str]] = []
     blocked: List[Dict[str, str]] = []
     in_prog: List[Dict[str, str]] = []
-    for c in cards:
-        if not isinstance(c, dict):
-            continue
+    sorted_cards = sorted(
+        [c for c in cards if isinstance(c, dict)],
+        key=lambda c: str(c.get("updated_at") or c.get("created_at") or ""),
+        reverse=True,
+    )
+    for c in sorted_cards:
         st = str(c.get("status") or "").strip().lower()
-        if st in ("done", "closed", "cancelled", "archived"):
+        if st in ("done", "closed", "cancelled", "archived", "stale"):
             continue
         brief = {
-            "id": str(c.get("id") or ""),
+            "id": str(c.get("card_id") or c.get("id") or ""),
             "title": str(c.get("title") or "")[:70],
             "owner": str(c.get("owner_label") or c.get("owner") or "")[:40],
             "waiting_for": str(c.get("waiting_for") or "")[:80],
@@ -2222,7 +2272,109 @@ def _upsert_topic_binding(
                 filtered = dict(sorted_items)
 
             _save_json_atomic(BINDINGS_FILE, {"bindings": filtered, "updated_at": now_iso})
+            if state_ledger is not None:
+                try:
+                    state_ledger.upsert_binding(
+                        key,
+                        thread_id,
+                        project_id=project_id or "",
+                        chat_id=chat_id or "",
+                        title=title or "",
+                        updated_ts=now_ts,
+                        updated_at=now_iso,
+                    )
+                except Exception:
+                    pass
             return {"ok": True, "key": key, "thread_id": thread_id, "total_bindings": len(filtered)}
+
+
+def _touch_topic_bindings(keys: List[str], bindings_file: Path = BINDINGS_FILE) -> int:
+    """Refresh updated_ts/updated_at for active topic bindings so 14d TTL never evicts active topics."""
+    unique_keys = [k for k in dict.fromkeys(keys) if k and k.startswith("topic:")]
+    if not unique_keys or not bindings_file.is_file():
+        return 0
+    lock_path = bindings_file.with_suffix(".lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock_path, "a+", encoding="utf-8") as lf:
+        with platform_compat.file_lock(lf, exclusive=True):
+            data = _load_json(bindings_file, {"bindings": {}})
+            bindings = data.get("bindings") if isinstance(data, dict) else {}
+            if not isinstance(bindings, dict):
+                return 0
+            now_ts = int(time.time())
+            now_iso = datetime.now().isoformat(timespec="seconds")
+            touched = 0
+            for k in unique_keys:
+                entry = bindings.get(k)
+                if isinstance(entry, dict):
+                    entry["updated_ts"] = now_ts
+                    entry["updated_at"] = now_iso
+                    touched += 1
+            if touched > 0:
+                _save_json_atomic(bindings_file, {"bindings": bindings, "updated_at": now_iso})
+                if state_ledger is not None and bindings_file == BINDINGS_FILE:
+                    try:
+                        state_ledger.touch_bindings(unique_keys)
+                    except Exception:
+                        pass
+            return touched
+
+
+def prune_stale_bindings(
+    stale_days: float = 14.0,
+    *,
+    dry_run: bool = False,
+    bindings_file: Path = BINDINGS_FILE,
+) -> Dict[str, Any]:
+    """Remove topic auto-bindings inactive for more than `stale_days` days."""
+    if not bindings_file.is_file():
+        return {"ok": True, "pruned_count": 0, "remaining_count": 0, "pruned_keys": []}
+    cutoff = datetime.now() - timedelta(days=max(1.0, float(stale_days)))
+    lock_path = bindings_file.with_suffix(".lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    pruned_keys: List[str] = []
+    remaining_count = 0
+    with open(lock_path, "a+", encoding="utf-8") as lf:
+        with platform_compat.file_lock(lf, exclusive=True):
+            data = _load_json(bindings_file, {"bindings": {}})
+            bmap = data.get("bindings") if isinstance(data, dict) and isinstance(data.get("bindings"), dict) else {}
+            kept: Dict[str, Any] = {}
+            for k, val in bmap.items():
+                if not isinstance(val, dict):
+                    pruned_keys.append(k)
+                    continue
+                ts_raw = str(val.get("updated_at") or val.get("created_at") or "").strip()
+                dt: Optional[datetime] = None
+                if ts_raw:
+                    try:
+                        dt = datetime.fromisoformat(ts_raw.replace("Z", "+00:00"))
+                        if dt.tzinfo is not None:
+                            dt = dt.astimezone().replace(tzinfo=None)
+                    except Exception:
+                        dt = None
+                if dt is not None and dt < cutoff:
+                    pruned_keys.append(k)
+                else:
+                    kept[k] = val
+            remaining_count = len(kept)
+            if pruned_keys and not dry_run:
+                data["bindings"] = kept
+                data["updated_at"] = datetime.now().isoformat(timespec="seconds")
+                _save_json_atomic(bindings_file, data)
+    return {
+        "ok": True,
+        "dry_run": dry_run,
+        "stale_days": stale_days,
+        "pruned_count": len(pruned_keys),
+        "remaining_count": remaining_count,
+        "pruned_keys": pruned_keys[:30],
+    }
+
+
+def cmd_prune_bindings(args: argparse.Namespace) -> int:
+    res = prune_stale_bindings(stale_days=float(args.stale_days), dry_run=bool(args.dry_run))
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0
 
 
 def cmd_bind(args: argparse.Namespace) -> int:
@@ -2958,13 +3110,32 @@ def dispatch_bound_lane(
             skipped_guarded += 1
             continue
         bound = ev.get("bound") if isinstance(ev.get("bound"), dict) else None
+        used_static_fallback = False
         if bound is None and static_target is not None:
             bound = dict(static_target)
             ev["bound"] = bound
-        tid = str((bound or {}).get("thread_id") or "").strip()
+            used_static_fallback = True
+        raw_tid = str((bound or {}).get("thread_id") or "").strip()
+        tid = resolve_thread_alias(raw_tid, cfg)
+        if tid != raw_tid and isinstance(bound, dict):
+            bound["thread_id"] = tid
+            bound["resolved_from_alias"] = raw_tid
         if not tid or tid in excluded:
             fallback_evs.append(ev)
             continue
+        if used_static_fallback and not dry_run:
+            bkey = str(ev.get("binding_key") or "").strip()
+            if bkey.startswith("topic:"):
+                try:
+                    _upsert_topic_binding(
+                        key=bkey,
+                        thread_id=tid,
+                        project_id=str(bound.get("project_id") or ""),
+                        chat_id=str(ev.get("chat_id") or ""),
+                        title=str((ev.get("content") or "").replace("\n", " ").strip()[:36] or bound.get("title") or lane),
+                    )
+                except Exception:
+                    pass
         grouped.setdefault(tid, []).append(ev)
 
     if send_fn is None:
@@ -2984,17 +3155,68 @@ def dispatch_bound_lane(
 
         send_fn = _default_send
 
+    is_default_state_dir = proc_path.parent.resolve() == STATE_DIR.resolve()
+    sent_dedupe_path = proc_path.parent / "zero-hop-sent-dedupe.json"
+    now_mono_wall = time.time()
+    sent_cache: Dict[str, float] = {}
+    if not dry_run:
+        raw_cache = _load_json(sent_dedupe_path, {})
+        if isinstance(raw_cache, dict):
+            sent_cache = {
+                k: float(v)
+                for k, v in raw_cache.items()
+                if isinstance(v, (int, float)) and (now_mono_wall - float(v)) < 300.0
+            }
+    sent_cache_dirty = False
+
     dispatched: List[Dict[str, Any]] = []
     transient_failures: List[Dict[str, Any]] = []
+    touched_bkeys: List[str] = []
     for tid, evs in grouped.items():
-        msg_body = _format_bound_topic_dispatch_message(tid, evs, cfg=cfg)
+        pending_evs: List[Dict[str, Any]] = []
+        for e in evs:
+            ev_mid = str(e.get("msg_id") or "").strip()
+            dedupe_k = f"{tid}|{ev_mid or e.get('id') or e.get('reaction_id') or ''}"
+            if not dry_run and (
+                dedupe_k in sent_cache
+                or (
+                    is_default_state_dir
+                    and state_ledger is not None
+                    and ev_mid
+                    and state_ledger.was_delivered_recently(tid, ev_mid, window_secs=300.0)
+                )
+            ):
+                continue
+            pending_evs.append(e)
+        if not pending_evs:
+            dispatched.append({"thread_id": tid, "count": 0, "skipped_duplicate": len(evs)})
+            continue
+        msg_body = _format_bound_topic_dispatch_message(tid, pending_evs, cfg=cfg)
         if dry_run:
-            dispatched.append({"thread_id": tid, "count": len(evs), "dry_run": True})
+            dispatched.append({"thread_id": tid, "count": len(pending_evs), "dry_run": True})
             continue
         ok, res, err = send_fn(tid, msg_body)
         if ok:
-            dispatched.append({"thread_id": tid, "count": len(evs), "run_id": res.get("runId"), "status": res.get("status")})
-            mids = [str(e.get("msg_id") or "").strip() for e in evs if str(e.get("msg_id") or "").strip()]
+            dispatched.append({"thread_id": tid, "count": len(pending_evs), "run_id": res.get("runId"), "status": res.get("status")})
+            for e in pending_evs:
+                dedupe_k = f"{tid}|{e.get('msg_id') or e.get('id') or e.get('reaction_id') or ''}"
+                sent_cache[dedupe_k] = now_mono_wall
+                sent_cache_dirty = True
+                bk = str(e.get("binding_key") or "").strip()
+                if bk.startswith("topic:"):
+                    touched_bkeys.append(bk)
+            mids = [str(e.get("msg_id") or "").strip() for e in pending_evs if str(e.get("msg_id") or "").strip()]
+            if is_default_state_dir and state_ledger is not None:
+                try:
+                    state_ledger.record_delivery(
+                        lane,
+                        tid,
+                        mids,
+                        status="dispatched",
+                        run_id=str(res.get("runId") or "") if isinstance(res, dict) else "",
+                    )
+                except Exception:
+                    pass
             record_span_events(
                 "zero_hop_dispatched" if daemon_zero_hop else "dispatched",
                 lane,
@@ -3003,14 +3225,25 @@ def dispatch_bound_lane(
                 trace_path=span_trace_path,
             )
         elif daemon_zero_hop and not _is_permanent_thread_error(err):
-            transient_failures.append({"thread_id": tid, "count": len(evs), "error": err})
+            transient_failures.append({"thread_id": tid, "count": len(pending_evs), "error": err})
         else:
-            for e in evs:
+            for e in pending_evs:
                 bkey = str(e.get("binding_key") or "")
                 if bkey.startswith("topic:"):
                     _remove_auto_topic_binding(bkey)
                 fallback_evs.append(e)
-            dispatched.append({"thread_id": tid, "count": len(evs), "error": err, "fell_back_to_main_inbox": True})
+            dispatched.append({"thread_id": tid, "count": len(pending_evs), "error": err, "fell_back_to_main_inbox": True})
+
+    if sent_cache_dirty:
+        try:
+            _save_json_atomic(sent_dedupe_path, sent_cache)
+        except Exception:
+            pass
+    if touched_bkeys and not dry_run:
+        try:
+            _touch_topic_bindings(touched_bkeys)
+        except Exception:
+            pass
 
     if transient_failures:
         return {
@@ -3234,6 +3467,11 @@ def main() -> int:
     p_disp.add_argument("--lane", required=True)
     p_disp.add_argument("--dry-run", action="store_true")
     p_disp.set_defaults(func=cmd_dispatch_bound)
+
+    p_prune = sub.add_parser("prune-bindings", help="Prune inactive topic bindings older than --stale-days")
+    p_prune.add_argument("--stale-days", type=float, default=14.0)
+    p_prune.add_argument("--dry-run", action="store_true")
+    p_prune.set_defaults(func=cmd_prune_bindings)
 
     p_ack = sub.add_parser("ack", help="Advance lane processed cursor and tail-check for new events")
     p_ack.add_argument("--lane", required=True)

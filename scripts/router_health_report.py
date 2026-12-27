@@ -15,7 +15,7 @@ Reads local logs & state files (strictly read-only) for the last N hours and out
 from __future__ import annotations
 
 import argparse
-from collections import Counter
+from collections import Counter, defaultdict
 import json
 import os
 import re
@@ -511,21 +511,64 @@ def _audit_unreplied_events(
     now: datetime,
     q_events: Dict[str, Dict[str, Any]],
     dispatch_records: List[Dict[str, Any]],
+    owner_dm_chat_ids: Optional[Set[str]] = None,
 ) -> Dict[str, Any]:
     replied_ids: Set[str] = set()
     replied_roots: Set[str] = set()
+    dispatches_by_chat: Dict[str, List[float]] = defaultdict(list)
+    owner_dm_dispatch_ts: List[float] = []
+    owner_chats = {str(x).strip() for x in (owner_dm_chat_ids or set()) if str(x).strip()}
     for d in dispatch_records:
         for k in ("reply_to", "om_reply_to"):
             v = str(d.get(k) or "").strip()
             if v:
                 replied_ids.add(v)
+        for extra_k in ("related_msg_ids", "reply_to_extra"):
+            extra_v = d.get(extra_k)
+            if isinstance(extra_v, list):
+                for item in extra_v:
+                    s = str(item or "").strip()
+                    if s:
+                        replied_ids.add(s)
         rt = str(d.get("root_id") or "").strip()
         if rt:
             replied_roots.add(rt)
+        dts = d.get("_ts_dt")
+        if not isinstance(dts, datetime):
+            ts_raw = str(d.get("ts") or "")
+            if ts_raw:
+                dts = _parse_dt(ts_raw)
+        if isinstance(dts, datetime):
+            ep = dts.timestamp()
+            for ck in ("chat_id", "oc_chat_id", "origin_chat_id"):
+                cv = str(d.get(ck) or "").strip()
+                if cv:
+                    dispatches_by_chat[cv].append(ep)
+            if (owner_chats and str(d.get("chat_id") or "").strip() in owner_chats) or str(
+                d.get("mode") or ""
+            ).startswith("owner_bot_dm"):
+                owner_dm_dispatch_ts.append(ep)
+
+    sys_noise_names = {
+        "Pin了",
+        "多维表格助手",
+        "日历助手",
+        "假勤",
+        "账号安全中心",
+        "飞书团队",
+        "云文档助手",
+        "飞书日历",
+        "审批",
+        "考勤打卡",
+        "飞书问卷",
+        "投票助手",
+    }
 
     cutoff = now - timedelta(minutes=15)
     queued_in_window = 0
-    matched_replied = 0
+    matched_exact = 0
+    matched_coalesced_or_cross_chat = 0
+    suppressed_system_noise = 0
     by_lane_unreplied: Counter[str] = Counter()
     unreplied_samples: List[Dict[str, Any]] = []
 
@@ -536,9 +579,28 @@ def _audit_unreplied_events(
         if str(ev.get("event_kind") or "") == "reaction" or str(ev.get("content") or "").startswith("[REACTION:"):
             continue
         queued_in_window += 1
+        chat_name = str(ev.get("chat_name") or "").strip()
+        sender = str(ev.get("sender") or ev.get("sender_name") or "").strip()
+        if chat_name in sys_noise_names or sender in sys_noise_names:
+            suppressed_system_noise += 1
+            continue
+
         root_id = str(ev.get("root_id") or "").strip()
         if mid in replied_ids or (root_id and root_id in replied_roots):
-            matched_replied += 1
+            matched_exact += 1
+            continue
+
+        ev_ep = dt.timestamp()
+        cid = str(ev.get("chat_id") or "").strip()
+        coalesced_hit = any(0.0 <= (dep - ev_ep) <= 900.0 for dep in dispatches_by_chat.get(cid, []))
+        gate_cat = str((ev.get("gate") or {}).get("category") or "") if isinstance(ev.get("gate"), dict) else ""
+        cross_chat_hit = (
+            not coalesced_hit
+            and gate_cat == "owner_ai_summon"
+            and any(0.0 <= (dep - ev_ep) <= 3600.0 for dep in owner_dm_dispatch_ts)
+        )
+        if coalesced_hit or cross_chat_hit:
+            matched_coalesced_or_cross_chat += 1
         else:
             lane = str(ev.get("_lane") or "unknown")
             by_lane_unreplied[lane] += 1
@@ -547,20 +609,25 @@ def _audit_unreplied_events(
                     {
                         "time": str(ev.get("time") or ""),
                         "lane": lane,
-                        "chat_name": str(ev.get("chat_name") or ""),
-                        "sender": str(ev.get("sender") or ev.get("sender_name") or ""),
+                        "chat_name": chat_name,
+                        "sender": sender,
                         "msg_id": mid,
                         "snippet": str(ev.get("content") or "")[:60],
                     }
                 )
 
+    matched_total = matched_exact + matched_coalesced_or_cross_chat
+    potentially_unreplied = max(0, queued_in_window - matched_total - suppressed_system_noise)
     return {
         "queued_non_reaction_events": queued_in_window,
-        "matched_replied": matched_replied,
-        "potentially_unreplied_count": queued_in_window - matched_replied,
+        "matched_replied": matched_total,
+        "matched_exact": matched_exact,
+        "matched_coalesced_or_cross_chat": matched_coalesced_or_cross_chat,
+        "suppressed_system_noise": suppressed_system_noise,
+        "potentially_unreplied_count": potentially_unreplied,
         "by_lane_unreplied": dict(by_lane_unreplied),
         "samples": unreplied_samples,
-        "note": "含主人主动接管(live_chat_guard)或合并回复/无需回复的正常静默样本，巡检时需人工/只读二次甄别真漏回。",
+        "note": "已自动扣除连发合并回复(15m内同会话)、跨会话私发交付与系统通知号噪声；残余样本含主人主动接管(live_chat_guard)与正常静默项。",
     }
 
 
@@ -781,6 +848,7 @@ def build_report(hours: float = 24.0, deep: bool = False) -> Dict[str, Any]:
         "execution_s": [],
     }
 
+    instant_ack_latencies: List[float] = []
     if DISPATCH_LOG.is_file():
         all_dispatch_lines = DISPATCH_LOG.read_text(encoding="utf-8", errors="ignore").splitlines()
         scan_dispatch_lines = all_dispatch_lines if full_scan else all_dispatch_lines[-1000:]
@@ -798,8 +866,11 @@ def build_report(hours: float = 24.0, deep: bool = False) -> Dict[str, Any]:
             dispatch_records.append(d)
             src = str(d.get("source_thread") or "").strip()
             rto = str(d.get("reply_to") or "").strip()
+            is_instant_ack = src.startswith("daemon:instant_ack") or bool(d.get("is_instant_ack"))
 
-            if src.startswith("fast_l0:"):
+            if is_instant_ack:
+                tier = "instant_ack"
+            elif src.startswith("fast_l0:"):
                 tier = "l0_fast"
             elif master_tid and src == master_tid:
                 tier = "l1_master_direct"
@@ -807,7 +878,7 @@ def build_report(hours: float = 24.0, deep: bool = False) -> Dict[str, Any]:
                 tier = "l2_worker_or_lane"
             else:
                 tier = "unmatched_proactive"
-            tier_counts[tier] += 1
+            tier_counts[tier] = tier_counts.get(tier, 0) + 1
 
             if rto and rto in q_events:
                 ev = q_events[rto]
@@ -815,6 +886,9 @@ def build_report(hours: float = 24.0, deep: bool = False) -> Dict[str, Any]:
                 if isinstance(msg_dt, datetime):
                     total_s = (rep_dt - msg_dt).total_seconds()
                     if 0 <= total_s <= 3600:
+                        if is_instant_ack:
+                            instant_ack_latencies.append(total_s)
+                            continue
                         lane = str(ev.get("_lane") or "unknown")
                         lane_latencies.setdefault(lane, []).append(total_s)
                         samples.append(
@@ -875,6 +949,22 @@ def build_report(hours: float = 24.0, deep: bool = False) -> Dict[str, Any]:
     day_index = max(1, (now.date() - obs_start).days + 1)
 
     stage_summary = {k: _summarize_stage_values(v) for k, v in stage_buckets.items()}
+    ack_sorted = sorted(instant_ack_latencies)
+    ledger_stats: Dict[str, Any] = {}
+    try:
+        import state_ledger  # noqa: WPS433
+
+        ledger_stats = state_ledger.get_ledger_stats()
+    except Exception:
+        ledger_stats = {}
+
+    dm_cfg = cfg.get("owner_bot_dm") if isinstance(cfg.get("owner_bot_dm"), dict) else {}
+    owner_dm_chats: Set[str] = {str(x).strip() for x in (dm_cfg.get("chat_ids") or []) if str(x).strip()}
+    if str(dm_cfg.get("chat_id") or "").strip():
+        owner_dm_chats.add(str(dm_cfg["chat_id"]).strip())
+    if str(dm_cfg.get("oc_chat_id") or "").strip():
+        owner_dm_chats.add(str(dm_cfg["oc_chat_id"]).strip())
+
     report: Dict[str, Any] = {
         "generated_at": now.isoformat(timespec="seconds"),
         "window_hours": hours,
@@ -887,11 +977,19 @@ def build_report(hours: float = 24.0, deep: bool = False) -> Dict[str, Any]:
         "master_thread_id": master_tid,
         "overall_latency": {
             "matched_samples": len(all_totals),
+            "excludes_instant_ack": True,
             "min_s": round(all_totals[0], 1) if all_totals else None,
             "p50_s": _percentile(all_totals, 0.50),
             "p90_s": _percentile(all_totals, 0.90),
             "max_s": round(all_totals[-1], 1) if all_totals else None,
         },
+        "instant_ack_latency": {
+            "matched_samples": len(ack_sorted),
+            "min_s": round(ack_sorted[0], 1) if ack_sorted else None,
+            "p50_s": _percentile(ack_sorted, 0.50),
+            "p90_s": _percentile(ack_sorted, 0.90),
+        },
+        "ledger_health": ledger_stats,
         "by_lane_latency": by_lane_summary,
         "stage_latency_breakdown": stage_summary,
         "tier_counts": tier_counts,
@@ -903,7 +1001,9 @@ def build_report(hours: float = 24.0, deep: bool = False) -> Dict[str, Any]:
         report["slowest_top10"] = slowest
         report["deep_audit"] = {
             "daily_trend": _build_daily_trend(samples, dispatch_records, daemon_daily),
-            "unreplied_audit": _audit_unreplied_events(since, now, q_events, dispatch_records),
+            "unreplied_audit": _audit_unreplied_events(
+                since, now, q_events, dispatch_records, owner_dm_chat_ids=owner_dm_chats
+            ),
             "decision_gate_audit": _audit_decision_gate(since, log_path=gate_log_path),
             "channel_and_security_audit": _audit_channels_and_security(dispatch_records, daemon_stats),
             "decision_card_audit": _audit_decision_cards(since, dispatch_records),

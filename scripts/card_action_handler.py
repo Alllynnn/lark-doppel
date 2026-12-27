@@ -831,6 +831,113 @@ def _handle_bot_p2p_approval_action(
     }
 
 
+try:
+    import state_ledger  # noqa: E402
+except Exception:
+    state_ledger = None  # type: ignore[assignment]
+
+CARD_ACTION_STATE_FILE = avatar_paths.get_state_dir() / "card-action-state.json"
+CARD_ACTION_STATE_TTL_SECS = 7 * 86400
+_STATE_FILE_UNSET = object()
+
+
+def _card_state_is_completed(
+    event_id: str,
+    message_id: str,
+    state_file: Path = CARD_ACTION_STATE_FILE,
+) -> Optional[str]:
+    """Check persistent card action state (SQLite ledger + JSON mirror) for already-processed event or decided card."""
+    if not event_id and not message_id:
+        return None
+    if state_ledger is not None and state_file == CARD_ACTION_STATE_FILE:
+        hit = state_ledger.is_decision_completed(event_id, message_id, ttl_secs=CARD_ACTION_STATE_TTL_SECS)
+        if hit:
+            return hit
+    if not state_file.is_file():
+        return None
+    try:
+        data = json.loads(state_file.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return None
+        now_ts = time.time()
+        ev_map = data.get("events") if isinstance(data.get("events"), dict) else {}
+        msg_map = data.get("messages") if isinstance(data.get("messages"), dict) else {}
+        if event_id and event_id in ev_map and (now_ts - float(ev_map[event_id])) < CARD_ACTION_STATE_TTL_SECS:
+            return "duplicate_event"
+        if message_id and message_id in msg_map:
+            rec = msg_map[message_id]
+            ts = float(rec.get("ts") or 0) if isinstance(rec, dict) else float(rec or 0)
+            if (now_ts - ts) < CARD_ACTION_STATE_TTL_SECS:
+                return "card_already_decided"
+    except Exception:
+        return None
+    return None
+
+
+def _card_state_commit(
+    event_id: str,
+    message_id: str,
+    action_code: str,
+    target_tid: str,
+    state_file: Path = CARD_ACTION_STATE_FILE,
+) -> None:
+    """Persistently record successful card action dispatch (event_id + terminal message_id)."""
+    lock_file = state_file.with_suffix(".lock")
+    try:
+        state_file.parent.mkdir(parents=True, exist_ok=True)
+        with open(lock_file, "a+", encoding="utf-8") as lf:
+            with platform_compat.file_lock(lf, exclusive=True):
+                data: Dict[str, Any] = {}
+                if state_file.is_file():
+                    try:
+                        loaded = json.loads(state_file.read_text(encoding="utf-8"))
+                        if isinstance(loaded, dict):
+                            data = loaded
+                    except Exception:
+                        data = {}
+                now_ts = time.time()
+                cutoff = now_ts - CARD_ACTION_STATE_TTL_SECS
+                ev_map = {
+                    k: float(v)
+                    for k, v in (data.get("events") or {}).items()
+                    if isinstance(v, (int, float)) and float(v) >= cutoff
+                }
+                msg_map = {
+                    k: v
+                    for k, v in (data.get("messages") or {}).items()
+                    if (float(v.get("ts") or 0) if isinstance(v, dict) else float(v or 0)) >= cutoff
+                }
+                if event_id:
+                    ev_map[event_id] = now_ts
+                if message_id:
+                    msg_map[message_id] = {
+                        "ts": now_ts,
+                        "action": action_code,
+                        "target_thread": target_tid,
+                    }
+                if len(ev_map) > 2000:
+                    ev_map = dict(sorted(ev_map.items(), key=lambda kv: kv[1], reverse=True)[:2000])
+                if len(msg_map) > 2000:
+                    msg_map = dict(
+                        sorted(
+                            msg_map.items(),
+                            key=lambda kv: float(kv[1].get("ts") or 0) if isinstance(kv[1], dict) else 0.0,
+                            reverse=True,
+                        )[:2000]
+                    )
+                router_state._save_json_atomic(state_file, {"events": ev_map, "messages": msg_map})
+                if state_ledger is not None and state_file == CARD_ACTION_STATE_FILE:
+                    state_ledger.record_decision(
+                        message_id=message_id,
+                        event_id=event_id,
+                        action_code=action_code,
+                        target_thread=target_tid,
+                        status="dispatched",
+                    )
+    except Exception:
+        pass
+
+
 def handle_card_action_event(
     event: Dict[str, Any],
     cfg: Dict[str, Any],
@@ -838,15 +945,19 @@ def handle_card_action_event(
     send_fn: Optional[Callable[[str, str], Tuple[bool, Dict[str, Any], str]]] = None,
     update_card_fn: Optional[Callable[[str, str, str, str], Tuple[bool, str]]] = None,
     seen_event_ids: Optional[Set[str]] = None,
+    state_file: Any = _STATE_FILE_UNSET,
 ) -> Dict[str, Any]:
-    """Process one `card.action.trigger` event with strict owner authorization & zero-hop dispatch."""
+    """Process one `card.action.trigger` event with strict owner authorization, alias resolution & persistent idempotency."""
+    if state_file is _STATE_FILE_UNSET:
+        eff_state_file: Optional[Path] = (
+            (avatar_paths.get_state_dir() / "card-action-state.json") if send_fn is None else None
+        )
+    else:
+        eff_state_file = Path(state_file) if state_file is not None else None
+
     event_id = str(event.get("event_id") or "").strip()
-    if seen_event_ids is not None and event_id:
-        if event_id in seen_event_ids:
-            return {"ok": True, "action": "skip", "reason": "duplicate_event", "event_id": event_id}
-        if len(seen_event_ids) >= SEEN_EVENTS_LIMIT:
-            seen_event_ids.clear()
-        seen_event_ids.add(event_id)
+    if seen_event_ids is not None and event_id and event_id in seen_event_ids:
+        return {"ok": True, "action": "skip", "reason": "duplicate_event", "event_id": event_id}
 
     op_oid = _extract_operator_open_id(event)
     allowed = _authorized_operator_ids(cfg)
@@ -965,6 +1076,23 @@ def handle_card_action_event(
             message_id=message_id,
             update_card_fn=update_card_fn,
         )
+
+    # Persistent idempotency & single-decision guard (checked before dispatch, committed only after success).
+    # For the persistent multi-item Review Workbench card, scope message idempotency to `message_id:wb_item_id`.
+    state_msg_key = f"{message_id}:{wb_item_id}" if (message_id and wb_item_id) else message_id
+    if eff_state_file is not None:
+        dup_reason = _card_state_is_completed(event_id, state_msg_key, state_file=eff_state_file)
+        if dup_reason:
+            return {
+                "ok": True,
+                "action": "skip",
+                "reason": dup_reason,
+                "event_id": event_id,
+                "message_id": message_id,
+            }
+
+    # Resolve rotated thread aliases before validating & dispatching
+    target_tid = router_state.resolve_thread_alias(target_tid, cfg)
 
     excluded = router_state._excluded_master_threads(cfg)
     if router_state._is_non_worker_source_thread(target_tid, excluded):
@@ -1103,6 +1231,19 @@ def handle_card_action_event(
 
     ok, res, err = send_fn(target_tid, dispatch_msg)
     if not ok:
+        # Surface dispatch failure visibly on standalone cards so owner knows to retry (do NOT commit idempotency state)
+        if not wb_item_id:
+            try:
+                upd_fn = update_card_fn or _default_update_card
+                _invoke_update_card_fn(
+                    upd_fn,
+                    token,
+                    message_id,
+                    f"⚠️ **指令未送达执行线程，请稍后重试**\n- 点击项：{label}\n- 原因：{str(err or 'dispatch_failed')[:160]}",
+                    f"⚠️ 投递失败 · {str(val.get('card_title') or '请示卡片')}",
+                )
+            except Exception:
+                pass
         return {
             "ok": False,
             "action": "dispatch_failed",
@@ -1110,6 +1251,14 @@ def handle_card_action_event(
             "error": err,
             "event_id": event_id,
         }
+
+    # Commit idempotency state ONLY after dispatch succeeds
+    if seen_event_ids is not None and event_id:
+        if len(seen_event_ids) >= SEEN_EVENTS_LIMIT:
+            seen_event_ids.clear()
+        seen_event_ids.add(event_id)
+    if eff_state_file is not None:
+        _card_state_commit(event_id, state_msg_key, action_code, target_tid, state_file=eff_state_file)
 
     if message_id:
         router_state.record_span_events(
