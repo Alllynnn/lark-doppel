@@ -145,6 +145,41 @@ class TestMemoryProvider(unittest.TestCase):
         self.assertEqual(p_down.search("anything", limit=3), [])
         self.assertFalse(p_down.health_check()["ok"])
 
+    def test_distinct_facts_in_one_document(self) -> None:
+        def recall(*args, **kwargs):
+            return _FakeHTTPResp({"results": [
+                {"id": "fact-a", "document_id": "doc", "text": "First deadline"},
+                {"id": "fact-b", "document_id": "doc", "text": "New deadline, confirmed"},
+                {"id": "fact-a", "document_id": "doc", "text": "First deadline"},
+            ]})
+        p = memory_provider.HindsightMemoryProvider(
+            base_url="https://example.invalid", bank_id="demo", http_opener=recall,
+        )
+        hybrid = memory_provider.HybridMemoryProvider(memory_provider.NoopMemoryProvider(), p)
+        hits = hybrid.search("deadline", limit=3)
+        self.assertEqual(len(hits), 2)
+        self.assertEqual({h["metadata"]["memory_id"]: h["snippet"] for h in hits},
+                         {"fact-a": "First deadline", "fact-b": "New deadline, confirmed"})
+        self.assertTrue(all(h["path"].endswith("/doc") for h in hits))
+
+    def test_memory_id_normalization_and_blank_id_fallback(self) -> None:
+        def recall(*args, **kwargs):
+            return _FakeHTTPResp({"results": [
+                {"id": "  fact-1  ", "document_id": "doc-x", "text": "Fact 1"},
+                {"id": "fact-1", "document_id": "doc-x", "text": "Fact 1"},
+                {"id": "   ", "document_id": "doc-y", "text": "Blank id fallback"},
+            ]})
+        p = memory_provider.HindsightMemoryProvider(
+            base_url="https://example.invalid", bank_id="DemoBank", http_opener=recall,
+        )
+        hybrid = memory_provider.HybridMemoryProvider(memory_provider.NoopMemoryProvider(), p)
+        hits = hybrid.search("fact", limit=5)
+        self.assertEqual(len(hits), 2)
+        by_path = {h["path"]: h for h in hits}
+        self.assertEqual(by_path["hindsight://DemoBank/doc-x"]["metadata"].get("memory_id"), "fact-1")
+        self.assertNotIn("memory_id", by_path["hindsight://DemoBank/doc-y"].get("metadata") or {})
+
+
     def test_hybrid_provider_rrf_fusion_and_partial_degradation(self) -> None:
         class _StaticProvider(memory_provider.MemoryProvider):
             def __init__(self, mode_name: str, items: list[dict], fail: bool = False) -> None:

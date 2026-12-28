@@ -69,6 +69,13 @@ def _normalize_hit(
 
 
 def _dedup_key(hit: Dict[str, Any]) -> str:
+    meta = hit.get("metadata")
+    if hit.get("source") == "semantic" and isinstance(meta, dict):
+        mem_id = str(meta.get("memory_id") or "").strip()
+        if mem_id:
+            # A document can contain multiple independently correctable facts.
+            bank_id = str(meta.get("bank_id") or "").strip().lower()
+            return "fact:" + json.dumps([bank_id, mem_id], separators=(",", ":"), ensure_ascii=False)
     path = str(hit.get("path") or "").strip().lower()
     if path:
         return f"path:{path}"
@@ -358,6 +365,7 @@ class HindsightMemoryProvider(MemoryProvider):
                     if scores.get(key) is not None:
                         score_val = str(scores[key])
                         break
+            mem_id = str(item.get("id") or "").strip()
             hits.append(
                 _normalize_hit(
                     source="semantic",
@@ -366,7 +374,11 @@ class HindsightMemoryProvider(MemoryProvider):
                     path=f"hindsight://{self.bank_id}/{doc_id}",
                     score=score_val or str(idx),
                     occurred_at=occ,
-                    metadata={"bank_id": self.bank_id, "type": mtype} if mtype else {"bank_id": self.bank_id},
+                    metadata={
+                        "bank_id": self.bank_id,
+                        **({"type": mtype} if mtype else {}),
+                        **({"memory_id": mem_id} if mem_id else {}),
+                    },
                 )
             )
         return hits
