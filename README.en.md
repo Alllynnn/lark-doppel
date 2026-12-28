@@ -124,6 +124,7 @@ powershell -ExecutionPolicy Bypass -File deploy\register-windows-task.ps1 -Insta
 | Confirm-before-send for external chats | ✅ On | `permissions.auto_reply_feishu = false` (or `approval_mode = "card_button_only"`) |
 | Human-takeover guard (`live_chat_guard`) | ✅ On | `permissions.live_chat_guard.enabled = true` |
 | 3-Tab Review Workbench card | ✅ On | `interactive_cards.review_workbench.enabled = true` |
+| Owner DM event-level topic grouping | ✅ On | `owner_bot_dm.event_threading.enabled = true` (groups cards & follow-ups per task; supports `--topic-key` / `--new-topic`) |
 | Layer-1 0ms deterministic gate | ✅ On | `decision_gate.enabled = true` (add `GATE_API_KEY` for Layer-2 LLM) |
 | L0 instant local responder | ⚪ Opt-in | `fast_l0.enabled` |
 | Zero-hop topic / direct dispatch | ⚪ Opt-in | `fast_path.zero_hop_direct_dispatch.enabled` |

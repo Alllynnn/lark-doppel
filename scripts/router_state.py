@@ -38,6 +38,7 @@ import decision_gate  # noqa: E402
 import identity_policy  # noqa: E402
 import larkx_watch  # noqa: E402
 import memory_provider  # noqa: E402
+import owner_dm_topics  # noqa: E402
 import platform_compat  # noqa: E402
 
 try:
@@ -849,16 +850,18 @@ def resolve_reply_chain_target(
     dispatch_log_path: Optional[Path] = None,
     om_cache_path: Optional[Path] = None,
     allow_reroute_bypass: bool = False,
+    event_topics_path: Optional[Path] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Deterministically resolve the execution thread behind a quoted bot reply or P2P topic follow-up in Owner DM.
+    """Deterministically resolve the execution thread behind a topic reply or quoted bot reply in Owner DM.
 
-    Supports 4 layers so personal replies (numeric sent_msg_id), bot replies (`om_*`),
-    and multi-turn P2P topic replies (`position == -3` / `scope == 'topic'`) all resolve:
+    Supports 5 layers (fastest & most authoritative first):
+    0. `owner-dm-event-topics.json` O(1) lookup by numeric root_id, `om_*` root_id, child `om_*`, or `om-id-cache`
     1. Direct `sent_msg_id == ref_id` match in the dispatch log JSONL (`parent_id` then `root_id`)
-    2. `om-id-cache.json` lookup (`ref_id` -> `om_*`) matched against `sent_msg_id`
+    2. `om-id-cache.json` lookup (`ref_id` -> `om_*`) matched against `sent_msg_id` / `topic_root_om_id` / `om_reply_to`
     3. `messages.db` lookup of `ref_id` + same `chat_id` + `|dispatch_ts - create_time| <= 20s`
-       (with summary prefix disambiguation when multiple replies fall in the same window)
-    4. P2P topic fallback: match latest worker dispatch in the dispatch log with matching `root_id`
+       (auto-backfills numeric root mapping into `owner-dm-event-topics.json` on hit; also checks
+       `owner-dm-event-topics.json` timestamp+title fallback for older cards beyond 400 log lines)
+    4. P2P topic fallback: match latest worker dispatch with `root_id`/`reply_to`/`topic_root_om_id` == topic root
     """
     fp_cfg = cfg.get("fast_path") if isinstance(cfg.get("fast_path"), dict) else {}
     if not bool(fp_cfg.get("owner_dm_reply_direct", True)):
@@ -886,35 +889,99 @@ def resolve_reply_chain_target(
     if not allow_reroute_bypass and _REROUTE_INTENT_RE.search(content):
         return None
 
+    excluded = _excluded_master_threads(cfg)
+    om_file = om_cache_path or OM_ID_CACHE_FILE
+    om_data = _load_json(om_file, {})
+    om_map = om_data.get("map") if isinstance(om_data, dict) else {}
+
+    fallback_topics_dir = None
+    if om_cache_path is not None:
+        fallback_topics_dir = om_cache_path.parent
+    elif dispatch_log_path is not None:
+        fallback_topics_dir = dispatch_log_path.parent
+    eff_topics_path = owner_dm_topics.resolve_store_path(
+        cfg,
+        explicit_path=event_topics_path,
+        fallback_dir=fallback_topics_dir,
+    )
+    et_cfg = owner_dm_topics.get_event_threading_config(cfg)
+
+    def _build_hit_from_topic(rec: Dict[str, Any], matched_via: str, matched_ref: str) -> Optional[Dict[str, Any]]:
+        tid = resolve_thread_alias(str(rec.get("source_thread") or "").strip(), cfg)
+        if _is_non_worker_source_thread(tid, excluded):
+            return None
+        root_om = str(rec.get("root_om_id") or "").strip()
+        ev_tkey = str(rec.get("topic_key") or "").strip()
+        hit: Dict[str, Any] = {
+            "source": "owner_dm_reply_chain",
+            "binding_key": f"reply:{chat_id}:{matched_ref}",
+            "topic_key": raw_root_id if is_p2p_topic else "",
+            "thread_id": tid,
+            "project_id": "",
+            "chat_id": chat_id,
+            "parent_id": matched_ref,
+            "title": str(rec.get("title") or "")[:80],
+            "updated_at": str(rec.get("updated_at") or ""),
+            "matched_via": matched_via,
+        }
+        if root_om.startswith("om_"):
+            hit["topic_root_om_id"] = root_om
+        if ev_tkey:
+            hit["event_topic_key"] = ev_tkey
+        return hit
+
+    # Layer 0: Direct O(1) lookup in Owner DM event topic registry
+    for ref_id in ref_candidates:
+        trec = owner_dm_topics.lookup_by_ref(
+            ref_id,
+            om_map=om_map if isinstance(om_map, dict) else None,
+            chat_id=chat_id,
+            store_path=eff_topics_path,
+            ttl_secs=et_cfg["lookup_ttl_secs"],
+        )
+        if trec is not None:
+            hit = _build_hit_from_topic(trec, str(trec.get("matched_via") or "event_topic_registry"), ref_id)
+            if hit is not None:
+                return hit
+
     pmo_cfg = cfg.get("pmo_collaboration") or {}
     dlog = dispatch_log_path or Path(str(pmo_cfg.get("dispatch_log_file") or DISPATCH_LOG_FILE)).expanduser()
-    if not dlog.is_file():
-        return None
-
-    excluded = _excluded_master_threads(cfg)
-    try:
-        lines = dlog.read_text(encoding="utf-8", errors="ignore").splitlines()
-    except Exception:
-        return None
 
     # Scan recent 400 dispatch entries (covers multiple days while staying <5ms)
     recent_rows: List[Dict[str, Any]] = []
-    for line in reversed(lines[-400:]):
-        line = line.strip()
-        if not line:
-            continue
+    if dlog.is_file():
         try:
-            obj = json.loads(line)
+            lines = dlog.read_text(encoding="utf-8", errors="ignore").splitlines()
+            for line in reversed(lines[-400:]):
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except Exception:
+                    continue
+                if isinstance(obj, dict) and str(obj.get("mode") or "").strip() != "bot_card_patch":
+                    recent_rows.append(obj)
         except Exception:
-            continue
-        if isinstance(obj, dict) and str(obj.get("mode") or "").strip() != "bot_card_patch":
-            recent_rows.append(obj)
+            recent_rows = []
 
     def _build_hit(obj: Dict[str, Any], matched_via: str, matched_ref: str) -> Optional[Dict[str, Any]]:
-        tid = str(obj.get("source_thread") or "").strip()
+        tid = resolve_thread_alias(str(obj.get("source_thread") or "").strip(), cfg)
         if _is_non_worker_source_thread(tid, excluded):
             return None
-        return {
+        root_om = (
+            str(obj.get("topic_root_om_id") or "").strip()
+            or str(obj.get("om_reply_to") or "").strip()
+            or (
+                str(obj.get("sent_msg_id") or "").strip()
+                if str(obj.get("sent_msg_id") or "").strip().startswith("om_")
+                else ""
+            )
+        )
+        if root_om.startswith("om_"):
+            root_om = owner_dm_topics.resolve_canonical_root(root_om, store_path=eff_topics_path) or root_om
+        ev_tkey = str(obj.get("topic_key") or "").strip()
+        hit: Dict[str, Any] = {
             "source": "owner_dm_reply_chain",
             "binding_key": f"reply:{chat_id}:{matched_ref}",
             "topic_key": raw_root_id if is_p2p_topic else "",
@@ -926,10 +993,11 @@ def resolve_reply_chain_target(
             "updated_at": str(obj.get("ts") or ""),
             "matched_via": matched_via,
         }
-
-    om_file = om_cache_path or OM_ID_CACHE_FILE
-    om_data = _load_json(om_file, {})
-    om_map = om_data.get("map") if isinstance(om_data, dict) else {}
+        if root_om.startswith("om_"):
+            hit["topic_root_om_id"] = root_om
+        if ev_tkey:
+            hit["event_topic_key"] = ev_tkey
+        return hit
 
     eff_db = db_path
     if eff_db is None:
@@ -954,7 +1022,11 @@ def resolve_reply_chain_target(
             for obj in recent_rows:
                 if str(obj.get("chat_id") or "").strip() != chat_id:
                     continue
-                if str(obj.get("sent_msg_id") or "").strip() == om_id:
+                if om_id in (
+                    str(obj.get("sent_msg_id") or "").strip(),
+                    str(obj.get("topic_root_om_id") or "").strip(),
+                    str(obj.get("om_reply_to") or "").strip(),
+                ):
                     hit = _build_hit(obj, "om_cache", ref_id)
                     if hit is not None:
                         return hit
@@ -975,7 +1047,7 @@ def resolve_reply_chain_target(
         for obj in recent_rows:
             if str(obj.get("chat_id") or "").strip() != chat_id:
                 continue
-            tid = str(obj.get("source_thread") or "").strip()
+            tid = resolve_thread_alias(str(obj.get("source_thread") or "").strip(), cfg)
             if _is_non_worker_source_thread(tid, excluded):
                 continue
             dt = _parse_iso_dt(str(obj.get("ts") or ""))
@@ -985,10 +1057,10 @@ def resolve_reply_chain_target(
             if diff <= 20.0:
                 candidates.append((diff, obj))
 
+        matched_obj: Optional[Dict[str, Any]] = None
+        matched_via = ""
         if len(candidates) == 1:
-            hit = _build_hit(candidates[0][1], "db_time_unique", ref_id)
-            if hit is not None:
-                return hit
+            matched_obj, matched_via = candidates[0][1], "db_time_unique"
         elif len(candidates) > 1:
             summary_hits: List[Tuple[float, Dict[str, Any]]] = []
             for diff, obj in candidates:
@@ -997,21 +1069,65 @@ def resolve_reply_chain_target(
                 if probe and len(probe) >= 6 and quoted_clean and probe in quoted_clean:
                     summary_hits.append((diff, obj))
             if len(summary_hits) == 1:
-                hit = _build_hit(summary_hits[0][1], "db_time_summary", ref_id)
-                if hit is not None:
-                    return hit
-            if summary_hits:
+                matched_obj, matched_via = summary_hits[0][1], "db_time_summary"
+            elif summary_hits:
                 summary_hits.sort(key=lambda x: x[0])
-                hit = _build_hit(summary_hits[0][1], "db_time_summary_closest", ref_id)
-                if hit is not None:
-                    return hit
+                matched_obj, matched_via = summary_hits[0][1], "db_time_summary_closest"
+
+        if matched_obj is not None:
+            hit = _build_hit(matched_obj, matched_via, ref_id)
+            if hit is not None:
+                # Auto-backfill numeric root -> om_* so subsequent replies inside this topic hit Layer 0 in O(1)
+                if hit.get("topic_root_om_id") and not ref_id.startswith("om_"):
+                    owner_dm_topics.bind_numeric_root(
+                        str(hit["topic_root_om_id"]),
+                        ref_id,
+                        source_thread=str(hit["thread_id"]),
+                        chat_id=chat_id,
+                        title=str(hit.get("title") or ""),
+                        cfg=cfg,
+                        store_path=eff_topics_path,
+                    )
+                return hit
+
+        # Layer 3b: Fallback to event topics registry timestamp+title match (covers older cards > 400 log lines)
+        ts_rec = owner_dm_topics.lookup_by_timestamp_and_snippet(
+            ct_raw,
+            quoted_clean,
+            chat_id=chat_id,
+            store_path=eff_topics_path,
+        )
+        if ts_rec is not None:
+            hit = _build_hit_from_topic(ts_rec, str(ts_rec.get("matched_via") or "event_topic_time"), ref_id)
+            if hit is not None:
+                if hit.get("topic_root_om_id") and not ref_id.startswith("om_"):
+                    owner_dm_topics.bind_numeric_root(
+                        str(hit["topic_root_om_id"]),
+                        ref_id,
+                        source_thread=str(hit["thread_id"]),
+                        chat_id=chat_id,
+                        title=str(hit.get("title") or ""),
+                        cfg=cfg,
+                        store_path=eff_topics_path,
+                    )
+                return hit
 
     # Layer 4 (P2P topic fallback): match latest worker dispatch that previously replied inside this same topic root
     if is_p2p_topic and raw_root_id:
+        om_root = str(om_map.get(raw_root_id) or "").strip() if isinstance(om_map, dict) else ""
         for obj in recent_rows:
             if str(obj.get("chat_id") or "").strip() != chat_id:
                 continue
-            if str(obj.get("root_id") or "").strip() == raw_root_id:
+            obj_root = str(obj.get("root_id") or "").strip()
+            obj_reply_to = str(obj.get("reply_to") or "").strip()
+            obj_om_reply = str(obj.get("om_reply_to") or "").strip()
+            obj_topic_om = str(obj.get("topic_root_om_id") or "").strip()
+            obj_sent = str(obj.get("sent_msg_id") or "").strip()
+            if (
+                obj_root == raw_root_id
+                or obj_reply_to == raw_root_id
+                or (om_root and om_root in (obj_root, obj_om_reply, obj_topic_om, obj_sent))
+            ):
                 hit = _build_hit(obj, "topic_root_dispatch", raw_root_id)
                 if hit is not None:
                     return hit
@@ -2830,11 +2946,23 @@ def _format_bound_topic_dispatch_message(
             (int(last.get("position") or 0) == -3 or str(last.get("scope") or "").strip().lower() == "topic")
             and bool(root_id)
         )
+        topic_root_om = str(bound_info.get("topic_root_om_id") or "").strip()
+        ev_tkey = str(bound_info.get("event_topic_key") or "").strip()
+        topic_hint_bits: List[str] = []
+        if topic_root_om.startswith("om_"):
+            topic_hint_bits.append(f"`--root {topic_root_om}`")
+        if ev_tkey:
+            topic_hint_bits.append(f'`--topic-key "{ev_tkey}"`')
+        topic_hint_note = (
+            f"；本事件话题根：{' / '.join(topic_hint_bits)}（后续多次进展或请示卡片传 `--reply-to` 或上述 `--root` 均可自动留在同一话题内）"
+            if topic_hint_bits
+            else ""
+        )
         if is_dm_topic:
             lines = [
                 "【主人私聊 · 话题内追问直投（绕过总控 · 快车道直连）】",
                 f"- 会话：{chat_name}（`chat_id={chat_id}`，话题根消息 `root_id={root_id}`，`parent_id={parent_id or root_id}`）",
-                "- 建议回复身份：`bot`（`feishu_reply.py` 传入 `--reply-to` 会自动识别私聊话题并带上 `--reply-in-thread` 回复到同一话题下，务必带 `--force-after-owner`）",
+                f"- 建议回复身份：`bot`（`feishu_reply.py` 传入 `--reply-to` 会自动识别私聊话题并带上 `--reply-in-thread` 回复到同一话题下，务必带 `--force-after-owner`{topic_hint_note}）",
                 "",
                 "【最新话题追问/批示】",
             ]
@@ -2842,7 +2970,7 @@ def _format_bound_topic_dispatch_message(
             lines = [
                 "【主人私聊 · 引用直投（绕过总控 · 快车道直连）】",
                 f"- 会话：{chat_name}（`chat_id={chat_id}`，引用原消息 `parent_id={parent_id or root_id}`）",
-                "- 建议回复身份：`bot`（务必带 `--force-after-owner`）",
+                f"- 建议回复身份：`bot`（`feishu_reply.py` 自动归集到原事件话题内，务必带 `--force-after-owner`{topic_hint_note}）",
                 "",
                 "【最新引用追问/批示】",
             ]

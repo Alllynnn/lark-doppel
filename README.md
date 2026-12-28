@@ -159,6 +159,7 @@ powershell -ExecutionPolicy Bypass -File deploy\register-windows-task.ps1 -Insta
 | 对外回复先确认（防误发拦截） | ✅ 默认开启 | `permissions.auto_reply_feishu = false`（更严可切 `approval_mode = "card_button_only"`） |
 | 真人接管保护（`live_chat_guard`） | ✅ 默认开启 | `permissions.live_chat_guard.enabled = true` |
 | 审阅模式 3-Tab 工作台卡 | ✅ 默认开启 | `interactive_cards.review_workbench.enabled = true`（需配置机器人与卡片回调） |
+| 主人私聊事件级话题自动归集 | ✅ 默认开启 | `owner_bot_dm.event_threading.enabled = true`（同任务卡片与追问归集在同一话题，支持 `--topic-key` / `--new-topic`） |
 | Layer-1 0ms 规则门控 | ✅ 默认开启 | `decision_gate.enabled = true`（配 `GATE_API_KEY` 后启用 Layer-2 LLM；多模态默认关闭） |
 | L0 守护进程本地秒答 | ⚪ 按需开启 | `fast_l0.enabled` |
 | 已绑话题 / 专线零中转直投 | ⚪ 按需开启 | `fast_path.zero_hop_direct_dispatch.enabled` |

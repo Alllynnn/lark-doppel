@@ -489,7 +489,14 @@ class TestP2PTopicReplyAndBotTrigger(unittest.TestCase):
         self.assertIn("+messages-reply", out["cmd"])
         self.assertIn("--reply-in-thread", out["cmd"])
 
-    def test_owner_bot_dm_normal_quote_and_plain_stay_messages_send(self) -> None:
+    def test_owner_bot_dm_normal_quote_and_plain_stay_messages_send_when_event_threading_disabled(self) -> None:
+        cfg_disabled = {
+            **self.cfg_with_log,
+            "owner_bot_dm": {
+                **self.cfg_with_log["owner_bot_dm"],
+                "event_threading": {"enabled": False},
+            },
+        }
         ok_proc = SimpleNamespace(returncode=0, stdout='{"ok":true,"data":{"message_id":"om_msg_main_1"}}', stderr="")
         for mid in ("1000000000000000105", "1000000000000000106"):
             with self.subTest(reply_to=mid):
@@ -504,7 +511,7 @@ class TestP2PTopicReplyAndBotTrigger(unittest.TestCase):
                             "主界面普通回复",
                             "普通回复",
                             args,
-                            self.cfg_with_log,
+                            cfg_disabled,
                             db_path=self.db_path,
                             om_cache_path=self.om_cache,
                         )

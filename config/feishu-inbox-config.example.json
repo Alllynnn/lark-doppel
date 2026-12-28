@@ -353,6 +353,17 @@
     "owner_open_id": "",
     "bot_name": "AvatarBot",
     "debounce_secs": 1.0,
+    "event_threading": {
+      "enabled": true,
+      "store_file": "~/.config/feishu-ai-avatar/owner-dm-event-topics.json",
+      "reply_main_msg_in_thread": true,
+      "follow_quoted_card_topic": true,
+      "auto_thread_by_source_thread": true,
+      "thread_ttl_secs": 259200,
+      "event_key_ttl_secs": 604800,
+      "lookup_ttl_secs": 1209600,
+      "max_entries": 500
+    },
     "custom_sink": {
       "enabled": false,
       "command": [],

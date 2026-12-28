@@ -48,6 +48,7 @@ import avatar_paths  # noqa: E402
 import decision_gate  # noqa: E402
 import identity_policy  # noqa: E402
 import larkx_watch  # noqa: E402
+import owner_dm_topics  # noqa: E402
 import platform_compat  # noqa: E402
 import review_workbench  # noqa: E402
 import richtext_md  # noqa: E402
@@ -1067,6 +1068,8 @@ def _make_card_action_button(
     target_chat_id: str = "",
     target_reply_to: str = "",
     target_identity: str = "",
+    topic_root: str = "",
+    topic_key: str = "",
 ) -> Dict[str, Any]:
     val: Dict[str, str] = {
         "action": item["action"],
@@ -1077,6 +1080,8 @@ def _make_card_action_button(
     }
     clean_ct = str(card_title or "").strip()
     clean_cs = str(card_summary or "").strip()
+    clean_tr = str(topic_root or "").strip()
+    clean_tk = owner_dm_topics.normalize_topic_key(topic_key)
     if clean_ct:
         val["card_title"] = clean_ct[:80]
     if clean_cs:
@@ -1087,6 +1092,10 @@ def _make_card_action_button(
         val["target_reply_to"] = str(target_reply_to).strip()
     if str(target_identity or "").strip():
         val["target_identity"] = str(target_identity).strip()
+    if clean_tr.startswith("om_"):
+        val["topic_root"] = clean_tr
+    if clean_tk:
+        val["topic_key"] = clean_tk
     return {
         "tag": "button",
         "text": {"tag": "plain_text", "content": item["label"]},
@@ -1107,6 +1116,8 @@ def _build_card_action_elements(
     target_chat_id: str = "",
     target_reply_to: str = "",
     target_identity: str = "",
+    topic_root: str = "",
+    topic_key: str = "",
 ) -> List[Dict[str, Any]]:
     """Build mobile-friendly Feishu Schema 2.0 interactive button elements without squeezing."""
     items = list(actions or [])[:5]
@@ -1122,6 +1133,8 @@ def _build_card_action_elements(
             target_chat_id=target_chat_id,
             target_reply_to=target_reply_to,
             target_identity=target_identity,
+            topic_root=topic_root,
+            topic_key=topic_key,
         )
         for item in items
     ]
@@ -1174,6 +1187,8 @@ def _build_card_custom_opinion_form(
     chat_id: str = "",
     card_title: str = "",
     card_summary: str = "",
+    topic_root: str = "",
+    topic_key: str = "",
     placeholder: str = "有其他意见或补充要求？在此输入...",
 ) -> Optional[Dict[str, Any]]:
     """Build a mobile-friendly Feishu Schema 2.0 form with a custom-opinion input + submit button."""
@@ -1189,10 +1204,16 @@ def _build_card_custom_opinion_form(
     }
     clean_ct = str(card_title or "").strip()
     clean_cs = str(card_summary or "").strip()
+    clean_tr = str(topic_root or "").strip()
+    clean_tk = owner_dm_topics.normalize_topic_key(topic_key)
     if clean_ct:
         val["card_title"] = clean_ct[:80]
     if clean_cs:
         val["card_summary"] = clean_cs[:220]
+    if clean_tr.startswith("om_"):
+        val["topic_root"] = clean_tr
+    if clean_tk:
+        val["topic_key"] = clean_tk
     return {
         "tag": "form",
         "name": "decision_opinion_form",
@@ -1554,6 +1575,8 @@ def _build_bot_card_json(
     collapsible_body: str = "",
     collapsible_title: str = "展开查看完整原始内容",
     collapsible_expanded: bool = False,
+    topic_root: str = "",
+    topic_key: str = "",
 ) -> str:
     card_md = richtext_md.normalize_fenced_code_blocks(text or "", _convert_card_mentions)
     clean_title = (title or "").strip()
@@ -1574,6 +1597,8 @@ def _build_bot_card_json(
         target_chat_id=target_chat_id,
         target_reply_to=target_reply_to,
         target_identity=target_identity,
+        topic_root=topic_root,
+        topic_key=topic_key,
     )
     custom_opinion_form = (
         _build_card_custom_opinion_form(
@@ -1581,6 +1606,8 @@ def _build_bot_card_json(
             chat_id=chat_id,
             card_title=clean_title,
             card_summary=card_summary,
+            topic_root=topic_root,
+            topic_key=topic_key,
         )
         if (action_elements and allow_custom_reply)
         else None
@@ -1871,6 +1898,18 @@ def _patch_bot_card(
         return 1
     if not _check_card_target(args, cfg_data, str(getattr(args, "actions", "") or "").strip()):
         return 1
+    store_path = owner_dm_topics.resolve_store_path(cfg_data)
+    existing_topic = owner_dm_topics.get_topic_record(mid, store_path=store_path)
+    preserved_root = (
+        str(getattr(args, "root", None) or "").strip()
+        or str((existing_topic or {}).get("root_om_id") or "").strip()
+    )
+    if preserved_root and not preserved_root.startswith("om_"):
+        preserved_root = ""
+    preserved_key = owner_dm_topics.normalize_topic_key(
+        str(getattr(args, "topic_key", "") or "").strip()
+        or str((existing_topic or {}).get("topic_key") or "").strip()
+    )
     card_json = _build_bot_card_json(
         text,
         title,
@@ -1889,6 +1928,8 @@ def _patch_bot_card(
         target_identity=str(getattr(args, "target_identity", "") or ""),
         collapsible_body=_read_collapsible_body(args),
         collapsible_title=str(getattr(args, "collapsible_title", "") or "展开查看完整原始内容"),
+        topic_root=preserved_root,
+        topic_key=preserved_key,
     )
     req_body = json.dumps({"content": card_json}, ensure_ascii=False)
     lark_cli = _find_lark_cli()
@@ -1959,21 +2000,23 @@ def _patch_bot_card(
         pmo_cfg = cfg_data.get("pmo_collaboration") or {}
         log_path = Path(str(pmo_cfg.get("dispatch_log_file") or DEFAULT_DISPATCH_LOG)).expanduser()
         summary = (getattr(args, "summary", "") or title or text.replace("\n", " "))[:120]
-        _append_dispatch_log(
-            log_path,
-            {
-                "ts": datetime.now().isoformat(timespec="seconds"),
-                "action": getattr(args, "kind", "card_patch") or "card_patch",
-                "identity": "bot",
-                "chat_id": str(args.chat_id),
-                "sent_msg_id": mid,
-                "mode": "bot_card_patch",
-                "format": "bot_card",
-                "source_thread": getattr(args, "source_thread", ""),
-                "summary": summary,
-                **({"human_confirmed": True} if getattr(args, "confirmed", False) else {}),
-            },
-        )
+        patch_rec: Dict[str, Any] = {
+            "ts": datetime.now().isoformat(timespec="seconds"),
+            "action": getattr(args, "kind", "card_patch") or "card_patch",
+            "identity": "bot",
+            "chat_id": str(args.chat_id),
+            "sent_msg_id": mid,
+            "mode": "bot_card_patch",
+            "format": "bot_card",
+            "source_thread": getattr(args, "source_thread", ""),
+            "summary": summary,
+            **({"human_confirmed": True} if getattr(args, "confirmed", False) else {}),
+        }
+        if preserved_root:
+            patch_rec["topic_root_om_id"] = preserved_root
+        if preserved_key:
+            patch_rec["topic_key"] = preserved_key
+        _append_dispatch_log(log_path, patch_rec)
     return 0
 
 
@@ -1996,6 +2039,239 @@ def _resolve_owner_bot_dm_topic_root(
     return ""
 
 
+def _resolve_owner_bot_dm_topic_target(
+    bot_dm: Dict[str, str],
+    args: argparse.Namespace,
+    cfg_data: Dict[str, Any],
+    *,
+    db_path: Optional[Path],
+    om_cache_path: Path,
+    event_topics_path: Path,
+) -> Dict[str, Any]:
+    """Resolve whether an Owner Bot DM send should reply inside an existing event topic or start a new one.
+
+    Priority order:
+    0. `--no-topic` -> main stream, no topic attachment.
+    1. `--new-topic` -> start a fresh main-stream topic root (registering it after send).
+    2. Explicit `--root <id>` -> normalize child om_id to canonical root and reply in thread.
+    3. Explicit `--topic-key` / `--event-id` -> reuse active topic root if present.
+    4. `--reply-to` / `--quote`:
+       - 4a. Target is already inside a P2P topic (`position == -3` or `scope == 'topic'`) -> follow its root.
+       - 4b. Target is a main-stream quote reply -> follow the quoted card/message's event topic when enabled.
+       - 4c. Target is a normal main-stream message -> if one-off worker already has an active topic,
+             attach to that task topic; otherwise start a topic right under the owner's message (`reply_in_thread`).
+    5. Proactive send (no `--reply-to` / `--root`):
+       - Skip auto-threading for `digest` cards, `instant_ack`, non-worker threads, and persistent
+         coordinators (master / PMO / bound project lanes) so unrelated events never merge.
+       - For one-off worker threads with an active topic within `thread_ttl_secs`, attach automatically.
+       - Otherwise send as a fresh main-stream root and register it on success.
+    """
+    no_topic = bool(getattr(args, "no_topic", False))
+    new_topic = bool(getattr(args, "new_topic", False))
+    et_cfg = owner_dm_topics.get_event_threading_config(cfg_data)
+    et_enabled = bool(et_cfg["enabled"])
+    oc_chat_id = str(bot_dm.get("oc_chat_id") or "").strip()
+    source_thread = str(getattr(args, "source_thread", "") or "").strip()
+    topic_key = owner_dm_topics.normalize_topic_key(str(getattr(args, "topic_key", "") or ""))
+    card_style = str(getattr(args, "card_style", "default") or "default").strip()
+    kind = str(getattr(args, "kind", "direct_reply") or "direct_reply").strip()
+    is_isolated_broadcast = card_style == "digest" or kind == "instant_ack"
+
+    def _result(
+        *,
+        om_id: str = "",
+        numeric_root: str = "",
+        reason: str = "new_topic_root",
+        resolved_key: str = "",
+        unresolved_ref: str = "",
+        from_om_cache: bool = False,
+    ) -> Dict[str, Any]:
+        return {
+            "om_reply_id": om_id,
+            "root_numeric_id": numeric_root,
+            "reason": reason,
+            "topic_key": resolved_key or topic_key,
+            "unresolved_ref": unresolved_ref,
+            "from_om_cache": from_om_cache,
+            "should_register": not no_topic and not is_isolated_broadcast,
+            "allow_bind_thread": (
+                not no_topic
+                and not is_isolated_broadcast
+                and et_enabled
+                and bool(et_cfg["auto_thread_by_source_thread"])
+                and owner_dm_topics.is_auto_threadable_worker(source_thread, cfg_data)
+            ),
+        }
+
+    def _resolve_ref_to_om(ref: str) -> Tuple[str, str, str, bool]:
+        """Resolve numeric or `om_*` ref into `(canonical_om, numeric_root, existing_topic_key, from_om_cache)`."""
+        r = str(ref or "").strip()
+        if not r:
+            return "", "", "", False
+        if r.startswith("om_"):
+            canon = owner_dm_topics.resolve_canonical_root(r, store_path=event_topics_path)
+            rec = owner_dm_topics.get_topic_record(canon, store_path=event_topics_path) or {}
+            return canon, str(rec.get("root_numeric_id") or ""), str(rec.get("topic_key") or ""), False
+        # Numeric ID: check event topics registry first, then om-id-cache / lark-cli
+        rec = owner_dm_topics.lookup_by_ref(r, chat_id=bot_dm["chat_id"], store_path=event_topics_path)
+        if rec and str(rec.get("root_om_id") or "").startswith("om_"):
+            return (
+                str(rec["root_om_id"]),
+                str(rec.get("root_numeric_id") or r),
+                str(rec.get("topic_key") or ""),
+                False,
+            )
+        if oc_chat_id and db_path is not None:
+            resolved_om = _resolve_om_message_id(db_path, oc_chat_id, r, cache_path=om_cache_path)
+            if resolved_om:
+                canon = owner_dm_topics.resolve_canonical_root(resolved_om, store_path=event_topics_path)
+                crec = owner_dm_topics.get_topic_record(canon, store_path=event_topics_path) or {}
+                return canon, str(crec.get("root_numeric_id") or r), str(crec.get("topic_key") or ""), True
+        return "", r, "", False
+
+    if no_topic:
+        return _result(reason="no_topic_opt_out")
+
+    if new_topic:
+        return _result(reason="explicit_new_topic")
+
+    # Step 2: Explicit `--root`
+    explicit_root = str(getattr(args, "root", None) or "").strip()
+    if explicit_root:
+        om_id, num_root, ex_key, from_cache = _resolve_ref_to_om(explicit_root)
+        if om_id:
+            return _result(
+                om_id=om_id,
+                numeric_root=num_root,
+                reason="explicit_root",
+                resolved_key=ex_key,
+                from_om_cache=from_cache,
+            )
+        return _result(
+            numeric_root=num_root,
+            reason="explicit_root_unresolved",
+            unresolved_ref=explicit_root,
+        )
+
+    # Step 3: Explicit `--topic-key` / `--event-id`
+    if et_enabled and topic_key:
+        hit = owner_dm_topics.find_by_event_key(
+            topic_key,
+            chat_id=bot_dm["chat_id"],
+            ttl_secs=et_cfg["event_key_ttl_secs"],
+            store_path=event_topics_path,
+        )
+        if hit and str(hit.get("root_om_id") or "").startswith("om_"):
+            return _result(
+                om_id=str(hit["root_om_id"]),
+                numeric_root=str(hit.get("root_numeric_id") or ""),
+                reason="event_key",
+                resolved_key=topic_key,
+            )
+
+    # Step 4: `--reply-to` / `--quote`
+    target_mid = str(getattr(args, "reply_to", None) or getattr(args, "quote", None) or "").strip()
+    if target_mid:
+        if target_mid.startswith("om_"):
+            om_id, num_root, ex_key, from_cache = _resolve_ref_to_om(target_mid)
+            if om_id:
+                return _result(
+                    om_id=om_id,
+                    numeric_root=num_root,
+                    reason="reply_to_om_topic",
+                    resolved_key=ex_key,
+                    from_om_cache=from_cache,
+                )
+        msg_meta = _lookup_message(db_path, target_mid) if db_path is not None else None
+        # 4a: Target message is already inside a P2P topic
+        if _is_p2p_topic_message(msg_meta, target_mid):
+            topic_root_num = str((msg_meta or {}).get("root_id") or (msg_meta or {}).get("anchor") or "").strip()
+            om_id, num_root, ex_key, from_cache = _resolve_ref_to_om(topic_root_num)
+            if om_id:
+                return _result(
+                    om_id=om_id,
+                    numeric_root=num_root or topic_root_num,
+                    reason="p2p_topic_reply",
+                    resolved_key=ex_key,
+                    from_om_cache=from_cache,
+                )
+            return _result(
+                numeric_root=topic_root_num,
+                reason="p2p_topic_unresolved",
+                unresolved_ref=topic_root_num,
+            )
+
+        if et_enabled and not is_isolated_broadcast:
+            # 4b: Normal main-stream quote reply pointing to an earlier card/message
+            quoted_ref = str((msg_meta or {}).get("parent_id") or (msg_meta or {}).get("root_id") or "").strip()
+            if quoted_ref and quoted_ref != target_mid and bool(et_cfg["follow_quoted_card_topic"]):
+                om_id, num_root, ex_key, from_cache = _resolve_ref_to_om(quoted_ref)
+                if om_id:
+                    return _result(
+                        om_id=om_id,
+                        numeric_root=num_root or quoted_ref,
+                        reason="quoted_card_topic",
+                        resolved_key=ex_key,
+                        from_om_cache=from_cache,
+                    )
+
+            # 4c: Normal main-stream message:
+            # - If one-off worker already has an active event topic, keep everything for this task in one topic.
+            if bool(et_cfg["auto_thread_by_source_thread"]) and owner_dm_topics.is_auto_threadable_worker(
+                source_thread, cfg_data
+            ):
+                thit = owner_dm_topics.find_by_thread(
+                    source_thread,
+                    cfg=cfg_data,
+                    chat_id=bot_dm["chat_id"],
+                    ttl_secs=et_cfg["thread_ttl_secs"],
+                    store_path=event_topics_path,
+                )
+                if thit and str(thit.get("root_om_id") or "").startswith("om_"):
+                    return _result(
+                        om_id=str(thit["root_om_id"]),
+                        numeric_root=str(thit.get("root_numeric_id") or ""),
+                        reason="source_thread_topic",
+                        resolved_key=str(thit.get("topic_key") or ""),
+                    )
+
+            # - Otherwise start a topic directly under the owner's message so Q&A + follow-ups stay grouped
+            if bool(et_cfg["reply_main_msg_in_thread"]) and msg_meta is not None:
+                om_id, num_root, ex_key, from_cache = _resolve_ref_to_om(target_mid)
+                if om_id:
+                    return _result(
+                        om_id=om_id,
+                        numeric_root=num_root or target_mid,
+                        reason="reply_main_msg_in_thread",
+                        resolved_key=ex_key,
+                        from_om_cache=from_cache,
+                    )
+
+    # Step 5: Proactive send (no `--reply-to` / `--root`) for one-off worker threads
+    if (
+        et_enabled
+        and not is_isolated_broadcast
+        and bool(et_cfg["auto_thread_by_source_thread"])
+        and owner_dm_topics.is_auto_threadable_worker(source_thread, cfg_data)
+    ):
+        thit = owner_dm_topics.find_by_thread(
+            source_thread,
+            cfg=cfg_data,
+            chat_id=bot_dm["chat_id"],
+            ttl_secs=et_cfg["thread_ttl_secs"],
+            store_path=event_topics_path,
+        )
+        if thit and str(thit.get("root_om_id") or "").startswith("om_"):
+            return _result(
+                om_id=str(thit["root_om_id"]),
+                numeric_root=str(thit.get("root_numeric_id") or ""),
+                reason="source_thread_topic",
+                resolved_key=str(thit.get("topic_key") or ""),
+            )
+
+    return _result(reason="new_topic_root")
+
+
 def _send_owner_bot_dm(
     bot_dm: Dict[str, str],
     text: str,
@@ -2005,14 +2281,19 @@ def _send_owner_bot_dm(
     *,
     db_path: Optional[Path] = None,
     om_cache_path: Path = DEFAULT_OM_ID_CACHE,
+    event_topics_path: Optional[Path] = None,
 ) -> int:
-    """Deliver a real Feishu bot DM to the owner via `lark-cli --as bot`.
+    """Deliver a real Feishu bot DM to the owner via `lark-cli --as bot` with event-level topic grouping.
 
-    When replying to a P2P topic message (`position == -3` or `scope == 'topic'`) or when
-    `--root` is specified (and `--no-topic` is NOT set), automatically resolves the topic root's
-    `om_*` message ID and sends via `lark-cli im +messages-reply --as bot --reply-in-thread`
-    so the reply lands inside the same topic. Normal messages, normal main-stream quote replies,
-    and `--no-topic` sends continue to use `+messages-send --as bot --user-id`.
+    Groups related messages, interactive cards, button callbacks, and follow-up replies belonging
+    to the same event/task inside one Feishu topic (`--reply-in-thread`):
+    - Explicit `--root` / `--topic-key` (`--event-id`) group under one canonical event topic root.
+    - Replying (`--reply-to`) to an owner main-stream message, quoted card, or P2P topic message
+      automatically replies in-thread and records the topic root.
+    - One-off worker threads automatically attach subsequent proactive sends within `thread_ttl_secs`
+      to their active event topic; persistent coordinators (master / PMO / project lanes) never merge
+      unrelated events by `source_thread`.
+    - `--new-topic` starts a fresh main-stream topic root; `--no-topic` opts out completely.
     """
     explicit_actions = str(getattr(args, "actions", "") or "").strip()
     auto_actions = ""
@@ -2176,6 +2457,7 @@ def _send_owner_bot_dm(
         use_card
         and has_interactive_prompt
         and not has_explicit_reply_target
+        and not bool(getattr(args, "new_topic", False))
         and not str(getattr(args, "update_message_id", "") or "").strip()
         and src_thread_dedup
     ):
@@ -2224,11 +2506,37 @@ def _send_owner_bot_dm(
         except Exception:
             eff_db_path = None
 
-    topic_root = _resolve_owner_bot_dm_topic_root(args, eff_db_path) if has_thread_hint else ""
+    fallback_store_dir = None
+    if om_cache_path != DEFAULT_OM_ID_CACHE:
+        fallback_store_dir = om_cache_path.parent
+    elif db_path is not None:
+        fallback_store_dir = db_path.parent
+    eff_topics_path = owner_dm_topics.resolve_store_path(
+        cfg_data,
+        explicit_path=event_topics_path,
+        fallback_dir=fallback_store_dir,
+    )
+
+    topic_plan = _resolve_owner_bot_dm_topic_target(
+        bot_dm,
+        args,
+        cfg_data,
+        db_path=eff_db_path,
+        om_cache_path=om_cache_path,
+        event_topics_path=eff_topics_path,
+    )
     oc_chat_id = str(bot_dm.get("oc_chat_id") or "").strip()
-    om_reply_id = ""
+    om_reply_id = str(topic_plan.get("om_reply_id") or "").strip()
+    topic_root_num = str(topic_plan.get("root_numeric_id") or "").strip()
+    topic_reason = str(topic_plan.get("reason") or "new_topic_root").strip()
+    effective_topic_key = str(topic_plan.get("topic_key") or "").strip()
+    unresolved_ref = str(topic_plan.get("unresolved_ref") or "").strip()
+    explicit_root_arg = str(getattr(args, "root", None) or "").strip()
+    topic_root_display = topic_root_num or (om_reply_id if om_reply_id else unresolved_ref)
+
+    # Preserve fail-closed owner_bot_dm ownership guard for threading targets
     unverified_target = False
-    if topic_root:
+    if om_reply_id or topic_reason in ("explicit_root_unresolved", "p2p_topic_unresolved"):
         perms = cfg_data.get("permissions") if isinstance(cfg_data, dict) and isinstance(cfg_data.get("permissions"), dict) else {}
         ir_owner = identity_policy.get_identity_routing_config(cfg_data)
         button_only_owner = identity_policy.is_any_card_button_only_mode(cfg_data)
@@ -2238,9 +2546,27 @@ def _send_owner_bot_dm(
             and not bypass_via_legacy_auto
             and (not getattr(args, "confirmed", False) or button_only_owner)
         )
-        root_verified = _is_known_owner_dm_message_id(cfg_data, topic_root, db_path=eff_db_path)
+        owner_chats = _configured_owner_bot_dm_chat_ids(cfg_data)
+        if str(bot_dm.get("chat_id") or "").strip():
+            owner_chats.add(str(bot_dm["chat_id"]).strip())
+        if oc_chat_id:
+            owner_chats.add(oc_chat_id)
+
+        check_target = explicit_root_arg or topic_root_num or om_reply_id or unresolved_ref
+        root_verified = False
+        for cand_check in (explicit_root_arg, topic_root_num, om_reply_id):
+            if cand_check and _is_known_owner_dm_message_id(cfg_data, cand_check, db_path=eff_db_path):
+                root_verified = True
+                break
+        if not root_verified and om_reply_id:
+            trec = owner_dm_topics.get_topic_record(om_reply_id, store_path=eff_topics_path)
+            if isinstance(trec, dict):
+                trec_cid = str(trec.get("chat_id") or "").strip()
+                if trec_cid and trec_cid in owner_chats:
+                    root_verified = True
         if not root_verified:
             unverified_target = True
+
         if strict_root_check and not root_verified:
             aborted_code = "button_approval_required" if button_only_owner else "confirmation_required"
             reason_code = (
@@ -2253,7 +2579,7 @@ def _send_owner_bot_dm(
                 "aborted": aborted_code,
                 "reason": reason_code,
                 "chat_id": str(bot_dm.get("chat_id") or getattr(args, "chat_id", "")),
-                "root_id": topic_root,
+                "root_id": check_target,
                 "reply_flow": str(perms.get("reply_flow") or "confirm_before_send"),
                 "hint": (
                     "Refused to thread into an unverified --root message_id via owner_bot_dm (which could deliver "
@@ -2263,60 +2589,53 @@ def _send_owner_bot_dm(
             }
             print(json.dumps(payload, ensure_ascii=False))
             print(
-                f"BLOCKED feishu_reply: unverified --root={topic_root} on owner_bot_dm; "
+                f"BLOCKED feishu_reply: unverified --root={check_target} on owner_bot_dm; "
                 "refusing to thread without verified owner_bot_dm ownership.",
                 file=sys.stderr,
             )
             return 3
-        if topic_root.startswith("om_"):
-            om_reply_id = topic_root
-        elif oc_chat_id and eff_db_path is not None:
-            om_reply_id = _resolve_om_message_id(
-                eff_db_path, oc_chat_id, topic_root, cache_path=om_cache_path
-            )
-            # Also reject if om-id-cache mapped to an om_* known to belong to another chat
-            if strict_root_check and om_reply_id:
-                owner_chats = _configured_owner_bot_dm_chat_ids(cfg_data)
-                if not _is_known_owner_dm_message_id(cfg_data, om_reply_id, db_path=eff_db_path):
-                    # Allow when om_reply_id is simply not yet in dispatch_log (e.g. owner-authored topic root),
-                    # but block if dispatch_log explicitly records om_reply_id under a non-owner chat!
-                    pmo_cfg = cfg_data.get("pmo_collaboration") if isinstance(cfg_data, dict) else {}
-                    log_path = Path(str((pmo_cfg or {}).get("dispatch_log_file") or DEFAULT_DISPATCH_LOG)).expanduser()
-                    if log_path.is_file():
-                        try:
-                            for raw_ln in reversed(log_path.read_text(encoding="utf-8", errors="ignore").splitlines()):
-                                if om_reply_id not in raw_ln:
-                                    continue
-                                rec = json.loads(raw_ln)
-                                if not isinstance(rec, dict) or str(rec.get("mode") or "") == "bot_card_patch":
-                                    continue
-                                if str(rec.get("sent_msg_id") or "").strip() == om_reply_id:
-                                    rcid = str(rec.get("chat_id") or "").strip()
-                                    roc = str(rec.get("oc_chat_id") or "").strip()
-                                    if rcid not in owner_chats and roc not in owner_chats and not str(rec.get("mode") or "").startswith("owner_bot_dm"):
-                                        print(
-                                            json.dumps(
-                                                {
-                                                    "ok": False,
-                                                    "aborted": "confirmation_required",
-                                                    "reason": "mismatched_owner_dm_om_cache",
-                                                    "chat_id": str(bot_dm.get("chat_id") or ""),
-                                                    "root_id": topic_root,
-                                                    "om_reply_to": om_reply_id,
-                                                },
-                                                ensure_ascii=False,
-                                            )
+
+        # Also reject if om-id-cache mapped to an om_* explicitly recorded under a non-owner chat
+        if strict_root_check and om_reply_id and bool(topic_plan.get("from_om_cache")):
+            if not _is_known_owner_dm_message_id(cfg_data, om_reply_id, db_path=eff_db_path):
+                pmo_cfg = cfg_data.get("pmo_collaboration") if isinstance(cfg_data, dict) else {}
+                log_path = Path(str((pmo_cfg or {}).get("dispatch_log_file") or DEFAULT_DISPATCH_LOG)).expanduser()
+                if log_path.is_file():
+                    try:
+                        for raw_ln in reversed(log_path.read_text(encoding="utf-8", errors="ignore").splitlines()):
+                            if om_reply_id not in raw_ln:
+                                continue
+                            rec = json.loads(raw_ln)
+                            if not isinstance(rec, dict) or str(rec.get("mode") or "") == "bot_card_patch":
+                                continue
+                            if str(rec.get("sent_msg_id") or "").strip() == om_reply_id:
+                                rcid = str(rec.get("chat_id") or "").strip()
+                                roc = str(rec.get("oc_chat_id") or "").strip()
+                                if rcid not in owner_chats and roc not in owner_chats and not str(rec.get("mode") or "").startswith("owner_bot_dm"):
+                                    print(
+                                        json.dumps(
+                                            {
+                                                "ok": False,
+                                                "aborted": "confirmation_required",
+                                                "reason": "mismatched_owner_dm_om_cache",
+                                                "chat_id": str(bot_dm.get("chat_id") or ""),
+                                                "root_id": check_target,
+                                                "om_reply_to": om_reply_id,
+                                            },
+                                            ensure_ascii=False,
                                         )
-                                        return 3
-                                    break
-                        except Exception:
-                            pass
-        if not om_reply_id:
-            print(
-                f"WARN feishu_reply: could not resolve om_message_id for P2P topic root {topic_root} "
-                f"in owner_bot_dm ({oc_chat_id or bot_dm['chat_id']}); falling back to normal bot DM send",
-                file=sys.stderr,
-            )
+                                    )
+                                    return 3
+                                break
+                    except Exception:
+                        pass
+
+    if unresolved_ref and not om_reply_id:
+        print(
+            f"WARN feishu_reply: could not resolve om_message_id for P2P topic root {unresolved_ref} "
+            f"in owner_bot_dm ({oc_chat_id or bot_dm['chat_id']}); falling back to normal bot DM send",
+            file=sys.stderr,
+        )
 
     reply_in_thread = bool(om_reply_id)
     if reply_in_thread:
@@ -2374,6 +2693,8 @@ def _send_owner_bot_dm(
             target_identity=str(getattr(args, "target_identity", "") or ""),
             collapsible_body=_read_collapsible_body(args),
             collapsible_title=str(getattr(args, "collapsible_title", "") or "展开查看完整原始内容"),
+            topic_root=om_reply_id if reply_in_thread else "",
+            topic_key=effective_topic_key,
         )
         fmt_name = "bot_card"
         cmd = [*base_cmd, "--msg-type", "interactive", "--content", "-", "--format", "json"]
@@ -2393,9 +2714,12 @@ def _send_owner_bot_dm(
             "chat_id": bot_dm["chat_id"],
             "chat_name": bot_dm["bot_name"],
             "owner_open_id": bot_dm["owner_open_id"],
+            "topic_reason": topic_reason,
             "cmd": cmd,
             "preview": payload[:400],
         }
+        if effective_topic_key:
+            dry_out["topic_key"] = effective_topic_key
         if effective_actions:
             dry_out["has_actions"] = True
             if auto_actions_applied:
@@ -2403,8 +2727,9 @@ def _send_owner_bot_dm(
                 dry_out["auto_actions_reason"] = auto_actions_reason
         if reply_in_thread:
             dry_out["reply_in_thread"] = True
-            dry_out["root_id"] = topic_root
+            dry_out["root_id"] = topic_root_display
             dry_out["om_reply_to"] = om_reply_id
+            dry_out["topic_root_om_id"] = om_reply_id
             if oc_chat_id:
                 dry_out["oc_chat_id"] = oc_chat_id
         print(json.dumps(dry_out, ensure_ascii=False, indent=2))
@@ -2441,17 +2766,42 @@ def _send_owner_bot_dm(
         fmt_name = "bot_markdown_fallback"
 
     # Fallback 2: if in-thread reply itself failed (e.g. deleted root message), fall back to main DM stream
+    broken_root_om = ""
     if proc.returncode != 0 and reply_in_thread:
+        broken_root_om = om_reply_id
         print(
             f"WARN feishu_reply: owner_bot_dm in-thread reply to {om_reply_id} failed "
             f"(rc={proc.returncode}); falling back to main DM stream",
             file=sys.stderr,
         )
         if use_card:
+            fb_payload = _build_bot_card_json(
+                text,
+                title,
+                card_style=getattr(args, "card_style", "default"),
+                card_footer=getattr(args, "card_footer", ""),
+                decision_id=getattr(args, "decision_id", None),
+                decision_options=_parse_decision_options(getattr(args, "decision_options", None)),
+                allow_custom_reply=not (
+                    bool(getattr(args, "no_custom_reply", False)) or bool(getattr(args, "no_custom_input", False))
+                ),
+                source_thread=getattr(args, "source_thread", "") or "",
+                progress_stage=getattr(args, "progress_stage", "") or "",
+                progress_steps=getattr(args, "progress_steps", "") or "",
+                actions_raw=effective_actions,
+                chat_id=str(getattr(args, "chat_id", "") or ""),
+                target_chat_id=str(getattr(args, "target_chat_id", "") or ""),
+                target_reply_to=str(getattr(args, "target_reply_to", "") or ""),
+                target_identity=str(getattr(args, "target_identity", "") or ""),
+                collapsible_body=_read_collapsible_body(args),
+                collapsible_title=str(getattr(args, "collapsible_title", "") or "展开查看完整原始内容"),
+                topic_root="",
+                topic_key=effective_topic_key,
+            )
             fb_send_cmd = [*send_base_cmd, "--msg-type", "interactive", "--content", "-", "--format", "json"]
             proc = subprocess.run(
                 fb_send_cmd,
-                input=payload,
+                input=fb_payload,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -2510,6 +2860,36 @@ def _send_owner_bot_dm(
     except Exception:
         pass
 
+    effective_root_om = om_reply_id if reply_in_thread else sent_msg_id
+    should_register_topic = bool(topic_plan.get("should_register")) and not (reply_in_thread and unverified_target)
+    if should_register_topic and effective_root_om.startswith("om_"):
+        if broken_root_om and sent_msg_id.startswith("om_"):
+            owner_dm_topics.replace_broken_root(
+                broken_root_om,
+                sent_msg_id,
+                source_thread=str(getattr(args, "source_thread", "") or ""),
+                topic_key=effective_topic_key,
+                chat_id=bot_dm["chat_id"],
+                title=(title or text.replace("\n", " "))[:100],
+                cfg=cfg_data,
+                store_path=eff_topics_path,
+            )
+        else:
+            owner_dm_topics.record_topic_message(
+                root_om_id=effective_root_om,
+                sent_msg_id=sent_msg_id,
+                root_numeric_id=topic_root_num if reply_in_thread else "",
+                chat_id=bot_dm["chat_id"],
+                source_thread=str(getattr(args, "source_thread", "") or ""),
+                topic_key=effective_topic_key,
+                title=(title or text.replace("\n", " "))[:100],
+                cfg=cfg_data,
+                store_path=eff_topics_path,
+                allow_bind_thread=bool(topic_plan.get("allow_bind_thread")),
+            )
+        if reply_in_thread and topic_root_num and effective_root_om.startswith("om_"):
+            _cache_om_id(om_cache_path, topic_root_num, effective_root_om)
+
     if sent_msg_id and use_card and has_interactive_prompt and not reply_in_thread and src_thread_dedup:
         review_workbench.record_active_decision_card(
             cfg_data,
@@ -2527,7 +2907,12 @@ def _send_owner_bot_dm(
         "chat_name": bot_dm["bot_name"],
         "owner_open_id": bot_dm["owner_open_id"],
         "msg_id": sent_msg_id,
+        "topic_reason": topic_reason,
     }
+    if effective_root_om.startswith("om_") and topic_plan.get("should_register"):
+        live_out["topic_root_om_id"] = effective_root_om
+    if effective_topic_key:
+        live_out["topic_key"] = effective_topic_key
     if effective_actions:
         live_out["has_actions"] = True
         if auto_actions_applied:
@@ -2535,7 +2920,7 @@ def _send_owner_bot_dm(
             live_out["auto_actions_reason"] = auto_actions_reason
     if reply_in_thread:
         live_out["reply_in_thread"] = True
-        live_out["root_id"] = topic_root
+        live_out["root_id"] = topic_root_display
         live_out["om_reply_to"] = om_reply_id
         if oc_chat_id:
             live_out["oc_chat_id"] = oc_chat_id
@@ -2550,14 +2935,19 @@ def _send_owner_bot_dm(
             "chat_id": bot_dm["chat_id"],
             "chat_name": bot_dm["bot_name"],
             "reply_to": str(args.reply_to or args.quote or ""),
-            "root_id": topic_root if reply_in_thread else "",
+            "root_id": topic_root_display if reply_in_thread else "",
             "sent_msg_id": sent_msg_id,
             "mode": mode_name,
             "format": fmt_name,
             "source_thread": args.source_thread,
             "summary": summary,
+            "topic_reason": topic_reason,
             **_extra_dispatch_audit_fields(args),
         }
+        if effective_root_om.startswith("om_") and topic_plan.get("should_register"):
+            log_rec["topic_root_om_id"] = effective_root_om
+        if effective_topic_key:
+            log_rec["topic_key"] = effective_topic_key
         if effective_actions or _has_decision(args):
             log_rec["has_actions"] = True
             if title and title.strip():
@@ -3501,6 +3891,18 @@ def main() -> int:
     parser.add_argument("--reply-to-extra", default="", help="Comma-separated sibling msg_ids covered by this coalesced reply (audit log only)")
     parser.add_argument("--origin-chat-id", default="", help="Original chat_id when delivering cross-chat (e.g. group summon -> owner DM)")
     parser.add_argument("--root", default=None, help="Explicit topic root msg_id (optional)")
+    parser.add_argument(
+        "--topic-key",
+        "--event-id",
+        dest="topic_key",
+        default="",
+        help="Logical event/task key for automatic Owner DM topic grouping across multiple turns/cards",
+    )
+    parser.add_argument(
+        "--new-topic",
+        action="store_true",
+        help="Force a fresh main-stream topic root in Owner DM (ignoring prior thread/event-key root)",
+    )
     parser.add_argument("--quote", default=None, help="Explicit quote msg_id (optional)")
     parser.add_argument("--at", action="append", default=[], help="Explicit @mention user_id[:DisplayName] (repeatable)")
     parser.add_argument("--no-auto-at", action="store_true", help="Disable auto @mention on quote")

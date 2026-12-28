@@ -33,6 +33,7 @@ import avatar_paths  # noqa: E402
 import bot_p2p_watcher  # noqa: E402
 import feishu_reply  # noqa: E402
 import identity_policy  # noqa: E402
+import owner_dm_topics  # noqa: E402
 import platform_compat  # noqa: E402
 import review_workbench  # noqa: E402
 import router_state  # noqa: E402
@@ -304,21 +305,22 @@ def _truncate_utf8_markdown(text: str, max_bytes: int = 22000) -> str:
     return cut.rstrip() + suffix
 
 
-def _lookup_dispatch_card_record(
+def _lookup_dispatch_card_full(
     message_id: str,
     cfg: Dict[str, Any],
     *,
     chunk_size: int = 1048576,
     max_scan_bytes: int = 16 * 1048576,
-) -> Tuple[str, str, str]:
-    """Look up original card `(title, brief, full_body)` from dispatch log by `sent_msg_id`."""
+) -> Dict[str, str]:
+    """Look up original card metadata (`title`, `brief`, `body`, `topic_root_om_id`, `topic_key`) by `sent_msg_id`."""
     mid = str(message_id or "").strip()
+    empty = {"title": "", "brief": "", "body": "", "topic_root_om_id": "", "topic_key": ""}
     if not mid:
-        return "", "", ""
+        return empty
     pmo_cfg = cfg.get("pmo_collaboration") if isinstance(cfg.get("pmo_collaboration"), dict) else {}
     log_path = Path(str(pmo_cfg.get("dispatch_log_file") or router_state.DISPATCH_LOG_FILE)).expanduser()
     if not log_path.is_file():
-        return "", "", ""
+        return empty
     mid_bytes = mid.encode("utf-8")
     try:
         size = log_path.stat().st_size
@@ -355,10 +357,88 @@ def _lookup_dispatch_card_record(
                     summary = str(rec.get("summary") or "").strip()
                     if not ct and summary:
                         ct = summary
-                    return ct, cb, cbody
+                    topic_root = (
+                        str(rec.get("topic_root_om_id") or "").strip()
+                        or str(rec.get("om_reply_to") or "").strip()
+                    )
+                    if not topic_root.startswith("om_"):
+                        topic_root = ""
+                    return {
+                        "title": ct,
+                        "brief": cb,
+                        "body": cbody,
+                        "topic_root_om_id": topic_root,
+                        "topic_key": owner_dm_topics.normalize_topic_key(str(rec.get("topic_key") or "")),
+                    }
     except Exception:
-        return "", "", ""
-    return "", "", ""
+        return empty
+    return empty
+
+
+def _lookup_dispatch_card_record(
+    message_id: str,
+    cfg: Dict[str, Any],
+    *,
+    chunk_size: int = 1048576,
+    max_scan_bytes: int = 16 * 1048576,
+) -> Tuple[str, str, str]:
+    """Look up original card `(title, brief, full_body)` from dispatch log by `sent_msg_id`."""
+    meta = _lookup_dispatch_card_full(
+        message_id, cfg, chunk_size=chunk_size, max_scan_bytes=max_scan_bytes
+    )
+    return meta["title"], meta["brief"], meta["body"]
+
+
+def _default_send_topic_receipt(
+    root_om_id: str,
+    status_text: str,
+    title: str = "审批操作已确认",
+) -> Tuple[bool, str]:
+    """Fallback: send a concise confirmation card inside the same event topic if in-place patch failed."""
+    rid = str(root_om_id or "").strip()
+    if not rid.startswith("om_"):
+        return False, "invalid_root_om_id"
+    lark_cli = feishu_reply._find_lark_cli()
+    card_json = feishu_reply._build_bot_card_json(
+        status_text,
+        title,
+        progress_stage="已确认",
+        progress_steps="待确认,已确认,执行中",
+    )
+    cmd = [
+        lark_cli,
+        "im",
+        "+messages-reply",
+        "--as",
+        "bot",
+        "--message-id",
+        rid,
+        "--reply-in-thread",
+        "--msg-type",
+        "interactive",
+        "--content",
+        "-",
+        "--format",
+        "json",
+    ]
+    try:
+        proc = subprocess.run(
+            cmd,
+            input=card_json,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=platform_compat.utf8_env(),
+            timeout=20,
+            **platform_compat.subprocess_hidden_kwargs(),
+        )
+        ok, err = _check_lark_cli_json_response(proc)
+        if ok:
+            return True, "topic_receipt_reply"
+        return False, err
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        return False, str(exc)[:200]
 
 
 def _lookup_dispatch_card_context(message_id: str, cfg: Dict[str, Any]) -> Tuple[str, str]:
@@ -982,8 +1062,10 @@ def handle_card_action_event(
     *,
     send_fn: Optional[Callable[[str, str], Tuple[bool, Dict[str, Any], str]]] = None,
     update_card_fn: Optional[Callable[[str, str, str, str], Tuple[bool, str]]] = None,
+    send_topic_receipt_fn: Optional[Callable[[str, str, str], Tuple[bool, str]]] = None,
     seen_event_ids: Optional[Set[str]] = None,
     state_file: Any = _STATE_FILE_UNSET,
+    event_topics_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Process one `card.action.trigger` event with strict owner authorization, alias resolution & persistent idempotency."""
     if state_file is _STATE_FILE_UNSET:
@@ -1255,6 +1337,64 @@ def handle_card_action_event(
     decision_line = [f"- 决策编号：`{decision_id}`"] if decision_id else []
     action_kind = _classify_card_action(action_code, label, custom_opinion)
 
+    # Resolve canonical event topic root for standalone owner_bot_dm cards (never bind the persistent workbench card)
+    val_title = str(val.get("card_title") or "").strip()
+    val_summary = str(val.get("card_summary") or "").strip()
+    val_topic_root = str(val.get("topic_root") or "").strip()
+    val_topic_key = owner_dm_topics.normalize_topic_key(str(val.get("topic_key") or ""))
+    fallback_topics_dir = eff_state_file.parent if (eff_state_file is not None and state_file is not _STATE_FILE_UNSET) else None
+    eff_topics_path = owner_dm_topics.resolve_store_path(
+        cfg,
+        explicit_path=event_topics_path,
+        fallback_dir=fallback_topics_dir,
+    )
+    dispatch_meta = _lookup_dispatch_card_full(message_id, cfg) if not wb_item_id else {
+        "title": "",
+        "brief": "",
+        "body": "",
+        "topic_root_om_id": "",
+        "topic_key": "",
+    }
+    reg_rec = (
+        owner_dm_topics.get_topic_record(message_id, store_path=eff_topics_path)
+        if (message_id and not wb_item_id)
+        else None
+    )
+    event_root_om = ""
+    event_topic_key = ""
+    if not wb_item_id:
+        for cand_root in (
+            val_topic_root,
+            str((reg_rec or {}).get("root_om_id") or "").strip(),
+            dispatch_meta["topic_root_om_id"],
+            message_id,
+        ):
+            if cand_root.startswith("om_"):
+                event_root_om = owner_dm_topics.resolve_canonical_root(cand_root, store_path=eff_topics_path) or cand_root
+                break
+        event_topic_key = (
+            val_topic_key
+            or str((reg_rec or {}).get("topic_key") or "").strip()
+            or dispatch_meta["topic_key"]
+        )
+
+    topic_flags_parts: list[str] = []
+    if event_root_om:
+        topic_flags_parts.append(f"--root {event_root_om}")
+    if event_topic_key:
+        topic_flags_parts.append(f'--topic-key "{event_topic_key}"')
+    topic_flags_str = " ".join(topic_flags_parts)
+    topic_line = (
+        [f"- 事件话题根：`{event_root_om}`" + (f"（`topic_key={event_topic_key}`）" if event_topic_key else "")]
+        if event_root_om
+        else []
+    )
+    owner_report_guidance = (
+        f"向主人私密机器人通道调用 `feishu_reply.py --chat-id {chat_id} {topic_flags_str} --source-thread \"{target_tid}\" --force-after-owner ...` 汇报，确保后续进展/请示自动归集在**同一事件话题**内（或使用 `--update-message-id {message_id or '<om_id>'}` 原地刷新进度卡片；勿回传总控）。"
+        if topic_flags_str
+        else "向主人私密机器人通道调用 `feishu_reply.py`（带 `--force-after-owner`）汇报，或使用 `--update-message-id` 原地刷新进度卡片（勿回传总控）。"
+    )
+
     approval_token = ""
     target_chat_id = str(val.get("target_chat_id") or "").strip()
     target_reply_to = str(val.get("target_reply_to") or "").strip()
@@ -1299,13 +1439,14 @@ def handle_card_action_event(
                 "【飞书卡片自定义意见 · 零中转直投】",
                 f"- 操作时间：{now_str}",
                 f"- 审批卡片会话：`chat_id={chat_id}`，原卡片：`{message_id or 'unknown'}`",
+                *topic_line,
                 *decision_line,
                 f"- 主人提交的其他意见：{custom_opinion}",
                 "",
                 "【执行要求】",
                 "1. 主人已通过飞书决策卡片输入框提交了上述自定义意见/补充要求，请严格按该意见处理。",
                 "2. 若本卡片是外部回复草稿确认卡：仅当主人明确指示修改后直接发出且非严格仅按钮审批模式时，再使用原外部会话的 `chat_id`/`reply_to` 带 `--confirmed --text-stdin --execute` 发出（**对外部同事/群会话不要加 `--force-after-owner`**，保留 `live_chat_guard`）；若处于严格仅按钮审批模式（`approval_mode=card_button_only`）或存在较大改动/未明确放行，请先修订草稿再次发卡确认，切勿擅自外发。",
-                "3. 处理完成后向主人私密机器人通道调用 `feishu_reply.py`（带 `--force-after-owner`）汇报，或使用 `--update-message-id` 原地刷新进度卡片（勿回传总控）。",
+                f"3. 处理完成后{owner_report_guidance}",
             ]
         )
     elif action_kind == "approve_reply":
@@ -1314,6 +1455,7 @@ def handle_card_action_event(
                 "【飞书回复草稿已获主人批准 · 零中转直投】",
                 f"- 操作时间：{now_str}",
                 f"- 审批卡片会话：`chat_id={chat_id}`，原卡片：`{message_id or 'unknown'}`",
+                *topic_line,
                 *decision_line,
                 *token_line,
                 f"- 点击按钮：**{label}**（`action={action_code}`）",
@@ -1322,7 +1464,7 @@ def handle_card_action_event(
                 "【执行要求】",
                 f"1. 主人已批准发送本线程提交的回复草稿，请使用**原外部会话的 `chat_id` 与 `reply_to`**（切勿发回主人私聊），调用 `feishu_reply.py --chat-id <原会话chat_id> --reply-to <原消息msg_id> --source-thread \"<当前线程ID>\" --confirmed{token_flag} --text-stdin --execute` 发出已确认正文。",
                 "2. **对外部同事或群会话发送时不要加 `--force-after-owner`**（保留 `live_chat_guard`，若主人在审批期间已亲自回复则静默收尾）。",
-                "3. 发出完成后，可向主人私密机器人通道（带 `--force-after-owner`）简短回执或使用 `--update-message-id` 刷新状态（勿回传总控）。",
+                f"3. 发出完成后，可{owner_report_guidance}",
             ]
         )
     elif action_kind in ("defer", "reject", "owner_handle"):
@@ -1331,13 +1473,14 @@ def handle_card_action_event(
                 "【飞书卡片决策结果（暂缓/取消/主人亲自处理）· 零中转直投】",
                 f"- 操作时间：{now_str}",
                 f"- 审批卡片会话：`chat_id={chat_id}`，原卡片：`{message_id or 'unknown'}`",
+                *topic_line,
                 *decision_line,
                 f"- 点击按钮：**{label}**（`action={action_code}`）",
                 f"- 指令内容：{prompt_text}",
                 "",
                 "【执行要求】",
                 f"1. 主人已选择「{label}」，**请不要向原外部同事或群会话发送回复，也不要执行被暂缓/拒绝的操作**。",
-                "2. 如需给主人简短确认收到，仅向主人私密机器人通道调用 `feishu_reply.py`（带 `--force-after-owner`）回复即可（勿回传总控）。",
+                f"2. 如需给主人简短确认收到，仅{owner_report_guidance}",
             ]
         )
     else:
@@ -1346,6 +1489,7 @@ def handle_card_action_event(
                 "【飞书卡片按钮一键审批 · 零中转直投】",
                 f"- 操作时间：{now_str}",
                 f"- 会话：`chat_id={chat_id}`，原卡片：`{message_id or 'unknown'}`",
+                *topic_line,
                 *decision_line,
                 *token_line,
                 f"- 点击按钮：**{label}**（`action={action_code}`）",
@@ -1353,7 +1497,7 @@ def handle_card_action_event(
                 "",
                 "【执行要求】",
                 f"1. 主人已通过飞书交互卡片一键拍板，请立刻按该选项推进执行；若该选项包含对外发送已确认的飞书回复，请使用原外部会话的 `chat_id`/`reply_to` 并带 `--confirmed{token_flag} --text-stdin --execute`（外部会话不加 `--force-after-owner`）。",
-                "2. 完成后向主人私密机器人通道调用 `feishu_reply.py`（带 `--force-after-owner`）汇报，或使用 `--update-message-id` 原地刷新进度卡片（勿回传总控）。",
+                f"2. 完成后{owner_report_guidance}",
             ]
         )
 
@@ -1397,9 +1541,14 @@ def handle_card_action_event(
             "card_action_dispatched",
             "card_action",
             [message_id],
-            extra={"target_thread": target_tid, "card_action": action_code},
+            extra={
+                "target_thread": target_tid,
+                "card_action": action_code,
+                **({"topic_root_om_id": event_root_om} if event_root_om else {}),
+            },
         )
 
+    topic_receipt_sent = False
     if wb_item_id:
         wb_cfg = review_workbench.get_workbench_config(cfg)
         outcome_lbl = f"已提交意见：{custom_opinion[:30]}" if custom_opinion else f"已点击「{label}」"
@@ -1442,11 +1591,33 @@ def handle_card_action_event(
             source_thread=target_tid,
             message_id=message_id,
         )
-        val_title = str(val.get("card_title") or "").strip()
-        val_summary = str(val.get("card_summary") or "").strip()
-        log_title, log_brief, log_body = _lookup_dispatch_card_record(message_id, cfg)
+        log_title = dispatch_meta["title"]
+        log_brief = dispatch_meta["brief"]
+        log_body = dispatch_meta["body"]
         orig_title = val_title or log_title
         orig_summary = log_brief or val_summary
+
+        # Register/touch event topic root so follow-ups in this topic immediately resolve to target_tid
+        # Skip persisting to the global user state dir when called in isolated mock-send tests
+        is_mock_default_store = (
+            send_fn is not None
+            and event_topics_path is None
+            and state_file is _STATE_FILE_UNSET
+            and not owner_dm_topics.get_event_threading_config(cfg)["store_file"]
+            and eff_topics_path.resolve() == (avatar_paths.get_state_dir() / owner_dm_topics.DEFAULT_STORE_NAME).resolve()
+        )
+        if event_root_om.startswith("om_") and not is_mock_default_store:
+            owner_dm_topics.touch_topic_root(
+                event_root_om,
+                child_om_id=message_id if message_id.startswith("om_") else "",
+                source_thread=target_tid,
+                topic_key=event_topic_key,
+                chat_id=chat_id,
+                title=orig_title or label,
+                cfg=cfg,
+                store_path=eff_topics_path,
+            )
+
         card_spec = _build_confirmed_card_spec(
             card_title=orig_title,
             card_summary=orig_summary,
@@ -1469,6 +1640,14 @@ def handle_card_action_event(
             collapsible_title=card_spec["collapsible_title"],
         )
 
+        # Fallback: if in-place card update failed, post confirmation receipt inside the same event topic
+        if not upd_ok and event_root_om.startswith("om_") and (send_topic_receipt_fn is not None or update_card_fn is None):
+            receipt_fn = send_topic_receipt_fn or _default_send_topic_receipt
+            r_ok, r_note = receipt_fn(event_root_om, card_spec["body"], card_spec["title"])
+            if r_ok:
+                topic_receipt_sent = True
+                upd_note = f"{upd_note}+{r_note}" if upd_note else r_note
+
     out_res: Dict[str, Any] = {
         "ok": True,
         "action": "dispatched",
@@ -1484,6 +1663,12 @@ def handle_card_action_event(
         out_res["wb_item_id"] = wb_item_id
     else:
         out_res["collapsible_panel"] = bool(card_spec["collapsible_body"])
+    if event_root_om:
+        out_res["topic_root_om_id"] = event_root_om
+    if event_topic_key:
+        out_res["topic_key"] = event_topic_key
+    if topic_receipt_sent:
+        out_res["topic_receipt_sent"] = True
     if custom_opinion:
         out_res["custom_opinion"] = custom_opinion
     if choice:
