@@ -437,6 +437,226 @@ class TestReviewWorkbenchAndCustomSink(unittest.TestCase):
             self.assertEqual(res_bump["archived_message_id"], first_mid)
             self.assertNotEqual(res_bump["message_id"], first_mid)
 
+    def test_owner_takeover_preserves_other_topics(self) -> None:
+        for event, expected in [
+            ({"msg_id": "A"}, ["B"]),
+            ({"msg_id": "child", "root_id": "A"}, ["B"]),
+            ({}, ["B", "A"]),
+        ]:
+            with self.subTest(event=event), tempfile.TemporaryDirectory() as td:
+                cfg = self._make_cfg(td)
+                path = Path(td) / "review-workbench.json"
+                for key in ("A", "B"):
+                    review_workbench.upsert_item(
+                        path, title=key, body="draft", kind="reply",
+                        source_thread="mcp:worker-" + key,
+                        target_chat_id="same-group", target_reply_to=key,
+                    )
+                with mock.patch.object(feishu_inbox_daemon.router_state,
+                                       "check_event_live_chat_guard", return_value={"blocked": True}):
+                    kept = feishu_inbox_daemon._filter_events_for_flush(
+                        [{"chat_id": "same-group", **event}], lane_name="test",
+                        cfg=mock.Mock(), gate_cfg_live=cfg,
+                        bot_info={"bot_numeric_ids": set(), "bot_names": set()},
+                        flush_ai_sent_ids=set(), lcg_enabled=True, lcg_window_secs=180,
+                        log_fn=lambda _: None,
+                    )
+                self.assertEqual(kept, [])
+                remaining = review_workbench.load_state(path)["items"]
+                self.assertEqual([i["target_reply_to"] for i in remaining], expected)
+
+    def test_snapshot_feedback(self) -> None:
+        def values(node):
+            if isinstance(node, list):
+                for child in node:
+                    yield from values(child)
+            if isinstance(node, dict):
+                if "wb_action" in node:
+                    yield node
+                for child in node.values():
+                    yield from values(child)
+
+        for case, opinion, expected in [
+            ("stable", "#2 revise", ["mcp:worker-A"]),
+            ("insert", "#2 revise", ["mcp:worker-A"]),
+            ("range", "#9 revise", []),
+            ("zero", "#0 revise", []),
+            ("incomplete", "#2", []),
+            ("changed", "#2 revise", []),
+            ("closed", "#2 revise", []),
+            ("disabled", "#2 revise", []),
+            ("plain", "revise", ["mcp:worker-B"]),
+            ("old_button", "", []),
+        ]:
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as td:
+                cfg = self._make_cfg(td, strategy="in_place_only")
+                path = Path(td) / "review-workbench.json"
+
+                def add(key, body="draft", allow=True):
+                    return review_workbench.upsert_item(
+                        path, title=key, body=body, kind="reply",
+                        source_thread="mcp:worker-" + key, target_chat_id="chat-" + key,
+                        target_reply_to="msg-" + key, allow_custom_reply=allow,
+                    )
+
+                _, a, _ = add("A", allow=case != "disabled")
+                state, b, _ = add("B")
+                card = review_workbench.build_workbench_card(state, cfg_data=cfg)
+                if case == "old_button":
+                    val = next(v for v in values(card) if v.get("action") == "reject")
+                    add("B", "replacement")
+                else:
+                    val = next(v for v in values(card) if v["wb_action"] == "item_custom_opinion")
+                    if case == "insert":
+                        add("C")
+                    if case == "changed":
+                        add("A", "replacement")
+                    if case == "closed":
+                        review_workbench.resolve_item(path, a["item_id"], status="resolved")
+                before = review_workbench.load_state(path)["items"]
+                event = {
+                    "event_id": "demo-" + case, "message_id": "demo-card",
+                    "operator_open_id": cfg["owner_bot_dm"]["owner_open_id"],
+                    "action_value": val, "form_value": {"custom_opinion": opinion},
+                }
+                calls = []
+                def send(tid, _body):
+                    calls.append(tid)
+                    return True, {}, ""
+                result = card_action_handler.handle_card_action_event(
+                    event, cfg, send_fn=send, update_card_fn=lambda *args: (True, "mock")
+                )
+                self.assertEqual(calls, expected)
+                if not expected:
+                    self.assertEqual(result["action"], "rejected")
+                    self.assertEqual(review_workbench.load_state(path)["items"], before)
+
+    def test_workbench_card_flat_string_values_and_stale_refresh_ux(self) -> None:
+        def iter_action_values(node):
+            if isinstance(node, list):
+                for child in node:
+                    yield from iter_action_values(child)
+            elif isinstance(node, dict):
+                if "wb_action" in node:
+                    yield node
+                for child in node.values():
+                    yield from iter_action_values(child)
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg = self._make_cfg(td, workbench_enabled=True, strategy="bump_on_new")
+            path = Path(td) / "review-workbench.json"
+            state, it_a, _ = review_workbench.upsert_item(
+                path,
+                title="草稿 A",
+                body="初版正文",
+                kind="reply",
+                source_thread="mcp:worker-A",
+                target_chat_id="chat-A",
+                target_reply_to="",
+            )
+            review_workbench.record_card_message_id(path, "om_active_card", chat_id="1000000000000000001")
+            state = review_workbench.load_state(path)
+
+            # 1. All button/form `value` fields must remain flat strings for Feishu Card 2.0 real-device safety
+            card = review_workbench.build_workbench_card(state, cfg_data=cfg)
+            action_vals = list(iter_action_values(card))
+            self.assertTrue(action_vals)
+            for av in action_vals:
+                for k, v in av.items():
+                    self.assertIsInstance(v, str, f"Card 2.0 button.value[{k!r}] must be str, got {type(v)}")
+
+            # 2. Empty/whitespace reply_targets must NOT accidentally supersede items with empty target_reply_to
+            _, cleared_blank = review_workbench.supersede_items_for_chat(
+                path, "chat-A", reply_targets=("", "   ")
+            )
+            self.assertEqual(cleared_blank, [])
+
+            # 3. Rewrite draft A (update_count 1 -> 2), then click old approve button on ACTIVE card -> auto-refreshes with notice
+            approve_val = next(v for v in action_vals if v.get("action") == "approve")
+            self.assertEqual(approve_val["wb_revision"], "1")
+            review_workbench.upsert_item(
+                path,
+                title="草稿 A",
+                body="修订版正文",
+                kind="reply",
+                source_thread="mcp:worker-A",
+                target_chat_id="chat-A",
+                target_reply_to="",
+            )
+            dispatched: list[str] = []
+            refreshed: list[tuple[str, str, str]] = []
+
+            def _send(tid, _body):
+                dispatched.append(tid)
+                return True, {}, ""
+
+            def _upd(_tok, mid, body_json, title):
+                refreshed.append((mid, title, body_json))
+                return True, "mock_refresh"
+
+            res_active_stale = card_action_handler.handle_card_action_event(
+                {
+                    "event_id": "ev-stale-active",
+                    "message_id": "om_active_card",
+                    "operator_open_id": cfg["owner_bot_dm"]["owner_open_id"],
+                    "action_value": approve_val,
+                },
+                cfg,
+                send_fn=_send,
+                update_card_fn=_upd,
+            )
+            self.assertFalse(res_active_stale["ok"])
+            self.assertEqual(res_active_stale["reason"], "stale_workbench_item")
+            self.assertTrue(res_active_stale["card_refreshed"])
+            self.assertEqual(dispatched, [])
+            self.assertEqual(len(refreshed), 1)
+            self.assertEqual(refreshed[0][0], "om_active_card")
+            self.assertIn("草稿已更新或条目已变更", refreshed[0][2])
+
+            # 4. Clicking an OLD archived card (message_id != card_message_id) must reject WITHOUT resurrecting the old card
+            res_old_card = card_action_handler.handle_card_action_event(
+                {
+                    "event_id": "ev-stale-archived",
+                    "message_id": "om_archived_old_card",
+                    "operator_open_id": cfg["owner_bot_dm"]["owner_open_id"],
+                    "action_value": approve_val,
+                },
+                cfg,
+                send_fn=_send,
+                update_card_fn=_upd,
+            )
+            self.assertFalse(res_old_card["ok"])
+            self.assertEqual(res_old_card["reason"], "stale_workbench_item")
+            self.assertTrue(res_old_card.get("stale_card_message"))
+            self.assertNotIn("card_refreshed", res_old_card)
+            self.assertEqual(len(refreshed), 1)
+
+            # 5. Legacy pre-upgrade card missing wb_shown on active card is rejected and auto-refreshed to new schema
+            legacy_form_val = {
+                "wb_action": "item_custom_opinion",
+                "wb_item_id": it_a["item_id"],
+                "wb_tab": "replies",
+                "action": "custom_opinion",
+            }
+            res_legacy = card_action_handler.handle_card_action_event(
+                {
+                    "event_id": "ev-legacy-card",
+                    "message_id": "om_active_card",
+                    "operator_open_id": cfg["owner_bot_dm"]["owner_open_id"],
+                    "action_value": legacy_form_val,
+                    "form_value": {"custom_opinion": "改一下措辞"},
+                },
+                cfg,
+                send_fn=_send,
+                update_card_fn=_upd,
+            )
+            self.assertFalse(res_legacy["ok"])
+            self.assertEqual(res_legacy["reason"], "missing_or_stale_workbench_selection")
+            self.assertTrue(res_legacy["card_refreshed"])
+            self.assertEqual(len(refreshed), 2)
+            self.assertIn("wb_shown", refreshed[1][2])
+
+
     def test_workbench_card_callbacks_tab_switch_approve_token_and_targeted_custom_opinion(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             cfg = self._make_cfg(td, workbench_enabled=True, strategy="in_place_only")
@@ -500,6 +720,7 @@ class TestReviewWorkbenchAndCustomSink(unittest.TestCase):
                 "action_value": {
                     "wb_action": "item_action",
                     "wb_item_id": it_wang["item_id"],
+                    "wb_revision": it_wang["update_count"],
                     "wb_tab": "replies",
                     "action": "approve",
                     "label": "✅ 确认发送",
@@ -534,6 +755,7 @@ class TestReviewWorkbenchAndCustomSink(unittest.TestCase):
                 "action_value": {
                     "wb_action": "item_custom_opinion",
                     "wb_item_id": "stale-or-default",
+                    "wb_shown": [[st_after["items"][0]["item_id"], st_after["items"][0]["update_count"]]],
                     "wb_tab": "replies",
                     "action": "custom_opinion",
                     "label": "提交修改意见",

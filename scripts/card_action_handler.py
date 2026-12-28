@@ -118,6 +118,44 @@ def _parse_action_value(raw: Any) -> Dict[str, Any]:
         return {"action": s}
 
 
+def _parse_workbench_revision(raw: Any) -> Optional[int]:
+    """Parse a positive integer workbench item revision from int or Feishu-stringified int."""
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw if raw >= 1 else None
+    s = str(raw or "").strip()
+    if s.isdigit():
+        parsed = int(s)
+        return parsed if parsed >= 1 else None
+    return None
+
+
+def _parse_workbench_shown(raw: Any) -> Optional[List[Tuple[str, int]]]:
+    """Parse `wb_shown` snapshot from either JSON string (Card 2.0 flat-string) or list."""
+    data: Any = raw
+    if isinstance(raw, str):
+        s = raw.strip()
+        if not s:
+            return None
+        try:
+            data = json.loads(s)
+        except Exception:
+            return None
+    if not isinstance(data, list):
+        return None
+    out: List[Tuple[str, int]] = []
+    for entry in data:
+        if not isinstance(entry, (list, tuple)) or len(entry) != 2:
+            return None
+        item_id = str(entry[0] or "").strip()
+        rev = _parse_workbench_revision(entry[1])
+        if not item_id or rev is None:
+            return None
+        out.append((item_id, rev))
+    return out
+
+
 def _extract_form_opinion(event: Dict[str, Any]) -> str:
     """Extract custom opinion text from `form_value` (lark-cli top-level or action.form_value) or `input_value`."""
     raw_action = event.get("action")
@@ -1022,29 +1060,123 @@ def handle_card_action_event(
             "event_id": event_id,
         }
 
-    # Support `#N <opinion>` targeted custom opinion on the shared workbench form
     custom_opinion_pre = _extract_form_opinion(event)
-    if wb_action == "item_custom_opinion" and custom_opinion_pre:
+    if wb_action in ("item_custom_opinion", "item_action"):
         wb_cfg = review_workbench.get_workbench_config(cfg)
-        idx_target, parsed_body = review_workbench.parse_targeted_custom_opinion(custom_opinion_pre)
-        if idx_target is not None:
-            wb_state_cur = review_workbench.load_state(wb_cfg["state_file"])
-            targeted = review_workbench.find_item_by_tab_index(
-                wb_state_cur,
-                wb_tab or str(wb_state_cur.get("active_tab") or "replies"),
-                idx_target,
+        current = review_workbench.load_state(wb_cfg["state_file"])
+        wb_mid = str(
+            event.get("message_id")
+            or event.get("open_message_id")
+            or ctx.get("open_message_id")
+            or ""
+        ).strip()
+        dm_cfg_wb = cfg.get("owner_bot_dm") if isinstance(cfg.get("owner_bot_dm"), dict) else {}
+
+        reject_notices = {
+            "stale_workbench_item": "草稿已更新或条目已变更，工作台已自动刷新，请在最新卡片确认。",
+            "missing_or_stale_workbench_selection": "卡片快照已过期，工作台已自动刷新，请在最新卡片确认。",
+            "invalid_workbench_selection": "卡片条目快照无效，工作台已自动刷新，请在最新卡片确认。",
+            "invalid_workbench_index": "条目编号无效，请按当前卡片上的 #1、#2 编号填写修改意见。",
+            "workbench_opinion_disabled": "该条目已关闭自定义意见输入，请直接点击卡片按钮操作。",
+        }
+
+        def reject_workbench(reason: str) -> Dict[str, Any]:
+            notice = reject_notices.get(reason, "草稿已更新，请在最新卡片确认。")
+            card_refreshed = False
+            refresh_via = ""
+            active_mid = str(current.get("card_message_id") or "").strip()
+            # Only in-place refresh the active workbench card (or when no card_message_id is recorded yet);
+            # never resurrect an archived pointer card created by `bump_on_new`.
+            should_refresh = (
+                reason in (
+                    "stale_workbench_item",
+                    "missing_or_stale_workbench_selection",
+                    "invalid_workbench_selection",
+                )
+                and (not active_mid or (wb_mid and wb_mid == active_mid))
             )
-            if targeted is not None:
-                val = dict(val)
-                wb_item_id = str(targeted.get("item_id") or "")
-                val["wb_item_id"] = wb_item_id
-                val["source_thread"] = str(targeted.get("source_thread") or "")
-                val["decision_id"] = str(targeted.get("decision_id") or "")
-                val["target_chat_id"] = str(targeted.get("target_chat_id") or "")
-                val["target_reply_to"] = str(targeted.get("target_reply_to") or "")
-                val["target_identity"] = str(targeted.get("target_identity") or "")
-                val["card_title"] = str(targeted.get("title") or "")[:120]
-                custom_opinion_pre = parsed_body
+            if should_refresh:
+                try:
+                    if update_card_fn is not None:
+                        card_obj = review_workbench.build_workbench_card(current, cfg_data=cfg, notice=notice)
+                        card_refreshed, refresh_via = update_card_fn(
+                            str(event.get("token") or ""),
+                            wb_mid or active_mid,
+                            json.dumps(card_obj, ensure_ascii=False),
+                            str(((card_obj.get("header") or {}).get("title") or {}).get("content") or "审阅工作台"),
+                        )
+                    elif active_mid:
+                        sync_res = review_workbench.sync_workbench_card(
+                            cfg,
+                            current,
+                            owner_open_id=str(dm_cfg_wb.get("owner_open_id") or op_oid),
+                            lark_cli=feishu_reply._find_lark_cli(),
+                            force_in_place=True,
+                            notice=notice,
+                            execute=True,
+                        )
+                        card_refreshed = bool(sync_res.get("ok"))
+                        refresh_via = str(sync_res.get("mode") or sync_res.get("error") or "")
+                except Exception as exc:
+                    refresh_via = f"refresh_error:{type(exc).__name__}"
+            out_rej: Dict[str, Any] = {
+                "ok": False,
+                "action": "rejected",
+                "reason": reason,
+                "notice": notice,
+                "event_id": event_id,
+            }
+            if should_refresh:
+                out_rej["card_refreshed"] = card_refreshed
+                if refresh_via:
+                    out_rej["card_refresh_via"] = refresh_via
+            elif active_mid and wb_mid and wb_mid != active_mid:
+                out_rej["stale_card_message"] = True
+            return out_rej
+
+        revision = _parse_workbench_revision(val.get("wb_revision"))
+        is_form = wb_action == "item_custom_opinion"
+        if is_form:
+            index, body = review_workbench.parse_targeted_custom_opinion(custom_opinion_pre)
+            if index is None and re.match(r"^#\s*\d", custom_opinion_pre.strip()):
+                return reject_workbench("invalid_workbench_index")
+            raw_shown = val.get("wb_shown")
+            shown = _parse_workbench_shown(raw_shown)
+            pos = (index or 1) - 1
+            if shown is None:
+                if raw_shown is None:
+                    return reject_workbench("missing_or_stale_workbench_selection")
+                return reject_workbench("invalid_workbench_selection")
+            if not 0 <= pos < len(shown):
+                return reject_workbench("missing_or_stale_workbench_selection")
+            wb_item_id, revision = shown[pos]
+            custom_opinion_pre = body
+
+        target = next(
+            (
+                it
+                for it in current.get("items", [])
+                if isinstance(it, dict) and str(it.get("item_id") or "") == wb_item_id
+            ),
+            None,
+        )
+        kinds = {"replies": "reply", "decisions": "decision"}
+        target_rev = _parse_workbench_revision(target.get("update_count", 1)) if target else None
+        if (
+            not target
+            or target.get("status", "pending") != "pending"
+            or target.get("kind") != kinds.get(wb_tab)
+            or revision is None
+            or target_rev != revision
+        ):
+            return reject_workbench("stale_workbench_item")
+        if is_form and not target.get("allow_custom_reply", True):
+            return reject_workbench("workbench_opinion_disabled")
+        val = dict(val)
+        for key in ("source_thread", "decision_id", "target_chat_id", "target_reply_to", "target_identity"):
+            val[key] = str(target.get(key) or "")
+        val["wb_item_id"] = wb_item_id
+        val["card_title"] = str(target.get("title") or "")[:120]
 
     target_tid = str(val.get("source_thread") or val.get("thread_id") or "").strip()
     kind = str(val.get("kind") or "").strip()

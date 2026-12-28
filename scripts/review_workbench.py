@@ -34,7 +34,7 @@ import sys
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -527,6 +527,7 @@ def supersede_items_for_chat(
     target_chat_id: str,
     *,
     reason: str = "主人已亲自处理",
+    reply_targets: Optional[Iterable[str]] = None,
     max_history: int = DEFAULT_MAX_HISTORY,
     now_ts: Optional[float] = None,
 ) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
@@ -534,6 +535,9 @@ def supersede_items_for_chat(
     tcid = str(target_chat_id or "").strip()
     if not tcid:
         return load_state(state_path), []
+    target_filter: Optional[Set[str]] = None
+    if reply_targets is not None:
+        target_filter = {str(mid or "").strip() for mid in reply_targets if str(mid or "").strip()}
     ts = float(now_ts if now_ts is not None else time.time())
 
     def _apply(state: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -544,6 +548,11 @@ def supersede_items_for_chat(
                 isinstance(it, dict)
                 and it.get("kind") == "reply"
                 and str(it.get("target_chat_id") or "").strip() == tcid
+                # None means an explicit chat-wide sweep. Empty means no proven match.
+                and (
+                    target_filter is None
+                    or str(it.get("target_reply_to") or "").strip() in target_filter
+                )
             ):
                 it["status"] = "superseded"
                 it["outcome_label"] = f"自动消除（{reason}）"
@@ -566,6 +575,7 @@ def maybe_supersede_for_owner_activity(
     target_chat_id: str,
     *,
     reason: str = "主人已亲自处理",
+    reply_targets: Optional[Iterable[str]] = None,
     lark_cli: Optional[str] = None,
     run_fn: Optional[Callable[..., Any]] = None,
 ) -> List[Dict[str, Any]]:
@@ -584,6 +594,7 @@ def maybe_supersede_for_owner_activity(
             state_path,
             target_chat_id,
             reason=reason,
+            reply_targets=reply_targets,
             max_history=wb_cfg["max_history"],
         )
         if not cleared:
@@ -648,6 +659,8 @@ def parse_targeted_custom_opinion(text: str) -> Tuple[Optional[int], str]:
     raw = str(text or "").strip()
     m = re.match(r"^#\s*(\d+)\s*[:：,\s]+(.+)$", raw, flags=re.DOTALL)
     if m:
+        if len(m.group(1)) > 6:
+            return None, raw
         idx = int(m.group(1))
         body = m.group(2).strip()
         if idx >= 1 and body:
@@ -701,6 +714,7 @@ def build_workbench_card(
     state: Dict[str, Any],
     *,
     cfg_data: Optional[Dict[str, Any]] = None,
+    notice: str = "",
 ) -> Dict[str, Any]:
     """Render the Schema 2.0 3-Tab Review Workbench Card (guaranteed < 120 elements)."""
     wb_cfg = get_workbench_config(cfg_data)
@@ -763,6 +777,9 @@ def build_workbench_card(
         }
     )
     elements.append({"tag": "hr"})
+    notice_text = str(notice or "").strip()
+    if notice_text:
+        elements.append({"tag": "markdown", "content": f"⚠️ {notice_text}"})
 
     # 2. Active tab body
     if active_tab in ("replies", "decisions"):
@@ -802,6 +819,7 @@ def build_workbench_card(
                     btn_val: Dict[str, Any] = {
                         "wb_action": "item_action",
                         "wb_item_id": iid,
+                        "wb_revision": str(int(it.get("update_count") or 1)),
                         "wb_tab": active_tab,
                         "action": btn["action"],
                         "label": btn["label"],
@@ -859,6 +877,12 @@ def build_workbench_card(
             if any(bool(x.get("allow_custom_reply", True)) for x in shown):
                 form_val: Dict[str, Any] = {
                     "wb_action": "item_custom_opinion",
+                    # Indices belong to this render, even when a newer item arrives (flat string for Card 2.0 safety).
+                    "wb_shown": json.dumps(
+                        [[str(x["item_id"]), int(x.get("update_count") or 1)] for x in shown],
+                        separators=(",", ":"),
+                        ensure_ascii=False,
+                    ),
                     "wb_item_id": str(first_item.get("item_id") or ""),
                     "wb_tab": active_tab,
                     "action": "custom_opinion",
@@ -1046,13 +1070,14 @@ def sync_workbench_card(
     is_new_item: bool = False,
     new_item_summary: str = "",
     force_in_place: bool = False,
+    notice: str = "",
     execute: bool = True,
     run_fn: Optional[Callable[..., Any]] = None,
 ) -> Dict[str, Any]:
     """Render and push/patch the persistent workbench card according to `refresh_strategy`."""
     wb_cfg = get_workbench_config(cfg_data)
     state_path = wb_cfg["state_file"]
-    card_dict = build_workbench_card(state, cfg_data=cfg_data)
+    card_dict = build_workbench_card(state, cfg_data=cfg_data, notice=notice)
     old_mid = str(state.get("card_message_id") or "").strip()
     strategy = wb_cfg["refresh_strategy"]
     should_bump = bool(is_new_item and not force_in_place and strategy == "bump_on_new")

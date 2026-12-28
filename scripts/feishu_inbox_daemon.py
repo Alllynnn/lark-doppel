@@ -2436,6 +2436,10 @@ def _filter_events_for_flush(
                     gate_cfg_live,
                     str(ev.get("chat_id") or ""),
                     reason=str(lcg.get("reason") or "主人已亲自处理"),
+                    # Blocking this event does not imply other topics are resolved.
+                    reply_targets=tuple(mid for mid in (
+                        ev_mid, str(ev.get("root_id") or "").strip()
+                    ) if mid),
                 )
                 continue
         evs.append(ev)
