@@ -696,3 +696,49 @@ class InboxReliability(unittest.TestCase):
                 self.assertEqual(larkx_watch.cmd_send(mock.Mock(), args), 3)
                 self.assertEqual(guard.call_args.kwargs["reply_to"], "42")
                 run.assert_not_called()
+
+    def test_owner_dm_rechecks_resolved_id_against_other_queues(self):
+        cfg = {"owner_bot_dm": {"chat_ids": ["100"], "oc_chat_id": "oc_owner", "owner_open_id": "ou_owner"}}
+        self.config.write_text(json.dumps(cfg))
+        self.queue.write_text(frame({"chat_id": "oc_other", "msg_id": "om_elsewhere"}))
+        with mock.patch.object(feishu_reply, "_resolve_om_message_id", return_value="om_elsewhere"):
+            rc, out, run = self._reply("100", "--root", "42", "--confirmed")
+        self.assertEqual(rc, 3, out)
+        self.assertEqual(json.loads(out)["reason"], "mismatched_owner_dm_om_cache")
+        run.assert_not_called()
+
+    def test_patch_accepts_verified_chat_alias_only(self):
+        cfg = {"permissions": {"auto_reply_allowlist_chat_ids": ["100"]},
+               "bot_identity": {"group_oc_chat_ids": {"100": "oc_a"}}}
+        self.config.write_text(json.dumps(cfg))
+        (self.root / "dispatch.jsonl").write_text('{"chat_id":"oc_a","sent_msg_id":"om_card"}\n')
+        with mock.patch.object(feishu_reply, "_patch_bot_card", return_value=0) as patch:
+            rc, out, _ = self._reply("100", "--update-message-id", "om_card")
+            self.assertEqual(rc, 0, out)
+            patch.assert_called_once()
+
+    def test_first_button_only_prompt_lists_scope_flags(self):
+        self.config.write_text(json.dumps({"permissions": {"approval_mode": "card_button_only"}}))
+        rc, out, run = self._reply("100", "--as", "user", "--reply-to", "42")
+        self.assertEqual(rc, 3)
+        run.assert_not_called()
+        for flag in ("--source-thread", "--target-chat-id", "--target-reply-to", "--target-identity"):
+            self.assertIn(flag, json.loads(out)["hint"])
+
+    def test_unknown_open_topic_requires_approval_of_actual_root(self):
+        for allowed in (False, True):
+            cfg = {"permissions": {"approval_mode": "card_button_only",
+                    "auto_reply_allowlist_chat_ids": ["oc_a"] if allowed else [],
+                    "approval_tokens_file": str(self.root / "tokens.json")}}
+            self.config.write_text(json.dumps(cfg))
+            for mid, expected in (("om_child", 3), ("om_root", 0)):
+                token = identity_policy.issue_approval_token(cfg, operator_open_id="owner", source_thread="thread",
+                    action_code="approve_reply", target_chat_id="oc_a", target_identity="bot", target_reply_to=mid)
+                with self.subTest(allowed=allowed, mid=mid):
+                    rc, out, run = self._reply("oc_a", "--reply-to", "om_child", "--root", "om_root",
+                                                "--confirmed", "--approval-token", token["token"])
+                    self.assertEqual(rc, expected, out)
+                    if expected == 3:
+                        run.assert_not_called()
+                    else:
+                        self.assertIn("om_root", run.call_args.args[0])

@@ -690,11 +690,12 @@ def _enforce_reply_confirmation_gate_ex(
             "chat_id": cid,
             "reply_flow": reply_flow,
             "hint": (
-                "External Feishu replies require human confirmation by default (permissions.auto_reply_feishu is false). "
-                "Send a draft approval card to owner_bot_dm (or preview without --execute), then re-run with --confirmed "
-                + ("--approval-token <token> " if approval_mode == identity_policy.APPROVAL_MODE_BUTTON_ONLY else "")
-                + "--execute after the owner approves — or explicitly add this chat_id to permissions.auto_reply_allowlist_chat_ids, "
-                "configure permissions.identity_routing, or set permissions.auto_reply_feishu=true."
+                "Send the owner a draft card with --source-thread, --target-chat-id, --target-identity "
+                "and --target-reply-to for replies or edits. Bind an unverified topic to its --root. "
+                "After approval, re-run with --confirmed --approval-token <token> --execute."
+                if approval_mode == identity_policy.APPROVAL_MODE_BUTTON_ONLY else
+                "Send a draft approval card to owner_bot_dm (or preview without --execute), then re-run "
+                "with --confirmed --execute after the owner approves."
             ),
         }
         print(json.dumps(payload, ensure_ascii=False))
@@ -2565,6 +2566,17 @@ def _send_owner_bot_dm(
         if oc_chat_id:
             owner_chats.add(oc_chat_id)
 
+        # Confirmation covers this DM only. The resolved routing ID can differ from the input.
+        if om_reply_id and args.execute and _message_chat_match(
+            cfg_data, om_reply_id, owner_chats, is_owner_dm_scope=True, db_path=eff_db_path, check_queues=True,
+        ) is False:
+            print(json.dumps({
+                "ok": False, "aborted": "reply_chat_mismatch",
+                "reason": "mismatched_owner_dm_om_cache" if topic_plan.get("from_om_cache") else "reply_chat_mismatch",
+                "chat_id": str(bot_dm.get("chat_id") or ""), "om_reply_to": om_reply_id,
+            }))
+            return 3
+
         check_target = explicit_root_arg or topic_root_num or om_reply_id or unresolved_ref
         root_verified = False
         for cand_check in (explicit_root_arg, topic_root_num, om_reply_id):
@@ -2607,41 +2619,6 @@ def _send_owner_bot_dm(
                 file=sys.stderr,
             )
             return 3
-
-        # Also reject if om-id-cache mapped to an om_* explicitly recorded under a non-owner chat
-        if strict_root_check and om_reply_id and bool(topic_plan.get("from_om_cache")):
-            if not _is_known_owner_dm_message_id(cfg_data, om_reply_id, db_path=eff_db_path):
-                pmo_cfg = cfg_data.get("pmo_collaboration") if isinstance(cfg_data, dict) else {}
-                log_path = Path(str((pmo_cfg or {}).get("dispatch_log_file") or DEFAULT_DISPATCH_LOG)).expanduser()
-                if log_path.is_file():
-                    try:
-                        for raw_ln in reversed(log_path.read_text(encoding="utf-8", errors="ignore").splitlines()):
-                            if om_reply_id not in raw_ln:
-                                continue
-                            rec = json.loads(raw_ln)
-                            if not isinstance(rec, dict) or str(rec.get("mode") or "") == "bot_card_patch":
-                                continue
-                            if str(rec.get("sent_msg_id") or "").strip() == om_reply_id:
-                                rcid = str(rec.get("chat_id") or "").strip()
-                                roc = str(rec.get("oc_chat_id") or "").strip()
-                                if rcid not in owner_chats and roc not in owner_chats and not str(rec.get("mode") or "").startswith("owner_bot_dm"):
-                                    print(
-                                        json.dumps(
-                                            {
-                                                "ok": False,
-                                                "aborted": "confirmation_required",
-                                                "reason": "mismatched_owner_dm_om_cache",
-                                                "chat_id": str(bot_dm.get("chat_id") or ""),
-                                                "root_id": check_target,
-                                                "om_reply_to": om_reply_id,
-                                            },
-                                            ensure_ascii=False,
-                                        )
-                                    )
-                                    return 3
-                                break
-                    except Exception:
-                        pass
 
     if unresolved_ref and not om_reply_id:
         print(
@@ -4179,7 +4156,7 @@ def main() -> int:
             if is_owner_dm and _is_known_owner_dm_message_id(cfg_data, patch_mid):
                 patch_verified = True
             elif bot_patch_allowed and _is_known_chat_message_id(
-                cfg_data, patch_mid, {str(args.chat_id).strip()}
+                cfg_data, patch_mid, set(identity_policy._equivalent_chat_ids(cfg_data, args.chat_id))
             ):
                 patch_verified = True
             if not patch_verified:
@@ -4269,6 +4246,14 @@ def main() -> int:
             )
             return 1
         if str(args.chat_id).strip().startswith("oc_"):
+            # For an unknown explicit root, a child's approval cannot authorize the CLI's
+            # actual routing destination. Match the same root as the allowlisted chat guard.
+            if (args.execute and not args.no_topic and str(args.root or "").startswith("om_")
+                    and approval_target != args.root and _message_chat_match(
+                        cfg_data, args.root, set(identity_policy._equivalent_chat_ids(cfg_data, args.chat_id)),
+                        db_path=larkx_watch.EnvConfig().db_path, check_queues=True,
+                    ) is None):
+                approval_target = args.root
             confirm_rc, bot_p2p_claim = _enforce_reply_confirmation_gate_ex(
                 cfg_data,
                 str(args.chat_id),
