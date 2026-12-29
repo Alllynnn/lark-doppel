@@ -1561,6 +1561,7 @@ def _build_bot_card_json(
     *,
     card_style: str = "default",
     card_footer: str = "",
+    direct_digest: str = "",
     decision_id: Optional[str] = None,
     decision_options: Optional[List[str]] = None,
     allow_custom_reply: bool = True,
@@ -1682,12 +1683,11 @@ def _build_bot_card_json(
     if progress_md:
         elements.append({"tag": "markdown", "content": progress_md, "text_size": "notation"})
         elements.append({"tag": "hr"})
-    elements.append(
-        {
-            "tag": "markdown",
-            "content": card_md,
-        }
-    )
+    if direct_digest:
+        # Display the literal outgoing source, including Markdown syntax.
+        elements.append({"tag": "div", "text": {"tag": "plain_text", "content": text}})
+    else:
+        elements.append({"tag": "markdown", "content": card_md})
     if collapsible_panel is not None:
         elements.append(collapsible_panel)
     if action_elements:
@@ -1702,6 +1702,14 @@ def _build_bot_card_json(
 
     if opts:
         eff_dec_id = dec_id or f"dec_{int(time.time())}"
+        decision_value = {
+            "kind": "direct_review" if direct_digest else "avatar_decision",
+            "decision_id": eff_dec_id,
+            "source_thread": source_thread,
+        }
+        if direct_digest:
+            decision_value["direct_digest"] = direct_digest
+        edit_value = dict(decision_value, kind="direct_review_edit" if direct_digest else "avatar_decision_custom")
         elements.append({"tag": "hr"})
         # Mobile-friendly button layout:
         # - Short labels (<= 4 chars) & <= 3 buttons: equal-width single row (trisect/bisect)
@@ -1724,12 +1732,7 @@ def _build_bot_card_json(
                                 "behaviors": [
                                     {
                                         "type": "callback",
-                                        "value": {
-                                            "kind": "avatar_decision",
-                                            "decision_id": eff_dec_id,
-                                            "choice": label,
-                                            "source_thread": source_thread,
-                                        },
+                                        "value": {**decision_value, "choice": label},
                                     }
                                 ],
                             }
@@ -1755,12 +1758,7 @@ def _build_bot_card_json(
                         "behaviors": [
                             {
                                 "type": "callback",
-                                "value": {
-                                    "kind": "avatar_decision",
-                                    "decision_id": eff_dec_id,
-                                    "choice": label,
-                                    "source_thread": source_thread,
-                                },
+                                "value": {**decision_value, "choice": label},
                             }
                         ],
                     }
@@ -1805,11 +1803,7 @@ def _build_bot_card_json(
                                             "behaviors": [
                                                 {
                                                     "type": "callback",
-                                                    "value": {
-                                                        "kind": "avatar_decision_custom",
-                                                        "decision_id": eff_dec_id,
-                                                        "source_thread": source_thread,
-                                                    },
+                                                    "value": edit_value,
                                                 }
                                             ],
                                         }
@@ -3941,6 +3935,7 @@ def main() -> int:
     parser.add_argument("--target-reply-to", default="", help="Optional target external reply_to msg_id bound into interactive draft approval card buttons")
     parser.add_argument("--target-identity", default="", help="Optional target reply identity (user|bot) bound into interactive draft approval card buttons")
     parser.add_argument("--execute", action="store_true", help="Actually send message (without this, runs dry-run)")
+    parser.add_argument("--direct-review", action="store_true", help="Review exact personal reply text in a standalone owner card and send on button click without waking T3")
     args = parser.parse_args()
 
     text = _read_text(args).rstrip("\n")
@@ -3950,6 +3945,10 @@ def main() -> int:
 
     cfg_path = Path(args.config).expanduser()
     cfg_data = _load_config(cfg_path)
+    if args.direct_review:
+        import direct_review
+
+        return direct_review.publish(args, cfg_data, text)
     lcg_policy = _get_live_guard_policy(cfg_data)
     if args.live_guard_secs is None:
         args.live_guard_secs = lcg_policy["window_secs"] if lcg_policy["enabled"] else 0

@@ -59,3 +59,23 @@
    - 点击 Tab 按钮直接原地切换不唤醒 T3 线程；点击条目审批按钮完全兼容 `card_button_only` 一次性 `--approval-token`；
    - 如已有外部自研聚合卡/桌面工作台，也可配置 `owner_bot_dm.custom_sink` 插件钩子（JSON over stdin，严格 Fail-Open）无侵入接管。
    - **Turbo 模式**（`autonomy_mode = "turbo"`）默认关闭常驻工作台，保持独立决策卡直弹，并可通过 `interactive_cards.dedup_by_source_thread: true` 自动合并同一线程的重复决策卡。
+
+## 可选的个人号审稿卡直发
+
+在生成草稿时使用 `--direct-review`。此模式只适用于已开启 `card_button_only`、需要审批且开启真人接管保护的个人号。配置好主人的 `owner_bot_dm.owner_open_id` 和 `oc_chat_id`，并确保发送脚本和回调服务使用同一版代码、同一套配置和状态目录。先更新回调服务，再生成新版卡片。
+
+每条消息使用全新的决策编号。正文文件只放要发给对方的原文。示例默认预览，核对后追加 `--execute` 将独立审稿卡发给主人。
+
+```bash
+python scripts/feishu_reply.py --direct-review \
+  --chat-id "<主人机器人私聊数字ID>" --as bot \
+  --source-thread "<承办线程ID>" --decision-id "send-<UUID>" \
+  --target-chat-id "<对方私聊或群数字ID>" --target-identity user \
+  --target-reply-to "<原消息数字ID>" --format plain --text-file reply.txt
+```
+
+- 主动私信省略 `--target-reply-to`。群聊必须指定本群收到的原消息。可用 `--format rich` 审核 Markdown 源文。卡片显示目标、原消息、话题、发送身份、提及和完整正文。此选项使用独立卡片，不经过聚合工作台、自定义收件端或旧卡复用。
+- **确认发送**后，回调程序核对主人、私聊、原卡、决策编号、承办线程和会话上下文。它从本机 SQLite 取出送审快照，签发单次凭证并调用现有个人号发送组件，再在原卡显示结果。承办线程不需要再次发送。
+- **取消发送**和**我亲自回**就地结束。只有**提交意见**会唤醒原承办线程改稿，旧稿随即失效。旧版卡片、机器人回复和一般决策仍走原流程。
+- 同一原消息的新直发卡取代旧卡。主动私信按承办线程和收件人区分。卡片有效期 24 小时。会话变化、真人接管或凭证异常时停止。发送超时、进程中断或回执不明确时，先核对原会话和发送记录，禁止自动重发、改发群主会话或回退给模型再次投递。
+- 使用 `feishu-state.db` 中的 `direct_reviews` 表按编号检查状态。认领后清空正文快照，保留状态及消息 ID。审计日志仍含审稿原文，请按私密数据管理。处于 `sending` 或 `unknown` 的相同目标会阻止新的直发，须人工核实。

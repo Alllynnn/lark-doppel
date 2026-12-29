@@ -100,6 +100,19 @@ CREATE TABLE IF NOT EXISTS bindings (
 CREATE INDEX IF NOT EXISTS idx_bindings_updated_ts ON bindings(updated_ts);
 CREATE INDEX IF NOT EXISTS idx_bindings_thread_id ON bindings(thread_id);
 
+CREATE TABLE IF NOT EXISTS direct_reviews (
+    decision_id TEXT PRIMARY KEY,
+    card_id TEXT UNIQUE,
+    source_thread TEXT NOT NULL,
+    chat_id TEXT NOT NULL,
+    reply_to TEXT NOT NULL,
+    created REAL NOT NULL,
+    snapshot TEXT NOT NULL,
+    status TEXT NOT NULL,
+    sent_msg_id TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_direct_reviews_target ON direct_reviews(chat_id, reply_to, status);
+
 CREATE TABLE IF NOT EXISTS receipts (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     ts TEXT NOT NULL,

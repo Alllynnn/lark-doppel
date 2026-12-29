@@ -223,7 +223,9 @@ def _default_update_card(
 ) -> Tuple[bool, str]:
     lark_cli = feishu_reply._find_lark_cli()
     clean_title = str(title or "").strip()
-    if clean_title.startswith("已取消"):
+    if clean_title.startswith(("已发送", "未发送", "本人已回复", "已由本人接管", "发送结果待核实", "意见投递失败")):
+        progress_stage, progress_steps = "", ""
+    elif clean_title.startswith("已取消"):
         progress_stage, progress_steps = "已取消", "待确认,已取消"
     elif clean_title.startswith("已暂缓"):
         progress_stage, progress_steps = "已暂缓", "待确认,已暂缓"
@@ -1066,6 +1068,7 @@ def handle_card_action_event(
     seen_event_ids: Optional[Set[str]] = None,
     state_file: Any = _STATE_FILE_UNSET,
     event_topics_path: Optional[Path] = None,
+    config_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Process one `card.action.trigger` event with strict owner authorization, alias resolution & persistent idempotency."""
     if state_file is _STATE_FILE_UNSET:
@@ -1094,6 +1097,14 @@ def handle_card_action_event(
     action_fallback = raw_action.get("value") if isinstance(raw_action, dict) else None
     val = _parse_action_value(event.get("action_value") or action_fallback)
     ctx = event.get("context") if isinstance(event.get("context"), dict) else {}
+    if val.get("kind") in ("direct_review", "direct_review_edit"):
+        import direct_review
+
+        return direct_review.handle(
+            event, val, cfg, config_path or DEFAULT_CONFIG_PATH, op_oid,
+            opinion=_extract_form_opinion(event), send_fn=send_fn,
+            update_fn=update_card_fn or _default_update_card,
+        )
     wb_action = str(val.get("wb_action") or "").strip().lower()
     wb_item_id = str(val.get("wb_item_id") or "").strip()
     wb_tab = str(val.get("wb_tab") or "").strip().lower()
@@ -1841,7 +1852,7 @@ def consume_loop(
                     processing_event = True
                     try:
                         cfg = router_state._load_json(cfg_path, {})
-                        res = handle_card_action_event(ev, cfg, seen_event_ids=seen)
+                        res = handle_card_action_event(ev, cfg, seen_event_ids=seen, config_path=cfg_path)
                         res_json = json.dumps(res, ensure_ascii=False)
                         if sys.stdout is not None:
                             try:
@@ -2074,7 +2085,7 @@ def main() -> int:
     if args.event_json:
         ev = json.loads(args.event_json)
         cfg = router_state._load_json(cfg_path, {})
-        res = handle_card_action_event(ev, cfg)
+        res = handle_card_action_event(ev, cfg, config_path=cfg_path)
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0 if res.get("ok") else 1
     parser.print_help()
