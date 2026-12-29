@@ -134,7 +134,7 @@ flowchart LR
 | --- | --- | --- |
 | 实时收消息（全私聊 + 全群 + 话题 + 表情） | ✅ 个人号可见即收，跨租户可用 | ❌ 仅限机器人已入群且需企业审批事件订阅 |
 | 个人号自然回复 + 原生 Markdown 富文本 | ✅ `richtext_md.py` 原生 POST 富文本 | ⚠️ 仅支持机器人身份或受限用户态 |
-| 给主人发带**未读红点**的请示卡片与私聊话题自动跟进 | ❌ 个人号自发自收无红点提醒（普通同事 P2P 话题走 `larkx --root` 自动跟进） | ✅ `lark-cli --as bot`（普通消息 `+messages-send`，P2P 话题内自动解析 `om_*` 走 `+messages-reply --reply-in-thread` 并支持二级降级） |
+| 给主人发带**未读红点**的请示卡片与私聊话题自动跟进 | ❌ 个人号自发自收无红点提醒（普通同事 P2P 话题走 `larkx --root` 自动跟进） | ✅ `lark-cli --as bot`（普通消息 `+messages-send`，P2P 话题内优先调用轻量原生 `/open-apis/im/v1/messages` 接口解析 `om_*` 并带时间戳交叉校验批量预热 `om-id-cache.json`，失败自动降级 `+chat-messages-list`，随后走 `+messages-reply --reply-in-thread` 并支持二级降级） |
 | 群内 `@Bot` Schema 2.0 彩色交互卡片 / Digest 分组卡片 | ❌ | ✅ `feishu_reply.py --as auto` 自动切换卡片（支持 `--card-style digest`、失败自动降级 Markdown） |
 
 > **安全铁律**：`LarkAgentX` 必须永远运行在**纯接收模式**（`LARKX_AGENT_BACKEND=none`、`LARKX_MARK_READ=false`，绝不加 `--agent`），只负责把消息同步到本地只读 SQLite `messages.db` 与下载媒体附件；一切决策与发送完全由本框架受控执行。

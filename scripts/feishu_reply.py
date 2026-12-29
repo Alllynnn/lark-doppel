@@ -3207,6 +3207,58 @@ def _match_om_id_in_messages(
     return ""
 
 
+def _bot_message_content(raw: Any) -> str:
+    """Flatten text, localized posts and cards, keeping opaque content as-is."""
+    if isinstance(raw, str):
+        try:
+            value = json.loads(raw)
+        except ValueError:
+            return raw
+    else:
+        value = raw
+
+    def render(node: Any) -> str:
+        if isinstance(node, str):
+            return node
+        if isinstance(node, list):
+            # A post contains rows of inline fragments (including links).
+            sep = "\n" if node and isinstance(node[0], list) else ""
+            return sep.join(render(part) for part in node)
+        if isinstance(node, dict):
+            return "".join(
+                render(v)
+                for k, v in node.items()
+                if k in ("text", "title", "content", "elements", "user_name")
+                or isinstance(v, (list, dict))
+            )
+        return ""
+
+    return render(value) or str(raw or "")
+
+
+def _parse_bot_message_page(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
+    if payload.get("ok") is False or str(payload.get("code", 0)) != "0":
+        raise ValueError("message list request failed")
+    data = payload["data"]
+    if isinstance(data.get("messages"), list):
+        return data["messages"]  # Already normalized by the CLI.
+    items = data["items"]
+    if not isinstance(items, list):
+        raise ValueError("invalid message list")
+    messages: List[Dict[str, Any]] = []
+    for item in items:
+        if not item.get("message_id"):
+            raise ValueError("missing message ID")
+        raw = (item.get("body") or {}).get("content", item.get("content", ""))
+        messages.append({
+            "message_id": item["message_id"],
+            "message_position": item.get("message_position"),
+            "create_time": item.get("create_time"),
+            "content": _bot_message_content(raw),
+        })
+    return messages
+
+
 def _query_bot_chat_messages(
     oc_chat_id: str,
     page_size: int = 30,
@@ -3214,6 +3266,46 @@ def _query_bot_chat_messages(
     end_iso: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     lark_cli = _find_lark_cli()
+    page_size = max(5, min(page_size, 50))
+    # Prefer the lightweight native im/v1/messages endpoint to avoid the shortcut's
+    # extra calls for sender details and thread expansion.
+    try:
+        params: Dict[str, Any] = {
+            "container_id_type": "chat",
+            "container_id": oc_chat_id,
+            "sort_type": "ByCreateTimeDesc",
+            "page_size": page_size,
+        }
+        for key, iso in (("start_time", start_iso), ("end_time", end_iso)):
+            if iso:
+                params[key] = str(int(datetime.fromisoformat(iso.replace("Z", "+00:00")).timestamp()))
+        cmd = [
+            lark_cli,
+            "api",
+            "GET",
+            "/open-apis/im/v1/messages",
+            "--as",
+            "bot",
+            "--params",
+            json.dumps(params),
+        ]
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=platform_compat.utf8_env(),
+            timeout=8,
+            **platform_compat.subprocess_hidden_kwargs(),
+        )
+        if proc.returncode == 0:
+            return _parse_bot_message_page(json.loads(proc.stdout))
+    except subprocess.TimeoutExpired:
+        return []  # Network stall/outage: fail fast instead of doubling timeout on legacy fallback.
+    except Exception:
+        pass  # Older CLI, invalid time window or malformed response: use the original shortcut.
+
     cmd = [
         lark_cli,
         "im",
@@ -3224,7 +3316,7 @@ def _query_bot_chat_messages(
         "bot",
         "--no-reactions",
         "--page-size",
-        str(max(5, min(page_size, 50))),
+        str(page_size),
         "--format",
         "json",
     ]
@@ -3240,7 +3332,7 @@ def _query_bot_chat_messages(
             encoding="utf-8",
             errors="replace",
             env=platform_compat.utf8_env(),
-            timeout=25,
+            timeout=15,
             **platform_compat.subprocess_hidden_kwargs(),
         )
         if proc.returncode != 0:
@@ -3251,9 +3343,10 @@ def _query_bot_chat_messages(
         return []
 
 
-def _cache_om_id(cache_path: Path, numeric_id: str, om_id: str) -> None:
-    if not numeric_id or not om_id.startswith("om_"):
-        return
+def _cache_om_ids_batch(cache_path: Path, pairs: Dict[str, str]) -> int:
+    valid = {str(k): v for k, v in pairs.items() if k and isinstance(v, str) and v.startswith("om_")}
+    if not valid:
+        return 0
     try:
         cache_path.parent.mkdir(parents=True, exist_ok=True)
         lock_path = cache_path.with_suffix(".lock")
@@ -3261,13 +3354,73 @@ def _cache_om_id(cache_path: Path, numeric_id: str, om_id: str) -> None:
             with platform_compat.file_lock(lf, exclusive=True):
                 data = _load_json_safe(cache_path)
                 mapping = data.get("map") if isinstance(data.get("map"), dict) else {}
-                mapping[str(numeric_id)] = str(om_id)
+                mapping.update(valid)
                 if len(mapping) > 2000:
                     keys = list(mapping.keys())[-1500:]
                     mapping = {k: mapping[k] for k in keys}
                 _save_json_atomic(cache_path, {"map": mapping, "updated_ts": int(time.time())})
+        return len(valid)
     except Exception:
-        pass
+        return 0
+
+
+def _cache_om_id(cache_path: Path, numeric_id: str, om_id: str) -> None:
+    if numeric_id and om_id.startswith("om_"):
+        _cache_om_ids_batch(cache_path, {str(numeric_id): om_id})
+
+
+def _normalize_epoch_secs(raw: Any) -> Optional[int]:
+    """Normalize epoch seconds/milliseconds or ISO-8601 string to integer Unix seconds."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    s = str(raw).strip()
+    if not s:
+        return None
+    if s.isdecimal():
+        val = int(s)
+        return val // 1000 if val > 10_000_000_000 else val
+    try:
+        return int(datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp())
+    except ValueError:
+        return None
+
+
+def _page_om_ids(db_path: Path, chat_id: str, messages: List[Dict[str, Any]]) -> Dict[str, str]:
+    """Map only positive, chat-local positions with create_time cross-check to prevent cross-chat poisoning."""
+    if not chat_id or not db_path:
+        return {}
+    try:
+        if not db_path.is_file():
+            return {}
+        by_position: Dict[int, Tuple[str, Optional[int]]] = {}
+        for msg in messages:
+            pos = str(msg.get("message_position") or "")
+            mid = str(msg.get("message_id") or "")
+            if pos.isdecimal() and int(pos) > 0 and mid.startswith("om_"):
+                by_position[int(pos)] = (mid, _normalize_epoch_secs(msg.get("create_time")))
+        if not by_position:
+            return {}
+        placeholders = ",".join("?" for _ in by_position)
+        con = sqlite3.connect(platform_compat.sqlite_ro_uri(db_path), uri=True, timeout=0.25)
+        try:
+            rows = con.execute(
+                f"SELECT msg_id, position, create_time FROM messages WHERE chat_id = ? AND position IN ({placeholders})",
+                (chat_id, *by_position),
+            )
+            matched: Dict[str, str] = {}
+            for mid, pos, db_ct in rows:
+                if not str(mid).isdecimal():
+                    continue
+                om_id, api_ts = by_position[int(pos)]
+                db_ts = _normalize_epoch_secs(db_ct)
+                if api_ts is not None and db_ts is not None and abs(api_ts - db_ts) > 10:
+                    continue  # Cross-chat/stale position collision guard
+                matched[str(mid)] = om_id
+            return matched
+        finally:
+            con.close()
+    except (sqlite3.Error, OSError, ValueError, OverflowError, TypeError):
+        return {}
 
 
 def _resolve_om_message_id(
@@ -3290,29 +3443,38 @@ def _resolve_om_message_id(
         return cached
 
     # 2. Look up position & create_time in messages.db
-    meta = _lookup_message(db_path, tid)
+    try:
+        meta = _lookup_message(db_path, tid)
+    except (sqlite3.Error, OSError):
+        return ""  # No position or snippet available to identify the target.
     pos = int((meta or {}).get("position") or 0)
     ct = int((meta or {}).get("create_time") or 0)
     if ct > 10_000_000_000:
         ct //= 1000
     snippet = str((meta or {}).get("content") or "")
+    if pos <= 0 and not snippet.strip():
+        return ""  # Nothing to match against; avoid wasted network calls.
 
-    # 3. Targeted time-window query (works for topics of any age in 1 fast call)
+    # 3. Try the targeted window first, then the latest page.
+    windows: List[Dict[str, str]] = [{}]
     if ct > 0:
-        start_iso = datetime.fromtimestamp(ct - 120, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        end_iso = datetime.fromtimestamp(ct + 120, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        msgs = _query_bot_chat_messages(oc_chat_id, page_size=30, start_iso=start_iso, end_iso=end_iso)
+        windows.insert(0, {
+            "start_iso": datetime.fromtimestamp(ct - 120, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "end_iso": datetime.fromtimestamp(ct + 120, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        })
+    chat_id = str((meta or {}).get("chat_id") or "")
+    for window in windows:
+        msgs = _query_bot_chat_messages(oc_chat_id, page_size=30, **window)
         found = _match_om_id_in_messages(msgs, pos, snippet)
-        if found:
+        pairs = _page_om_ids(db_path, chat_id, msgs)
+        if pairs:
+            if found:
+                pairs[tid] = found
+            _cache_om_ids_batch(cache_path, pairs)
+        elif found:
             _cache_om_id(cache_path, tid, found)
+        if found:
             return found
-
-    # 4. Fallback: latest 30 messages in group
-    msgs = _query_bot_chat_messages(oc_chat_id, page_size=30)
-    found = _match_om_id_in_messages(msgs, pos, snippet)
-    if found:
-        _cache_om_id(cache_path, tid, found)
-        return found
 
     return ""
 
