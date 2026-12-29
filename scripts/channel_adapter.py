@@ -293,14 +293,14 @@ class JsonlQueueChannelAdapter(ChannelAdapter):
             return []
         out: List[Dict[str, Any]] = []
         seen: set[int] = set()
-        for raw_line in self.queue_path.read_bytes().decode("utf-8").split("\n"):
-            line = raw_line.strip()
-            if not line:
+        for line in self.queue_path.read_bytes().split(b"\n"):
+            if not line.strip():
                 continue
             try:
-                obj = json.loads(line)
-            except Exception:
-                continue
+                obj = json.loads(line.decode("utf-8"))
+            except ValueError:
+                # An external producer may still be writing. Never pass an unreadable frame.
+                break
             if not isinstance(obj, dict):
                 continue
             # Support both flat single-event lines and {"events": [...]} batch envelopes

@@ -3644,7 +3644,7 @@ def cmd_send(cfg: EnvConfig, args: argparse.Namespace) -> int:
             confirmed=bool(getattr(args, "confirmed", False)),
             approval_token=str(getattr(args, "approval_token", "") or ""),
             source_thread=str(getattr(args, "source_thread", "") or ""),
-            reply_to=str(getattr(args, "guard_reply_to", None) or getattr(args, "quote", None) or ""),
+            reply_to=str(getattr(args, "guard_reply_to", None) or args.quote or args.root or ""),
             claim_token=True,
             _claim_out=token_claim,
         )
@@ -3712,7 +3712,7 @@ def cmd_send(cfg: EnvConfig, args: argparse.Namespace) -> int:
         confirmed=bool(getattr(args, "confirmed", False)),
         approval_token=str(getattr(args, "approval_token", "") or ""),
         source_thread=str(getattr(args, "source_thread", "") or ""),
-        reply_to=str(getattr(args, "guard_reply_to", None) or getattr(args, "quote", None) or ""),
+        reply_to=str(getattr(args, "guard_reply_to", None) or args.quote or args.root or ""),
         claim_token=True,
         _claim_out=token_claim_cli,
     )

@@ -270,8 +270,7 @@ def _read_unprocessed_events(
                 if key not in seen_keys:
                     seen_keys.add(key)
                     ev_copy = dict(ev)
-                    if alert_ts and not ev_copy.get("_alert_ts"):
-                        ev_copy["_alert_ts"] = alert_ts
+                    ev_copy["_alert_ts"] = alert_ts
                     out.append(ev_copy)
                 continue
             if eid > last_processed_id:
@@ -2191,7 +2190,7 @@ def _lane_state(path: Path) -> Dict[str, Any]:
 def _watermarks(events: List[Dict[str, Any]]) -> Dict[str, Any]:
     marks = {"id": 0, "reaction_id": 0, "bot_p2p_id": 0, "alert_ts": ""}
     for ev in events:
-        if ev.get("_alert_ts"):
+        if "_alert_ts" in ev:
             marks["alert_ts"] = max(marks["alert_ts"], ev["_alert_ts"])
             continue
         kind = ev.get("event_kind")
@@ -3237,9 +3236,11 @@ def dispatch_bound_lane(
 ) -> Dict[str, Any]:
     """Deterministically dispatch bound events in a fast-track lane directly to target threads."""
     queue_path, proc_path = _resolve_lane_files(lane, cfg)
-    last_proc, last_proc_react, _ = _read_processed_cursors(proc_path)
-    last_proc_alert_ts, _ = _read_processed_alert_ts(proc_path)
-    last_bp, _ = _read_processed_bot_p2p_cursors(proc_path)
+    snapshot = _lane_state(proc_path)
+    last_proc = int(snapshot["last_processed_id"])
+    last_proc_react = int(snapshot.get("last_processed_reaction_id") or 0)
+    last_bp = int(snapshot.get("last_processed_bot_p2p_id") or 0)
+    last_proc_alert_ts = str(snapshot.get("last_processed_alert_ts") or "").replace(" ", "T")
     events = _read_unprocessed_events(
         queue_path,
         last_proc,
@@ -3507,8 +3508,8 @@ def cmd_ack(args: argparse.Namespace) -> int:
                 done = int(ev["reaction_id"]) <= new_react
             elif ev.get("event_kind") == "bot_p2p_message":
                 done = int(ev["bot_p2p_id"]) <= new_bp
-            elif ev.get("_alert_ts"):
-                done = ev["_alert_ts"] <= new_alert_ts
+            elif "_alert_ts" in ev:
+                done = bool(ev["_alert_ts"]) and ev["_alert_ts"] <= new_alert_ts
             else:
                 done = int(ev.get("id") or 0) <= new_id
             (delivered if done else remaining).append(ev)

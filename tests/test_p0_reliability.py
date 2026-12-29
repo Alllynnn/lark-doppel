@@ -526,3 +526,173 @@ class InboxReliability(unittest.TestCase):
         self.assertIn("已收到", str(response))
         self.assertEqual(failed["toast"]["type"], "error")
         self.assertNotIn("card", failed)
+
+    def _reply(self, chat, *args, results=None):
+        from contextlib import redirect_stderr
+        cmd = ["feishu_reply.py", "--chat-id", chat, "--config", str(self.config), "--text",
+               "test", "--source-thread", "thread", "--execute", "--no-log", *args]
+        out = io.StringIO()
+        with (mock.patch.object(sys, "argv", cmd),
+              mock.patch.object(feishu_reply, "DEFAULT_STATE_DIR", self.root),
+              mock.patch.object(feishu_reply, "DEFAULT_OM_ID_CACHE", self.root / "cache.json"),
+              mock.patch.object(feishu_reply, "DEFAULT_DISPATCH_LOG", self.root / "dispatch.jsonl"),
+              mock.patch.object(feishu_reply, "_find_lark_cli", return_value="lark-cli"),
+              mock.patch.object(larkx_watch, "EnvConfig") as env,
+              mock.patch.object(larkx_watch, "_check_owner_live_chat_guard", return_value=None),
+              mock.patch("subprocess.run", side_effect=results,
+                         return_value=subprocess.CompletedProcess([], 0, '{"code":0}', "")) as run,
+              redirect_stdout(out), redirect_stderr(io.StringIO())):
+            env.return_value.db_path = self.db
+            env.return_value.my_user_id.return_value = "user"
+            rc = feishu_reply.main()
+        return rc, out.getvalue(), run
+
+    def test_foreign_open_message_rejected_before_any_send(self):
+        self.config.write_text(json.dumps({"permissions": {"auto_reply_feishu": True},
+            "bot_identity": {"group_oc_chat_ids": {"100": "oc_a"}}}), encoding="utf-8")
+        self.queue.write_text(frame({"chat_id": "oc_b", "msg_id": "om_b"}), encoding="utf-8")
+        (self.root / "dispatch.jsonl").write_text('{"chat_id":"oc_b","sent_msg_id":"om_sent"}\n')
+        (self.root / "cache.json").write_text('{"map":{"42":"om_cache"}}')
+        def lookup(_, mid):
+            return {"chat_id": "200"} if mid == "42" else None
+        for chat, flag, mid in [("oc_a", "--reply-to", "om_b"), ("oc_a", "--quote", "om_sent"),
+                                ("100", "--reply-to", "om_cache"), ("100", "--root", "om_b"),
+                                ("oc_a", "--update-message-id", "om_sent")]:
+            with self.subTest(chat=chat, flag=flag, mid=mid), mock.patch.object(
+                    feishu_reply, "_lookup_message", side_effect=lookup):
+                rc, out, run = self._reply(chat, "--as", "bot", flag, mid, "--confirmed")
+                self.assertEqual(rc, 3, out)
+                self.assertEqual(json.loads(out)["aborted"], "reply_chat_mismatch")
+                run.assert_not_called()
+
+    def test_numeric_bot_allowlist_cannot_authorize_unknown_om(self):
+        cfg = {"permissions": {"auto_reply_allowlist_chat_ids": ["100"]},
+               "bot_identity": {"group_oc_chat_ids": {"100": "oc_a"}}}
+        self.config.write_text(json.dumps(cfg))
+        args = ["--as", "bot", "--reply-to", "om_child"]
+        rc, out, run = self._reply("100", *args)
+        self.assertEqual(rc, 3, out)
+        self.assertEqual(json.loads(out)["reason"], "unverified_allowlist_om_target")
+        run.assert_not_called()
+        self.queue.write_text(frame({"chat_id": "oc_a", "msg_id": "om_child"}))
+        rc, out, run = self._reply("100", *args)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("+messages-reply", run.call_args.args[0])
+
+    def _button_token(self, identity, mid):
+        cfg = {"permissions": {"approval_mode": "card_button_only",
+                               "approval_tokens_file": str(self.root / "tokens.json")}}
+        self.config.write_text(json.dumps(cfg))
+        rec = identity_policy.issue_approval_token(cfg, operator_open_id="owner", source_thread="thread",
+            action_code="approve_reply", target_chat_id="100", target_identity=identity, target_reply_to=mid)
+        return rec["token"]
+
+    def test_card_patch_uses_approved_message_and_consumes_once(self):
+        token = self._button_token("bot", "om_card")
+        with mock.patch.object(feishu_reply, "_patch_bot_card", return_value=0) as patch:
+            for mid, expected in [("om_wrong", 3), ("om_card", 0), ("om_card", 3)]:
+                rc, out, _ = self._reply("100", "--update-message-id", mid, "--confirmed", "--approval-token", token)
+                self.assertEqual(rc, expected, out)
+            patch.assert_called_once()
+
+    def test_root_approval_survives_502_quote_fallback(self):
+        token = self._button_token("user", "42")
+        results = [subprocess.CompletedProcess([], 1, "", "502"), subprocess.CompletedProcess([], 0, "{}", "")]
+        rc, out, run = self._reply("100", "--as", "user", "--root", "42", "--confirmed",
+                                   "--approval-token", token, results=results)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(run.call_count, 2)
+        for call, flag in zip(run.call_args_list, ("--root", "--quote")):
+            cmd = call.args[0]
+            self.assertEqual(cmd[cmd.index(flag)+1], "42")
+            self.assertEqual(cmd[cmd.index("--guard-reply-to")+1], "42")
+
+    def test_bot_p2p_approval_hint_binds_target(self):
+        ev = p2p.build_colleague_bot_p2p_event(
+            {"sender_id": "ou_user", "chat_id": "oc_a", "message_id": "om_child", "content": "check"},
+            {"permissions": {"approval_mode": "card_button_only"}}, seq=1, sender_name="User", recent_context=[])
+        for flag in ("--target-chat-id oc_a", "--target-reply-to om_child", "--target-identity bot"):
+            self.assertIn(flag, ev["security_notice"])
+
+    def test_external_partial_utf8_does_not_drop_complete_records(self):
+        adapter = router.channel_adapter.JsonlQueueChannelAdapter({"state_dir": str(self.root)})
+        self.queue.write_bytes(b'{"id":1}\n{"id":2,"content":"\xe4')
+        self.assertEqual([e["channel_event_id"] for e in adapter.pull_events(0)], [1])
+        with self.queue.open("ab") as stream:
+            stream.write(b'\xb8\xad"}\n')
+        self.assertEqual([e["channel_event_id"] for e in adapter.pull_events(1)], [2])
+
+    def test_group_lookup_survives_optional_cache_write_failure(self):
+        result = subprocess.CompletedProcess([], 0, '{"data":{"chats":[{"name":"A","chat_id":"oc_a"}]}}', "")
+        with mock.patch.object(feishu_reply, "_save_json_atomic", side_effect=OSError("disk")), \
+             mock.patch.object(feishu_reply, "_find_lark_cli", return_value="lark-cli"), \
+             mock.patch("subprocess.run", return_value=result):
+            self.assertEqual(feishu_reply._resolve_bot_group_oc_chat_id({}, "100", "A", self.root / "cache"), "oc_a")
+
+    def test_bad_lane_cursor_blocks_dispatch_before_side_effects(self):
+        self.proc.write_text("{")
+        self.queue.write_text(frame({"id": 1, "bound": {"thread_id": "t"}}))
+        send = mock.Mock(return_value=(True, {}, ""))
+        with self.assertRaises(ValueError):
+            self.dispatch(send)
+        send.assert_not_called()
+
+    def test_undated_alert_is_not_acknowledged_as_zero(self):
+        self.queue.write_text('{"system_alert":true,"events":[{"id":0}]}\n')
+        self.assertEqual(self.run_cli(router.cmd_ack)["remaining_count"], 1)
+
+    def test_stuck_replay_does_not_starve_new_approvals(self):
+        watcher = self.watcher()
+        self.spool("stuck")
+        original = watcher._materialize_event
+
+        def materialize(raw, *args, **kwargs):
+            if raw["message_id"] == "stuck":
+                raise ValueError("bad")
+            return original(raw, *args, **kwargs)
+
+        with mock.patch.object(watcher, "_materialize_event", side_effect=materialize):
+            self.assertEqual(watcher.drain_events(), [])
+            self.spool("new")
+            batch = watcher.drain_events()
+            self.assertEqual([e["msg_id"] for e in batch], ["new"])
+            watcher.ack_replay_events(batch)
+        self.assertEqual([e["msg_id"] for e in self.watcher().drain_events()], ["stuck"])
+
+    def test_numeric_reply_cannot_resolve_to_foreign_open_message(self):
+        cfg = {"permissions": {"auto_reply_allowlist_chat_ids": ["100"]},
+               "bot_identity": {"group_oc_chat_ids": {"100": "oc_a"}}}
+        self.config.write_text(json.dumps(cfg))
+        self.queue.write_bytes(frame({"chat_id": "oc_b", "msg_id": "om_child"}).encode() + b'{"partial":"\xe4')
+        with mock.patch.object(feishu_reply, "_resolve_om_message_id", return_value="om_child"):
+            rc, out, run = self._reply("100", "--as", "bot", "--reply-to", "10", "--confirmed")
+        self.assertEqual(rc, 3, out)
+        self.assertEqual(json.loads(out)["aborted"], "reply_chat_mismatch")
+        run.assert_not_called()
+
+    def test_invalid_replay_preserved_without_blocking_valid_neighbor(self):
+        raw = b'{"raw_event":"invalid"}\n\xff\n'
+        (self.root / "spool.jsonl").write_bytes(raw)
+        self.spool("good")
+        watcher = self.watcher()
+        batch = watcher.drain_events()
+        self.assertEqual([e["msg_id"] for e in batch], ["good"])
+        watcher.ack_replay_events(batch)
+        self.assertFalse(self.watcher().drain_events())
+        backup, = self.root.glob("spool.processing.jsonl.invalid-*")
+        self.assertEqual(backup.read_bytes(), raw)
+
+    def test_direct_send_backends_bind_root_without_a_quote(self):
+        from contextlib import redirect_stderr
+        for backend in ("larkx", "lark-cli"):
+            args = argparse.Namespace(backend=backend, chat_id="100", oc_chat_id="oc_a", quote=None,
+                                      root="42", format="plain", execute=True, force_after_owner=True)
+            with (self.subTest(backend=backend), redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()),
+                  mock.patch.object(larkx_watch, "_read_text_input", return_value="check"),
+                  mock.patch.object(larkx_watch, "_resolve_quote_and_mentions", return_value=("42", None, True, [])),
+                  mock.patch.object(larkx_watch, "_check_send_confirmation_policy",
+                                    return_value={"reason": "test"}) as guard,
+                  mock.patch("subprocess.run") as run):
+                self.assertEqual(larkx_watch.cmd_send(mock.Mock(), args), 3)
+                self.assertEqual(guard.call_args.kwargs["reply_to"], "42")
+                run.assert_not_called()

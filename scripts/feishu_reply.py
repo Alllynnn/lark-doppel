@@ -512,7 +512,7 @@ def _configured_owner_bot_dm_chat_ids(cfg_data: Dict[str, Any]) -> Set[str]:
     return out
 
 
-def _is_known_chat_message_id(
+def _message_chat_match(
     cfg_data: Dict[str, Any],
     message_id: str,
     allowed_chat_ids: Set[str],
@@ -520,97 +520,106 @@ def _is_known_chat_message_id(
     is_owner_dm_scope: bool = False,
     db_path: Optional[Path] = None,
     check_queues: bool = False,
-) -> bool:
-    """Verify `message_id` belongs to one of `allowed_chat_ids`.
-
-    - Always ignores `mode == "bot_card_patch"` dispatch-log rows so a patch can never
-      launder ownership of an external message ID.
-    - For numeric message IDs, checks local `messages.db` when `db_path` is provided.
-    - For `om_*` message IDs (or numeric IDs), checks `dispatch-log.jsonl` (and optionally
-      inbound queue files for allowlisted bot-P2P chats).
-    """
+) -> Optional[bool]:
+    """True for a verified target, False for a conflict, None for an unknown target."""
     mid = str(message_id or "").strip()
     if not mid or not allowed_chat_ids:
-        return False
+        return None
+    matched = False
+    if db_path is not None:
+        candidates = {mid}
+        if mid.startswith("om_"):
+            mapping = _load_json_safe(DEFAULT_OM_ID_CACHE).get("map")
+            if isinstance(mapping, dict):
+                candidates.update(k for k, v in mapping.items() if v == mid and k.isdecimal())
+        for candidate in candidates:
+            meta = _lookup_message(db_path, candidate)
+            if meta is not None:
+                if str(meta.get("chat_id") or "").strip() not in allowed_chat_ids:
+                    return False
+                matched = True
+        if matched and not mid.startswith("om_"):
+            return True
 
-    # 1. Numeric message ID lookup in local messages.db (authoritative chat_id mapping)
-    if (not mid.startswith("om_")) and db_path is not None:
-        meta = _lookup_message(db_path, mid)
-        if meta is not None:
-            return str(meta.get("chat_id") or "").strip() in allowed_chat_ids
-
-    # 2. Dispatch-log lookup (ignoring bot_card_patch rows)
-    pmo_cfg = cfg_data.get("pmo_collaboration") if isinstance(cfg_data, dict) else {}
-    log_path = Path(
-        str((pmo_cfg or {}).get("dispatch_log_file") or DEFAULT_DISPATCH_LOG)
-    ).expanduser()
-    if log_path.is_file():
-        try:
-            for raw_line in reversed(log_path.read_text(encoding="utf-8", errors="ignore").splitlines()):
-                line = raw_line.strip()
-                if not line or mid not in line:
-                    continue
-                try:
-                    rec = json.loads(line)
-                except Exception:
-                    continue
-                if not isinstance(rec, dict):
-                    continue
-                if str(rec.get("mode") or "").strip() == "bot_card_patch":
-                    continue
-                if rec.get("unverified_target") is True:
-                    continue
-                matched_id = (
-                    str(rec.get("sent_msg_id") or "").strip() == mid
-                    or str(rec.get("om_reply_to") or "").strip() == mid
-                    or str(rec.get("root_id") or "").strip() == mid
-                )
-                if not matched_id:
-                    continue
-                rec_cid = str(rec.get("chat_id") or "").strip()
-                rec_oc = str(rec.get("oc_chat_id") or "").strip()
-                rec_mode = str(rec.get("mode") or "").strip()
-                if rec_cid in allowed_chat_ids or rec_oc in allowed_chat_ids:
-                    return True
-                if is_owner_dm_scope and rec_mode.startswith("owner_bot_dm"):
-                    return True
-                return False
-        except OSError:
-            pass
-
-    # 3. Optional inbound queue check (e.g. colleague bot P2P `om_*` in allowlisted `oc_*` chat)
+    # An unverified send or a card edit cannot establish ownership for the next send.
+    pmo = cfg_data.get("pmo_collaboration") or {}
+    log_path = Path(str(pmo.get("dispatch_log_file") or DEFAULT_DISPATCH_LOG)).expanduser()
+    sources = [(log_path, False)]
     if check_queues:
-        q_candidates: List[Path] = [DEFAULT_STATE_DIR / "inbox-queue.jsonl"]
-        for route in (cfg_data.get("direct_webhook_routes") or []):
-            if not isinstance(route, dict):
-                continue
-            qf = str(route.get("queue_file") or "").strip()
-            if qf:
-                q_candidates.append(Path(qf).expanduser())
-            elif str(route.get("name") or "").strip():
-                q_candidates.append(DEFAULT_STATE_DIR / f"{str(route['name']).strip()}-queue.jsonl")
-        for qp in q_candidates:
-            if not qp.is_file():
+        queues = {DEFAULT_STATE_DIR / "inbox-queue.jsonl", *DEFAULT_STATE_DIR.glob("*-queue.jsonl")}
+        pool = cfg_data.get("auto_shard_pool") or {}
+        routes = [*(cfg_data.get("direct_webhook_routes") or []), *(pool.get("shards") or [])]
+        for route in routes:
+            if isinstance(route, dict) and route.get("queue_file"):
+                queues.add(Path(str(route["queue_file"])).expanduser())
+        sources.extend((path, True) for path in queues)
+    needle = mid.encode("utf-8")
+    for path, is_queue in sources:
+        if not path.is_file():
+            continue
+        try:
+            if is_queue:
+                with platform_compat.path_lock(path, exclusive=False):
+                    contents = path.read_bytes()
+            else:
+                contents = path.read_bytes()
+        except OSError:
+            continue
+        if needle not in contents:
+            continue
+        for line in contents.split(b"\n"):
+            if needle not in line:
                 continue
             try:
-                for raw_line in reversed(qp.read_text(encoding="utf-8").split("\n")[-500:]):
-                    if mid not in raw_line:
-                        continue
-                    try:
-                        obj = json.loads(raw_line)
-                    except Exception:
-                        continue
-                    evs = obj.get("events") if isinstance(obj, dict) and isinstance(obj.get("events"), list) else ([obj] if isinstance(obj, dict) else [])
-                    for ev in evs:
-                        if not isinstance(ev, dict):
-                            continue
-                        if str(ev.get("msg_id") or "").strip() == mid or str(ev.get("root_id") or "").strip() == mid:
-                            ev_cid = str(ev.get("chat_id") or "").strip()
-                            ev_oc = str(ev.get("oc_chat_id") or "").strip()
-                            return (ev_cid in allowed_chat_ids) or (ev_oc in allowed_chat_ids)
-            except OSError:
+                obj = json.loads(line.decode("utf-8"))
+            except ValueError:
+                continue  # Never infer ownership from a malformed or incomplete record.
+            if not isinstance(obj, dict):
                 continue
-    return False
+            records = obj.get("events") if is_queue and isinstance(obj.get("events"), list) else [obj]
+            for rec in records:
+                if not isinstance(rec, dict) or rec.get("unverified_target") is True:
+                    continue
+                mode = str(rec.get("mode") or "").strip()
+                if mode == "bot_card_patch":
+                    continue
+                fields = ("msg_id", "root_id") if is_queue else ("sent_msg_id", "om_reply_to", "root_id")
+                if not any(str(rec.get(field) or "").strip() == mid for field in fields):
+                    continue
+                ids = {str(rec.get(field) or "").strip() for field in ("chat_id", "oc_chat_id")} - {""}
+                if ids:
+                    if ids.isdisjoint(allowed_chat_ids):
+                        return False
+                    matched = True
+                elif is_owner_dm_scope and mode.startswith("owner_bot_dm"):
+                    matched = True
+    return True if matched else None
+
+
+def _is_known_chat_message_id(
+    cfg_data: Dict[str, Any], message_id: str, allowed_chat_ids: Set[str], *,
+    is_owner_dm_scope: bool = False, db_path: Optional[Path] = None, check_queues: bool = False,
+) -> bool:
+    return _message_chat_match(
+        cfg_data, message_id, allowed_chat_ids,
+        is_owner_dm_scope=is_owner_dm_scope, db_path=db_path, check_queues=check_queues,
+    ) is True
+
+
+def _reply_target_error(cfg: Dict[str, Any], args: argparse.Namespace, db_path: Path) -> str:
+    """Check all routing references before an early send, patch or token claim."""
+    aliases = set(identity_policy._equivalent_chat_ids(cfg, args.chat_id))
+    for ref in {args.reply_to, args.quote, args.root, args.update_message_id}:
+        if not ref:
+            continue
+        if _message_chat_match(cfg, ref, aliases, db_path=db_path, check_queues=True) is False:
+            return "reply_chat_mismatch"
+        if args.root and ref != args.root:
+            meta = _lookup_message(db_path, ref)
+            known_root = str((meta or {}).get("root_id") or "").strip()
+            if known_root not in ("", "0", args.root):
+                return "reply_topic_mismatch"
+    return ""
 
 
 def _is_known_owner_dm_message_id(
@@ -652,6 +661,7 @@ def _enforce_reply_confirmation_gate_ex(
     source_thread: str = "",
     reply_to: str = "",
     claim_token: bool = False,
+    unverified_target: bool = False,
 ) -> Tuple[Optional[int], Optional[Dict[str, Any]]]:
     """Enforce default human-confirmation & strict button-only approval gate before external replies.
 
@@ -660,8 +670,10 @@ def _enforce_reply_confirmation_gate_ex(
     if not execute or is_owner_dm:
         return None, None
     allowed, reason = _is_auto_reply_allowed(cfg_data, chat_id, identity=identity)
-    if allowed:
+    if allowed and not unverified_target:
         return None, None
+    if unverified_target:
+        reason = "unverified_allowlist_om_target"
 
     perms = cfg_data.get("permissions") if isinstance(cfg_data.get("permissions"), dict) else {}
     reply_flow = str(perms.get("reply_flow") or "confirm_before_send").strip() or "confirm_before_send"
@@ -715,7 +727,8 @@ def _enforce_reply_confirmation_gate_ex(
                 "hint": (
                     "Strict button-only approval mode (permissions.approval_mode='card_button_only') is enabled. "
                     "Text and emoji confirmations are disabled; send an interactive draft approval card to owner_bot_dm "
-                    "and re-run with --confirmed --approval-token <token> --execute after the owner clicks the approval button."
+                    "with --source-thread, --target-chat-id, --target-identity and --target-reply-to for replies or edits. "
+                    "Re-run with --confirmed --approval-token <token> --execute after the owner clicks the approval button."
                 ),
             }
             print(json.dumps(payload, ensure_ascii=False))
@@ -3039,7 +3052,10 @@ def _resolve_bot_group_oc_chat_id(
             oc = str(ch.get("chat_id") or "").strip()
             if n and oc.startswith("oc_"):
                 by_name[n] = oc
-        _save_json_atomic(cache_path, {"updated_ts": now_ts, "by_name": by_name})
+        try:
+            _save_json_atomic(cache_path, {"updated_ts": now_ts, "by_name": by_name})
+        except OSError:
+            pass  # A cache write failure does not undo the successful membership lookup.
         return str(by_name.get(cname) or "")
     except Exception:
         return ""
@@ -3558,6 +3574,21 @@ def _send_group_bot_reply(
             )
             return None
 
+    if args.execute and om_id:
+        # Check the actual routing ID too, including numeric IDs resolved through a cache.
+        aliases = set(identity_policy._equivalent_chat_ids(cfg_data, args.chat_id))
+        aliases.add(oc_chat_id)
+        match = _message_chat_match(cfg_data, om_id, aliases, db_path=env_cfg.db_path, check_queues=True)
+        if match is False:
+            print(json.dumps({"ok": False, "aborted": "reply_chat_mismatch"}))
+            return 3
+        if target_num.startswith("om_") and match is None:
+            if not getattr(args, "confirmed", False):
+                print(json.dumps({"ok": False, "aborted": "confirmation_required",
+                                  "reason": "unverified_allowlist_om_target"}))
+                return 3
+            bot_target["unverified_target"] = True
+
     bi = cfg_data.get("bot_identity") if isinstance(cfg_data.get("bot_identity"), dict) else {}
     default_group_card = bool(bi.get("default_group_card", True))
     if not _check_card_target(args, cfg_data, str(getattr(args, "actions", "") or "").strip()):
@@ -3710,6 +3741,7 @@ def _send_group_bot_reply(
             "identity": "bot",
             "bot_name": bot_target["bot_name"],
             "bot_reason": bot_target["reason"],
+            **({"unverified_target": True} if bot_target.get("unverified_target") else {}),
             "chat_id": str(args.chat_id),
             "oc_chat_id": oc_chat_id,
             "chat_name": resolved.get("chat_name") or "",
@@ -3802,10 +3834,15 @@ def _send_open_bot_chat_reply(
     unverified_target = False
     unverified_om_claim: Optional[Dict[str, Any]] = None
     if om_reply_id:
-        om_verified = _is_known_chat_message_id(cfg_data, om_reply_id, {cid}, check_queues=True)
-        if not om_verified:
-            unverified_target = True
-        if not om_verified and getattr(args, "execute", False) and not bypass_open_legacy:
+        match = _message_chat_match(
+            cfg_data, om_reply_id, set(identity_policy._equivalent_chat_ids(cfg_data, cid)),
+            db_path=larkx_watch.EnvConfig().db_path, check_queues=True,
+        )
+        if match is False and getattr(args, "execute", False):
+            print(json.dumps({"ok": False, "aborted": "reply_chat_mismatch"}))
+            return 3
+        unverified_target = match is None
+        if unverified_target and getattr(args, "execute", False) and not bypass_open_legacy:
             if not getattr(args, "confirmed", False):
                 payload = {
                     "ok": False,
@@ -4117,6 +4154,16 @@ def main() -> int:
     if args.live_guard_secs is None:
         args.live_guard_secs = lcg_policy["window_secs"] if lcg_policy["enabled"] else 0
 
+    # Bind confirmation to the original target, including root-only sends and 502 retries.
+    approval_target = str(args.reply_to or args.quote or args.root or "")
+    if args.execute and (approval_target or args.update_message_id):
+        error = _reply_target_error(cfg_data, args, larkx_watch.EnvConfig().db_path)
+        if error:
+            # Keep the legacy unconfirmed patch response. A confirmed mismatch is still rejected.
+            aborted = "confirmation_required" if args.update_message_id and not args.confirmed else error
+            print(json.dumps({"ok": False, "aborted": aborted, "reason": error}))
+            return 3
+
     owner_bot_dm = _resolve_owner_bot_dm(cfg_data, str(args.chat_id))
     is_owner_dm = owner_bot_dm is not None
     is_configured_owner_dm_chat = str(args.chat_id).strip() in _configured_owner_bot_dm_chat_ids(cfg_data)
@@ -4162,6 +4209,7 @@ def main() -> int:
                         chat_id=str(args.chat_id).strip(),
                         identity="bot",
                         source_thread=str(getattr(args, "source_thread", "") or ""),
+                        reply_to=patch_mid,
                         claim=True,
                     )
                     if not tok_ok:
@@ -4230,7 +4278,7 @@ def main() -> int:
                 identity="bot",
                 approval_token=str(getattr(args, "approval_token", "") or ""),
                 source_thread=str(getattr(args, "source_thread", "") or ""),
-                reply_to=str(args.reply_to or args.quote or args.root or ""),
+                reply_to=approval_target,
                 claim_token=True,
             )
             if confirm_rc is not None:
@@ -4280,7 +4328,7 @@ def main() -> int:
             identity="bot" if args.as_identity == "bot" else "user",
             approval_token=str(getattr(args, "approval_token", "") or ""),
             source_thread=str(getattr(args, "source_thread", "") or ""),
-            reply_to=str(args.reply_to or args.quote or ""),
+            reply_to=approval_target,
             claim_token=False,
         )
         if confirm_rc is not None:
@@ -4295,7 +4343,7 @@ def main() -> int:
             identity=args.as_identity,
             approval_token=str(getattr(args, "approval_token", "") or ""),
             source_thread=str(getattr(args, "source_thread", "") or ""),
-            reply_to=str(args.reply_to or args.quote or ""),
+            reply_to=approval_target,
             claim_token=False,
         )
         if confirm_rc is not None:
@@ -4317,21 +4365,6 @@ def main() -> int:
 
     env_cfg = larkx_watch.EnvConfig()
     my_uid = env_cfg.my_user_id()
-
-    if args.execute:
-        # A confirmation for one chat cannot authorize replying to a known different chat.
-        aliases = identity_policy._equivalent_chat_ids(cfg_data, cid_str)
-        for ref in {args.reply_to, args.quote, args.root}:
-            if not ref:
-                continue
-            meta = _lookup_message(env_cfg.db_path, ref)
-            if meta and str(meta.get("chat_id") or "").strip() not in aliases:
-                print(json.dumps({"ok": False, "aborted": "reply_chat_mismatch"}))
-                return 3
-            known_root = str((meta or {}).get("root_id") or "").strip()
-            if args.root and ref != args.root and known_root not in ("", "0", args.root):
-                print(json.dumps({"ok": False, "aborted": "reply_topic_mismatch"}))
-                return 3
 
     resolved = _resolve_threading(
         cfg_data=cfg_data,
@@ -4366,6 +4399,17 @@ def main() -> int:
                 resolved=resolved,
             ) or 1
         gate_identity = "user" if bot_target.get("owner_priority_override") else "bot"
+        om_target = str(bot_target.get("target_numeric_id") or "").strip()
+        unverified_target = False
+        if args.execute and om_target.startswith("om_"):
+            aliases = set(identity_policy._equivalent_chat_ids(cfg_data, cid_str))
+            aliases.add(str(bot_target["oc_chat_id"]))
+            match = _message_chat_match(cfg_data, om_target, aliases, db_path=env_cfg.db_path, check_queues=True)
+            if match is False:
+                print(json.dumps({"ok": False, "aborted": "reply_chat_mismatch"}))
+                return 3
+            unverified_target = match is None
+            bot_target["unverified_target"] = unverified_target
         confirm_rc, bot_group_claim = _enforce_reply_confirmation_gate_ex(
             cfg_data,
             cid_str,
@@ -4373,9 +4417,10 @@ def main() -> int:
             confirmed=bool(args.confirmed),
             is_owner_dm=False,
             identity=gate_identity,
+            unverified_target=unverified_target,
             approval_token=str(getattr(args, "approval_token", "") or ""),
             source_thread=str(getattr(args, "source_thread", "") or ""),
-            reply_to=str(args.reply_to or args.quote or ""),
+            reply_to=approval_target,
             claim_token=True,
         )
         if confirm_rc is not None:
@@ -4416,7 +4461,7 @@ def main() -> int:
         identity="user",
         approval_token=str(getattr(args, "approval_token", "") or ""),
         source_thread=str(getattr(args, "source_thread", "") or ""),
-        reply_to=str(args.reply_to or args.quote or ""),
+        reply_to=approval_target,
         claim_token=False,
     )
     if confirm_rc is not None:
@@ -4435,7 +4480,7 @@ def main() -> int:
         live_guard_secs=int(args.live_guard_secs or 0),
         execute=args.execute,
         no_auto_at=args.no_auto_at,
-        guard_reply_to=args.reply_to or resolved["quote"],
+        guard_reply_to=approval_target or resolved["quote"],
         only_block_after_message=lcg_policy["only_block_after_message"],
         guard_after_ts=args.after_ts,
         config_path=str(cfg_path),
@@ -4488,7 +4533,7 @@ def main() -> int:
                 live_guard_secs=int(args.live_guard_secs or 0),
                 execute=True,
                 no_auto_at=args.no_auto_at,
-                guard_reply_to=args.reply_to or resolved["quote"],
+                guard_reply_to=approval_target or resolved["quote"],
                 only_block_after_message=lcg_policy["only_block_after_message"],
                 guard_after_ts=args.after_ts,
                 config_path=str(cfg_path),
@@ -4521,7 +4566,7 @@ def main() -> int:
                 live_guard_secs=int(args.live_guard_secs or 0),
                 execute=True,
                 no_auto_at=args.no_auto_at,
-                guard_reply_to=args.reply_to or fallback_quote,
+                guard_reply_to=approval_target or fallback_quote,
                 only_block_after_message=lcg_policy["only_block_after_message"],
                 guard_after_ts=args.after_ts,
                 config_path=str(cfg_path),

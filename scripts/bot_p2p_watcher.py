@@ -901,18 +901,39 @@ def _replay_key(record: Dict[str, Any]) -> Tuple[str, str]:
             str(raw.get("message_id") or raw.get("id") or "").strip())
 
 
+def _save_processing(path: Path, records: List[Dict[str, Any]]) -> None:
+    platform_compat.atomic_write_text(
+        path, "".join(json.dumps(rec, ensure_ascii=False) + "\n" for rec in records)
+    )
+
+
 def _read_processing(path: Path) -> List[Dict[str, Any]]:
+    """Read under the approval lock. Preserve bad frames before isolating them."""
     records = {}
-    for line in path.read_bytes().decode("utf-8").split("\n"):
+    rejected = []
+    for line in path.read_bytes().split(b"\n"):
         if not line.strip():
             continue
-        record = json.loads(line)
-        if not isinstance(record, dict) or not isinstance(record.get("raw_event"), dict):
-            raise ValueError("Invalid approval replay frame")
-        key = _replay_key(record)
-        if not all(key) or record.get("sender_open_id") != record["raw_event"].get("sender_id"):
-            raise ValueError("Invalid approval replay identity")
+        try:
+            record = json.loads(line.decode("utf-8"))
+            if not isinstance(record, dict) or not isinstance(record.get("raw_event"), dict):
+                raise ValueError("Invalid approval replay frame")
+            key = _replay_key(record)
+            sender = record.get("sender_open_id")
+            if not all(key) or not sender or sender != record["raw_event"].get("sender_id"):
+                raise ValueError("Invalid approval replay identity")
+        except ValueError:
+            rejected.append(line)
+            continue
         records.setdefault(key, record)
+    if rejected:
+        with tempfile.NamedTemporaryFile(mode="wb", dir=path.parent, prefix=path.name + ".invalid-",
+                                         delete=False) as backup:
+            backup.write(b"\n".join(rejected) + b"\n")
+            backup.flush()
+            os.fsync(backup.fileno())
+        print(f"WARN isolated {len(rejected)} invalid approval frames in {backup.name}", file=sys.stderr)
+        _save_processing(path, list(records.values()))
     return list(records.values())
 
 
@@ -920,6 +941,7 @@ def pop_replay_records(
     *,
     replay_file: Path,
     lock_file: Path,
+    include_new: bool = False,
 ) -> List[Dict[str, Any]]:
     """Claim one recoverable batch. A restart resumes it before newer approvals."""
     processing = replay_file.with_suffix(".processing.jsonl")
@@ -928,6 +950,11 @@ def pop_replay_records(
             if not replay_file.exists() or not replay_file.stat().st_size:
                 return []
             platform_compat.atomic_replace(replay_file, processing)
+        elif include_new and replay_file.exists() and replay_file.stat().st_size:
+            # Copy before unlink. A restart between operations can safely merge the same keys.
+            combined = _read_processing(processing) + _read_processing(replay_file)
+            _save_processing(processing, list({_replay_key(rec): rec for rec in combined}.values()))
+            replay_file.unlink()
         return _read_processing(processing)
 
 
@@ -1290,6 +1317,7 @@ def build_colleague_bot_p2p_event(
     elif button_only:
         confirm_notice = (
             "当前处于严格仅按钮审批模式（approval_mode=card_button_only）：对外发送回复前须先将草稿通过主人私密机器人通道（owner_bot_dm）发交互决策卡片，"
+            f"发卡时须带 --source-thread <当前线程ID> --target-chat-id {chat_id} --target-reply-to {message_id} --target-identity bot。"
             "必须由主人点击确认按钮获取一次性 approval_token 后，再使用 reply_cmd_after_confirm（带 --confirmed --approval-token <凭证> --execute）发出（文本/表情确认无效）。"
         )
     else:
@@ -1485,6 +1513,7 @@ class BotP2PWatcher:
         self._thread: Optional[threading.Thread] = None
 
         # The daemon thread owns these sets. The watcher thread only produces live events.
+        self._replay_deferred = False
         self._replay_inflight: Set[Tuple[str, str]] = set()
         self._replay_committed: Set[Tuple[str, str]] = set()
         self._replay_paths: Optional[Tuple[Path, Path]] = None
@@ -1734,9 +1763,7 @@ class BotP2PWatcher:
         with _approval_file_lock(lock):
             remaining = [rec for rec in _read_processing(processing)
                          if _replay_key(rec) not in self._replay_committed]
-            platform_compat.atomic_write_text(
-                processing, "".join(json.dumps(rec, ensure_ascii=False) + "\n" for rec in remaining)
-            )
+            _save_processing(processing, remaining)
         self._replay_inflight.difference_update(self._replay_committed)
         self._replay_committed.clear()
 
@@ -1747,7 +1774,8 @@ class BotP2PWatcher:
         self.ack_replay_events([])  # retry a previous post-append I/O failure
         if self._replay_inflight:
             return []
-        records = pop_replay_records(replay_file=rep_path, lock_file=lk_path)
+        records = pop_replay_records(replay_file=rep_path, lock_file=lk_path, include_new=self._replay_deferred)
+        self._replay_deferred = False
         if not records:
             return []
         replayed: List[Dict[str, Any]] = []
@@ -1767,6 +1795,7 @@ class BotP2PWatcher:
             try:
                 ev = self._materialize_event(raw_ev, cfg, sender_name=sender_name, approval_meta=approval_meta)
             except Exception as exc:
+                self._replay_deferred = True
                 self._log(f"WARN approval replay deferred error={type(exc).__name__}")
                 continue
             replayed.append(ev)
