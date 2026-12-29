@@ -120,7 +120,7 @@ def retire_for_owner(cid, targets):
     with closing(state_ledger._connect()) as db, db:
         db.execute("BEGIN IMMEDIATE")
         rows = db.execute("SELECT card_id, decision_id, reply_to, snapshot FROM direct_reviews "
-                          "WHERE chat_id=? AND status IN ('pending','edit_failed')", (cid,)).fetchall()
+                          "WHERE chat_id=? AND snapshot<>'' AND status IN ('pending','edit_failed')", (cid,)).fetchall()
         for card, decision, mid, snapshot in rows:
             root = json.loads(snapshot)["context"]["route"]["root"]
             if mid in targets or root in targets:
@@ -232,13 +232,14 @@ def _deliver(cfg, config_path, row, draft, event_id):
     try:
         route = draft["context"]["route"]
         guard = reply._get_live_guard_policy(cfg)
-        if larkx_watch._check_owner_live_chat_guard(
+        block = larkx_watch._check_owner_live_chat_guard(
             larkx_watch.EnvConfig(), cid, route["quote"], route["root"], bool(route["root"]),
             guard["window_secs"], reply_to_msg_id=mid or None,
             only_block_after_message=guard["only_block_after_message"],
-            after_ts=None if mid else row["created"], gate_cfg=cfg,
-        ):
-            return "takeover", ""
+            after_ts=None if mid else row["created"], gate_cfg=cfg, strict=True,
+        )
+        if block is not None:
+            return ("takeover" if block.get("aborted") == "live_chat_guard" else "blocked"), ""
         current = _snapshot(cfg, cid, mid)
     except (ValueError, OSError, sqlite3.Error):
         return "blocked", ""
@@ -270,7 +271,8 @@ def _deliver(cfg, config_path, row, draft, event_id):
         identity_policy.finalize_approval_token(cfg, token, mark_used=True, used_chat_id=cid, used_identity="user")
 
 
-def handle(event, val, cfg, config_path, operator, *, opinion, send_fn, update_fn, submit=None):
+def handle(event, val, cfg, config_path, operator, *, opinion, send_fn, update_fn, submit=None,
+           submit_progress=None):
     """Consume the decision before any side effect. Never fall through to worker approval."""
     ctx = event.get("context") if isinstance(event.get("context"), dict) else {}
     owner = cfg.get("owner_bot_dm") or {}
@@ -295,7 +297,7 @@ def handle(event, val, cfg, config_path, operator, *, opinion, send_fn, update_f
         db.row_factory = sqlite3.Row
         db.execute("BEGIN IMMEDIATE")
         row = db.execute("SELECT * FROM direct_reviews WHERE decision_id=? AND card_id=? "
-                         "AND source_thread=? AND (status='pending' OR (status='edit_failed' AND ?))",
+                         "AND source_thread=? AND snapshot<>'' AND (status='pending' OR (status='edit_failed' AND ?))",
                          (decision, card, tid, editing)).fetchone()
         if not row:
             return rejected
@@ -314,13 +316,22 @@ def handle(event, val, cfg, config_path, operator, *, opinion, send_fn, update_f
     complete = partial(_complete, cfg, config_path, row, draft, event_id, state, dm["chat_id"],
                        str(event.get("token") or ""), opinion, send_fn, update_fn)
     if submit is not None:
-        submit(complete)
+        progress = None
+        if state == "sending" and submit_progress is not None:
+            # Patch by ID so the callback token remains available for the final result.
+            try:
+                progress = submit_progress(update_fn, "", card, f"发送中 · {decision}", "发送中")
+            except RuntimeError:
+                # A rejected UI job must not strand a claimed send.
+                pass
+        submit(partial(complete, progress=progress))
         return {"ok": True, "action": "direct_review_queued", "status": state,
                 "decision_id": decision, "event_id": event_id}
     return complete()
 
 
-def _complete(cfg, config_path, row, draft, event_id, state, owner_chat, card_token, opinion, send_fn, update_fn):
+def _complete(cfg, config_path, row, draft, event_id, state, owner_chat, card_token, opinion, send_fn, update_fn,
+              *, progress=None):
     decision, tid, card = row["decision_id"], row["source_thread"], row["card_id"]
     sent = ""
     if state == "sending":
@@ -360,6 +371,13 @@ def _complete(cfg, config_path, row, draft, event_id, state, owner_chat, card_to
            target_chat_id=row["chat_id"], target_reply_to=row["reply_to"], sent_msg_id=sent, summary=decision,
            identity="user", mode="direct_review", format=draft["format"], human_confirmed=bool(sent),
            approval_card_id=card, event_id=event_id, root_id=draft["context"]["route"]["root"] or "")
+    # Never delay the transport or its receipt. Order UI writes so a slow progress
+    # patch cannot replace a terminal status, and drop any still-queued patch.
+    if progress is not None and not progress.cancel():
+        try:
+            progress.result()
+        except Exception:
+            pass
     try:
         if state == "edit_failed":
             # Leave the opinion form available. Only edit retries can claim this card.

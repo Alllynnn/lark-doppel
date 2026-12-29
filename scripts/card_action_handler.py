@@ -224,7 +224,7 @@ def _default_update_card(
 ) -> Tuple[bool, str]:
     lark_cli = feishu_reply._find_lark_cli()
     clean_title = str(title or "").strip()
-    if clean_title.startswith(("已发送", "未发送", "本人已回复", "已由本人接管", "发送结果待核实", "意见投递失败")):
+    if clean_title.startswith(("发送中", "已发送", "未发送", "本人已回复", "已由本人接管", "发送结果待核实", "意见投递失败")):
         progress_stage, progress_steps = "", ""
     elif clean_title.startswith("已取消"):
         progress_stage, progress_steps = "已取消", "待确认,已取消"
@@ -1067,6 +1067,7 @@ def handle_card_action_event(
     update_card_fn: Optional[Callable[[str, str, str, str], Tuple[bool, str]]] = None,
     send_topic_receipt_fn: Optional[Callable[[str, str, str], Tuple[bool, str]]] = None,
     submit_direct: Optional[Callable] = None,
+    submit_progress: Optional[Callable] = None,
     seen_event_ids: Optional[Set[str]] = None,
     state_file: Any = _STATE_FILE_UNSET,
     event_topics_path: Optional[Path] = None,
@@ -1106,6 +1107,7 @@ def handle_card_action_event(
             event, val, cfg, config_path or DEFAULT_CONFIG_PATH, op_oid,
             opinion=_extract_form_opinion(event), send_fn=send_fn,
             update_fn=update_card_fn or _default_update_card, submit=submit_direct,
+            submit_progress=submit_progress,
         )
     # A malformed direct callback must never mint a legacy approval token.
     card_ids = [str(x) for x in (ctx.get("open_message_id"), event.get("message_id"),
@@ -1783,6 +1785,7 @@ def consume_loop(
     spawn = popen_fn or subprocess.Popen
     sleeper = sleep_fn or time.sleep
     pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="direct-review")
+    progress_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="review-progress")
 
     def complete_direct(job):
         try:
@@ -1878,7 +1881,8 @@ def consume_loop(
                     try:
                         cfg = router_state._load_json(cfg_path, {})
                         res = handle_card_action_event(ev, cfg, seen_event_ids=seen,
-                                                       config_path=cfg_path, submit_direct=enqueue)
+                                                       config_path=cfg_path, submit_direct=enqueue,
+                                                       submit_progress=progress_pool.submit)
                         res_json = json.dumps(res, ensure_ascii=False)
                         if sys.stdout is not None:
                             try:
@@ -1932,6 +1936,7 @@ def consume_loop(
             backoff = min(max_backoff, backoff * 2.0)
     finally:
         pool.shutdown(wait=True)
+        progress_pool.shutdown(wait=True)
         if is_main_thread:
             for sig, prev in prev_handlers.items():
                 try:

@@ -98,12 +98,12 @@ class DirectReviewTests(unittest.TestCase):
         self.card = self.publish_card.call_args.args[2]
         self.buttons = {v.get("choice", "edit"): v for v in callbacks(self.card)}
 
-    def click(self, label="确认发送", card="om_1", submit=None, **overrides):
+    def click(self, label="确认发送", card="om_1", submit=None, submit_progress=None, **overrides):
         event = {"event_id": "evt1", "operator_open_id": "ou_owner", "message_id": card,
                  "chat_id": "oc_private", "action_value": self.buttons[label], **overrides}
         return handler.handle_card_action_event(event, self.cfg, config_path=self.path,
                                                 send_fn=self.worker, update_card_fn=self.update,
-                                                submit_direct=submit)
+                                                submit_direct=submit, submit_progress=submit_progress)
 
     def test_direct_group_send_exact_text_and_token(self):
         self.publish()
@@ -280,7 +280,7 @@ class DirectReviewTests(unittest.TestCase):
         self.assertFalse(self.click()["ok"])
         self.transport.assert_not_called()
 
-    def mock_cli(self):
+    def mock_cli(self, *, real_guard=False):
         def run_cli(cmd, **kwargs):
             args = larkx_watch.build_parser().parse_args(cmd[2:])
             output = io.StringIO()
@@ -292,7 +292,7 @@ class DirectReviewTests(unittest.TestCase):
         sender = self.replace(larkx_watch, "run_larkx_py", return_value=(
             0, '{"ok":true,"chat_id":"20","msg_id":"99"}', ""))
         self.replace(larkx_watch, "_record_ai_sent_id")
-        guard = self.replace(larkx_watch, "_check_owner_live_chat_guard", return_value=None)
+        guard = None if real_guard else self.replace(larkx_watch, "_check_owner_live_chat_guard", return_value=None)
         return sender, guard
 
     def test_guarded_cli_integration_without_live_feishu(self):
@@ -466,6 +466,21 @@ class DirectReviewTests(unittest.TestCase):
         self.assertFalse(personal_delivery.finish(decision, "unknown"))
         self.publish(rc=1)
 
+    def test_pre_ledger_sending_card_can_be_resolved_only_after_last_possible_click(self):
+        self.publish()
+        args = ("send-1", "not_sent", "", "checked history and stopped old sender")
+        with closing(state_ledger._connect()) as db:
+            db.execute("UPDATE direct_reviews SET status='sending',snapshot='',created=created-86400")
+            with self.assertRaises(ValueError):
+                personal_delivery.resolve(*args, execute=True)
+            db.execute("UPDATE direct_reviews SET created=created-181")
+            self.assertTrue(personal_delivery.resolve(*args)["dry_run"])
+            self.assertTrue(personal_delivery.occupied(db, "20", "21", "worker-1"))
+            personal_delivery.resolve(*args, execute=True)
+            self.assertFalse(personal_delivery.occupied(db, "20", "21", "worker-1"))
+        self.assertFalse(self.click()["ok"])
+        self.transport.assert_not_called()
+
     def test_retry_sql_only(self):
         self.publish()
         connect = state_ledger._connect
@@ -524,3 +539,123 @@ class DirectReviewTests(unittest.TestCase):
         update.assert_called_once()
         self.assertFalse(self.click()["ok"])
         self.transport.assert_not_called()
+
+    def test_private_topic_guard_ignores_other_owner_messages_and_reactions(self):
+        with closing(sqlite3.connect(self.db)) as db:
+            db.executescript("""
+                UPDATE messages SET scope='topic',position=-3,root_id='29' WHERE msg_id='31';
+                INSERT INTO messages VALUES (3,'32','30',1,'Casey','topic',-3,'28','','',
+                    '8','Casey','in',102,'other topic');
+                CREATE TABLE message_reactions(id, msg_id, emoji_type, operator_id, operator_name,
+                    action, action_time, nano_time);
+            """)
+        self.publish(cid="30", mid="31")
+        sender, _ = self.mock_cli(real_guard=True)
+        sender.return_value = (0, '{"ok":true,"chat_id":"30","msg_id":"99"}', "")
+        with closing(sqlite3.connect(self.db)) as db:
+            db.executescript("""
+                INSERT INTO messages VALUES (4,'33','30',1,'Casey','topic',-3,'28','32','',
+                    '100','owner','out',103,'manual');
+                INSERT INTO message_reactions VALUES (1,'32','OK','100','owner','add',104,0);
+            """)
+        self.assertEqual(self.click()["status"], "sent")
+        sender.assert_called_once()
+
+    def test_private_topic_owner_takeover_survives_other_topic_traffic(self):
+        with closing(sqlite3.connect(self.db)) as db:
+            db.execute("UPDATE messages SET scope='topic',position=-3,root_id='29' WHERE msg_id='31'")
+            db.commit()
+        self.publish(cid="30", mid="31")
+        with closing(sqlite3.connect(self.db)) as db:
+            db.executemany("INSERT INTO messages VALUES (?,?,'30',1,'Casey','topic',-3,?,'','',"
+                           "'100','owner','out',?,'manual')",
+                           [(i, str(i + 30), '29' if i == 3 else '28', 100 + i) for i in range(3, 26)])
+            db.commit()
+        self.assertEqual(self.click()["status"], "takeover")
+        self.transport.assert_not_called()
+
+    def test_broken_reaction_table_blocks_before_issuing_token(self):
+        self.publish()
+        with closing(sqlite3.connect(self.db)) as db:
+            db.execute("CREATE TABLE message_reactions(id)")
+        self.assertEqual(self.click()["status"], "blocked")
+        self.transport.assert_not_called()
+
+    def test_child_guard_failure_is_not_takeover_or_ambiguous_delivery(self):
+        self.publish()
+        sender, _ = self.mock_cli(real_guard=True)
+        run = self.transport.side_effect
+
+        def break_reactions(*args, **kwargs):
+            with closing(sqlite3.connect(self.db)) as db:
+                db.execute("CREATE TABLE message_reactions(id)")
+            return run(*args, **kwargs)
+
+        self.transport.side_effect = break_reactions
+        self.assertEqual(self.click()["status"], "blocked")
+        sender.assert_not_called()
+        self.assert_spent()
+
+    def test_owner_reply_between_callback_and_transport_takes_precedence(self):
+        self.publish()
+        sender, _ = self.mock_cli(real_guard=True)
+        run = self.transport.side_effect
+
+        def owner_replies(*args, **kwargs):
+            with closing(sqlite3.connect(self.db)) as db:
+                db.execute("INSERT INTO messages VALUES (3,'32','20',2,'群聊','topic',-3,'19','21','',"
+                           "'100','owner','out',102,'manual')")
+                db.commit()
+            return run(*args, **kwargs)
+
+        self.transport.side_effect = owner_replies
+        self.assertEqual(self.click()["status"], "takeover")
+        sender.assert_not_called()
+        self.assert_spent()
+
+    def test_child_still_rejects_changed_draft_context_without_takeover(self):
+        self.publish()
+        sender, _ = self.mock_cli(real_guard=True)
+        run = self.transport.side_effect
+
+        def edit_original(*args, **kwargs):
+            with closing(sqlite3.connect(self.db)) as db:
+                db.execute("UPDATE messages SET content='edited' WHERE msg_id='21'")
+                db.commit()
+            return run(*args, **kwargs)
+
+        self.transport.side_effect = edit_original
+        self.assertEqual(self.click()["status"], "blocked")
+        sender.assert_not_called()
+        self.assert_spent()
+
+    def test_slow_progress_cannot_delay_send_or_overwrite_result(self):
+        self.publish()
+        started, sent, release = threading.Event(), threading.Event(), threading.Event()
+
+        def update(token, card, body, title):
+            if title == "发送中":
+                started.set()
+                release.wait(5)
+                raise OSError("progress unavailable")
+            return True, "ok"
+
+        def deliver(*args, **kwargs):
+            sent.set()
+            return self.transport.return_value
+
+        self.update.side_effect = update
+        self.transport.side_effect = deliver
+        jobs = []
+        with ThreadPoolExecutor(2) as pool:
+            self.click(submit=jobs.append, submit_progress=pool.submit, token="callback")
+            try:
+                self.assertTrue(started.wait(5))
+                result = pool.submit(jobs.pop())
+                self.assertTrue(sent.wait(5))
+                self.update.assert_called_once_with("", "om_1", "发送中 · send-1", "发送中")
+            finally:
+                release.set()
+            self.assertEqual(result.result()["status"], "sent")
+        self.update.assert_called_with("callback", "om_1", "已发送 · send-1", "已发送")
+        self.transport.assert_called_once()

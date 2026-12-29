@@ -12,6 +12,9 @@ from contextlib import closing
 
 import state_ledger
 
+# Earliest standalone cards had a fixed 24-hour validity and no claim timestamp.
+LEGACY_CARD_LIFETIME = 86400
+
 
 def occupied(db, cid, mid, tid, exclude=""):
     # Proactive DMs have no original message. Only unresolved attempts in this worker block them.
@@ -104,19 +107,25 @@ def resolve(decision, status, msg_id, reason, execute=False):
         raise ValueError("require a reason and a valid message ID only for sent")
     with closing(state_ledger._connect()) as db, db:
         db.execute("BEGIN IMMEDIATE")
-        row = db.execute("SELECT status,chat_id,reply_to FROM direct_reviews WHERE decision_id=?",
+        db.row_factory = sqlite3.Row
+        row = db.execute("SELECT status,chat_id,reply_to,created,card_id,snapshot='' AS empty_snapshot "
+                         "FROM direct_reviews WHERE decision_id=?",
                          (decision,)).fetchone()
-        if not row or row[0] not in ("unknown", "sending", "delivering"):
+        if not row or row["status"] not in ("unknown", "sending", "delivering"):
             raise ValueError("no unresolved delivery")
         last = db.execute("SELECT MAX(ts) FROM personal_delivery_events WHERE decision_id=?",
                           (decision,)).fetchone()[0]
-        if row[0] != "unknown" and (not last or time.time() - last < 180):
+        if last is None and row["status"] == "sending" and row["card_id"] and row["empty_snapshot"]:
+            # Old callbacks cleared the snapshot on claim. Creation alone cannot
+            # date the send, so wait until even the latest valid click has aged.
+            last = row["created"] + LEGACY_CARD_LIFETIME
+        if row["status"] != "unknown" and (not last or time.time() - last < 180):
             raise ValueError("delivery may still be in progress")
         if execute:
             db.execute("UPDATE direct_reviews SET status=?,sent_msg_id=?,snapshot='' WHERE decision_id=?",
                        (status, msg_id, decision))
             log(db, decision, status, msg_id, getpass.getuser(), reason.strip())
-        return dict(decision_id=decision, chat_id=row[1], reply_to=row[2], previous=row[0],
+        return dict(decision_id=decision, chat_id=row["chat_id"], reply_to=row["reply_to"], previous=row["status"],
                     outcome=status, msg_id=msg_id, dry_run=not execute)
 
 

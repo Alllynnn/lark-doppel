@@ -421,6 +421,7 @@ def fetch_active_reactions_map(
     msg_ids: List[str],
     *,
     operator_id: Optional[str] = None,
+    strict: bool = False,
 ) -> Dict[str, List[Dict[str, Any]]]:
     """Batch-fetch active (non-removed) reactions for a list of msg_ids.
 
@@ -461,6 +462,8 @@ def fetch_active_reactions_map(
                 ).fetchall()
             )
     except sqlite3.Error:
+        if strict:
+            raise
         return {}
 
     if not rows:
@@ -3170,6 +3173,8 @@ def _check_owner_live_chat_guard(
         except Exception:
             pass
     my_uid = str(owner_user_id if owner_user_id is not None else (cfg.my_user_id() or "")).strip()
+    if strict and not my_uid:
+        return {"ok": False, "aborted": "strict_review", "chat_id": chat_id}
     now_ts = time.time()
     target_mid = str(after_msg_id or reply_to_msg_id or quote_id or "").strip() or None
     direct_target_mids: Set[str] = {
@@ -3212,12 +3217,20 @@ def _check_owner_live_chat_guard(
             if crow is not None:
                 chat_type = int(crow["chat_type"] or 0)
 
+        # Scope both owner messages and reactions before applying the history limit.
+        # A different private topic can be active while the owner reviews this one.
+        private_topic = strict and chat_type == 1 and reply_in_thread and effective_root_id
+        scope_sql = ""
+        scope_params = [str(chat_id)]
+        if private_topic:
+            scope_sql = " AND (root_id=? OR anchor=? OR msg_id=? OR parent_id=?)"
+            scope_params.extend([str(effective_root_id)] * 3 + [target_mid])
         out_rows = con.execute(
             "SELECT id, msg_id, root_id, parent_id, sender_name, create_time, "
             "content, substr(replace(content, char(10), ' '), 1, 120) AS snippet "
             "FROM messages WHERE chat_id = ? AND direction = 'out' "
-            "ORDER BY id DESC LIMIT 20",
-            (str(chat_id),),
+            + scope_sql + " ORDER BY id DESC LIMIT 20",
+            scope_params,
         ).fetchall()
 
         latest_ai_topic_id = 0
@@ -3276,8 +3289,9 @@ def _check_owner_live_chat_guard(
             elif chat_type in (0, 1):
                 p2p_in_rows = con.execute(
                     "SELECT msg_id, sender_id, sender_name FROM messages "
-                    "WHERE chat_id = ? AND direction = 'in' ORDER BY id DESC LIMIT 15",
-                    (str(chat_id),),
+                    "WHERE chat_id = ? AND direction = 'in'"
+                    + scope_sql + " ORDER BY id DESC LIMIT 15",
+                    scope_params,
                 ).fetchall()
                 for pr in p2p_in_rows:
                     pmid = str(pr["msg_id"] or "").strip()
@@ -3292,7 +3306,7 @@ def _check_owner_live_chat_guard(
                         react_cand_mids.append(pmid)
             if react_cand_mids:
                 owner_reactions_by_mid = fetch_active_reactions_map(
-                    con, react_cand_mids, operator_id=my_uid
+                    con, react_cand_mids, operator_id=my_uid, strict=strict
                 )
     finally:
         con.close()
@@ -3572,18 +3586,6 @@ def cmd_send(cfg: EnvConfig, args: argparse.Namespace) -> int:
 
     target = args.chat_id if backend == "larkx" else args.oc_chat_id
     direct_id = getattr(args, "direct_review_id", "")
-    if direct_id:
-        import direct_review
-
-        try:
-            config = json.loads(Path(args.config).expanduser().read_text(encoding="utf-8"))
-            verified = (backend == "larkx" and cfg.db_path.is_file()
-                        and direct_review.check_transport(args, config, text))
-        except (ValueError, TypeError, KeyError, AttributeError, OSError, sqlite3.Error):
-            verified = False
-        if not verified:
-            print(json.dumps({"ok": False, "aborted": "strict_review", "chat_id": target}))
-            return 3
     sha8 = hashlib.sha256(text.encode("utf-8")).hexdigest()[:8]
 
     scripts_dir = str(Path(__file__).resolve().parent)
@@ -3601,33 +3603,50 @@ def cmd_send(cfg: EnvConfig, args: argparse.Namespace) -> int:
         else "plain"
     )
 
-    effective_root_id, effective_parent_id, reply_in_thread, mentions = (
-        _resolve_quote_and_mentions(
-            cfg,
-            str(args.chat_id or ""),
-            args.root,
-            args.quote,
-            getattr(args, "at", None),
-            bool(getattr(args, "no_auto_at", False)),
-        )
-        if backend == "larkx"
-        else (args.root, args.quote, bool(args.root), [])
-    )
+    try:
+        if direct_id:
+            import direct_review
 
-    guard_block = None
-    if backend == "larkx" and not getattr(args, "force_after_owner", False):
-        guard_block = _check_owner_live_chat_guard(
-            cfg,
-            str(args.chat_id or ""),
-            args.quote,
-            effective_root_id,
-            reply_in_thread,
-            int(getattr(args, "live_guard_secs", 180)),
-            reply_to_msg_id=getattr(args, "guard_reply_to", None) or args.quote,
-            only_block_after_message=not bool(getattr(args, "guard_any_recent", False)),
-            after_ts=getattr(args, "guard_after_ts", None),
-            **({"strict": True, "gate_cfg": config} if direct_id else {}),
+            config = json.loads(Path(args.config).expanduser().read_text(encoding="utf-8"))
+            if backend != "larkx" or not cfg.db_path.is_file() or not isinstance(config, dict):
+                raise ValueError("direct review requires local chat history and policy")
+
+        effective_root_id, effective_parent_id, reply_in_thread, mentions = (
+            _resolve_quote_and_mentions(
+                cfg,
+                str(args.chat_id or ""),
+                args.root,
+                args.quote,
+                getattr(args, "at", None),
+                bool(getattr(args, "no_auto_at", False)),
+            )
+            if backend == "larkx"
+            else (args.root, args.quote, bool(args.root), [])
         )
+
+        guard_block = None
+        if backend == "larkx" and not getattr(args, "force_after_owner", False):
+            guard_block = _check_owner_live_chat_guard(
+                cfg,
+                str(args.chat_id or ""),
+                args.quote,
+                effective_root_id,
+                reply_in_thread,
+                int(getattr(args, "live_guard_secs", 180)),
+                reply_to_msg_id=getattr(args, "guard_reply_to", None) or args.quote,
+                only_block_after_message=not bool(getattr(args, "guard_any_recent", False)),
+                after_ts=getattr(args, "guard_after_ts", None),
+                **({"strict": True, "gate_cfg": config} if direct_id else {}),
+            )
+        # A manual reply between callback and transport changes the snapshot too.
+        # Report that takeover first, then validate the draft before claiming a token.
+        if direct_id and guard_block is None and not direct_review.check_transport(args, config, text):
+            raise ValueError("direct review no longer valid")
+    except (ValueError, TypeError, KeyError, AttributeError, OSError, sqlite3.Error):
+        if not direct_id:
+            raise
+        print(json.dumps({"ok": False, "aborted": "strict_review", "chat_id": target}))
+        return 3
 
     if not args.execute:
         preview = {
