@@ -593,7 +593,7 @@ def _is_known_chat_message_id(
             if not qp.is_file():
                 continue
             try:
-                for raw_line in reversed(qp.read_text(encoding="utf-8", errors="ignore").splitlines()[-500:]):
+                for raw_line in reversed(qp.read_text(encoding="utf-8").split("\n")[-500:]):
                     if mid not in raw_line:
                         continue
                     try:
@@ -2982,13 +2982,9 @@ def _load_json_safe(path: Path) -> Dict[str, Any]:
 
 
 def _save_json_atomic(path: Path, data: Dict[str, Any]) -> None:
-    try:
-        platform_compat.atomic_write_text(
-            path,
-            json.dumps(data, ensure_ascii=False, indent=2) + "\n",
-        )
-    except Exception:
-        pass
+    platform_compat.atomic_write_text(
+        path, json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+    )
 
 
 def _resolve_bot_group_oc_chat_id(
@@ -3352,14 +3348,19 @@ def _cache_om_ids_batch(cache_path: Path, pairs: Dict[str, str]) -> int:
         lock_path = cache_path.with_suffix(".lock")
         with open(lock_path, "a+", encoding="utf-8") as lf:
             with platform_compat.file_lock(lf, exclusive=True):
-                data = _load_json_safe(cache_path)
-                mapping = data.get("map") if isinstance(data.get("map"), dict) else {}
+                try:
+                    data = json.loads(cache_path.read_text(encoding="utf-8"))
+                except FileNotFoundError:
+                    data = {"map": {}}
+                if not isinstance(data, dict) or not isinstance(data.get("map"), dict):
+                    return 0
+                mapping = data["map"]
                 mapping.update(valid)
                 if len(mapping) > 2000:
                     keys = list(mapping.keys())[-1500:]
                     mapping = {k: mapping[k] for k in keys}
                 _save_json_atomic(cache_path, {"map": mapping, "updated_ts": int(time.time())})
-        return len(valid)
+        return len(valid.keys() & mapping.keys())
     except Exception:
         return 0
 
@@ -4316,6 +4317,21 @@ def main() -> int:
 
     env_cfg = larkx_watch.EnvConfig()
     my_uid = env_cfg.my_user_id()
+
+    if args.execute:
+        # A confirmation for one chat cannot authorize replying to a known different chat.
+        aliases = identity_policy._equivalent_chat_ids(cfg_data, cid_str)
+        for ref in {args.reply_to, args.quote, args.root}:
+            if not ref:
+                continue
+            meta = _lookup_message(env_cfg.db_path, ref)
+            if meta and str(meta.get("chat_id") or "").strip() not in aliases:
+                print(json.dumps({"ok": False, "aborted": "reply_chat_mismatch"}))
+                return 3
+            known_root = str((meta or {}).get("root_id") or "").strip()
+            if args.root and ref != args.root and known_root not in ("", "0", args.root):
+                print(json.dumps({"ok": False, "aborted": "reply_topic_mismatch"}))
+                return 3
 
     resolved = _resolve_threading(
         cfg_data=cfg_data,

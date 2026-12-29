@@ -776,6 +776,8 @@ def resolve_pending_approval(
 
     now_iso = datetime.now().isoformat(timespec="seconds")
     clean_aid = str(approval_id or "").strip()
+    if not clean_aid or not str(operator_open_id or "").strip():
+        return {"ok": False, "reason": "missing_approval_scope"}
 
     with _approval_file_lock(lk_path):
         doc = _load_pending_doc_locked(pend_path)
@@ -786,6 +788,8 @@ def resolve_pending_approval(
         if clean_aid:
             for prev in reversed(recent):
                 if isinstance(prev, dict) and str(prev.get("approval_id") or "") == clean_aid:
+                    if prev.get("sender_open_id") != oid:
+                        return {"ok": False, "reason": "approval_sender_mismatch"}
                     return {
                         "ok": True,
                         "already_resolved": True,
@@ -802,39 +806,9 @@ def resolve_pending_approval(
                     }
 
         entry = pending_map.get(oid)
-        entry_matches = isinstance(entry, dict) and (
-            not clean_aid or str(entry.get("approval_id") or "") == clean_aid
-        )
-
-        if not entry_matches:
-            # No active matching pending entry (possibly already cleared or superseded)
-            eff_name = str(sender_name or oid).strip()
-            allowlisted = False
-            if dec == APPROVAL_DECISION_ALLOW_PERMANENT:
-                al_doc = _load_or_init_allowlist_locked(al_path, seed_users=seeds)
-                al_doc["approved"][oid] = {
-                    "open_id": oid,
-                    "name": eff_name,
-                    "approved_at": now_iso,
-                    "approved_by": str(operator_open_id or "owner").strip(),
-                    "approval_id": clean_aid,
-                }
-                al_doc["updated_at"] = now_iso
-                _save_json_atomic(al_path, al_doc)
-                allowlisted = True
-            return {
-                "ok": True,
-                "already_resolved": True,
-                "not_found_pending": True,
-                "decision": dec,
-                "approval_id": clean_aid,
-                "sender_open_id": oid,
-                "sender_name": eff_name,
-                "allowlisted": allowlisted,
-                "replayed_count": 0,
-                "discarded_count": 0,
-                "messages_preview": [],
-            }
+        if (not isinstance(entry, dict) or entry.get("approval_id") != clean_aid
+                or entry.get("status") != "pending" or entry.get("sender_open_id") != oid):
+            return {"ok": False, "reason": "approval_not_pending"}
 
         pending_map.pop(oid, None)
         eff_name = str(entry.get("sender_name") or sender_name or oid).strip()
@@ -884,6 +858,8 @@ def resolve_pending_approval(
                     }
                     fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
                     replayed_count += 1
+                fh.flush()
+                os.fsync(fh.fileno())
         else:
             discarded_count = len(messages)
 
@@ -919,45 +895,40 @@ def resolve_pending_approval(
         }
 
 
+def _replay_key(record: Dict[str, Any]) -> Tuple[str, str]:
+    raw = record["raw_event"]
+    return (str(record.get("approval_id") or "").strip(),
+            str(raw.get("message_id") or raw.get("id") or "").strip())
+
+
+def _read_processing(path: Path) -> List[Dict[str, Any]]:
+    records = {}
+    for line in path.read_bytes().decode("utf-8").split("\n"):
+        if not line.strip():
+            continue
+        record = json.loads(line)
+        if not isinstance(record, dict) or not isinstance(record.get("raw_event"), dict):
+            raise ValueError("Invalid approval replay frame")
+        key = _replay_key(record)
+        if not all(key) or record.get("sender_open_id") != record["raw_event"].get("sender_id"):
+            raise ValueError("Invalid approval replay identity")
+        records.setdefault(key, record)
+    return list(records.values())
+
+
 def pop_replay_records(
     *,
     replay_file: Path,
     lock_file: Path,
 ) -> List[Dict[str, Any]]:
-    """Atomically drain all pending replay records enqueued by `card_action_handler.py`."""
-    if not replay_file.is_file():
-        return []
-    try:
-        if replay_file.stat().st_size == 0:
-            return []
-    except OSError:
-        return []
-
-    records: List[Dict[str, Any]] = []
+    """Claim one recoverable batch. A restart resumes it before newer approvals."""
+    processing = replay_file.with_suffix(".processing.jsonl")
     with _approval_file_lock(lock_file):
-        if not replay_file.is_file():
-            return []
-        try:
-            raw_text = replay_file.read_text(encoding="utf-8")
-        except Exception:
-            return []
-        if not raw_text.strip():
-            return []
-        for line in raw_text.splitlines():
-            s = line.strip()
-            if not s:
-                continue
-            try:
-                parsed = json.loads(s)
-                if isinstance(parsed, dict) and isinstance(parsed.get("raw_event"), dict):
-                    records.append(parsed)
-            except Exception:
-                continue
-        try:
-            replay_file.write_text("", encoding="utf-8")
-        except Exception:
-            pass
-    return records
+        if not processing.exists() or not processing.stat().st_size:
+            if not replay_file.exists() or not replay_file.stat().st_size:
+                return []
+            platform_compat.atomic_replace(replay_file, processing)
+        return _read_processing(processing)
 
 
 def _get_owner_exclusions(gate_cfg: Dict[str, Any]) -> Tuple[Set[str], Set[str], Set[str]]:
@@ -1411,7 +1382,7 @@ def evaluate_raw_bot_p2p_event(
         return False, "invalid_payload"
 
     p2p_cfg = get_bot_p2p_config(gate_cfg)
-    if not bool(p2p_cfg.get("enabled", False)):
+    if p2p_cfg.get("enabled") is not True:
         return False, "bot_p2p_disabled"
 
     ev_type = str(raw_event.get("type") or "").strip()
@@ -1431,6 +1402,13 @@ def evaluate_raw_bot_p2p_event(
     message_id = str(raw_event.get("message_id") or raw_event.get("id") or "").strip()
     if not chat_id or not sender_id or not message_id:
         return False, "missing_required_ids"
+    ids = (raw_event.get("chat_id"), raw_event.get("sender_id"), raw_event.get("message_id") or raw_event.get("id"))
+    if not all(isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.:-]{0,255}", value) for value in ids):
+        return False, "invalid_required_ids"
+    for key in ("allow_open_ids", "deny_open_ids"):
+        values = p2p_cfg.get(key)
+        if not isinstance(values, list) or not all(isinstance(v, str) and v.strip() for v in values):
+            return False, "invalid_sender_policy"
 
     owner_open_ids, owner_oc_chat_ids, bot_open_ids = _get_owner_exclusions(gate_cfg)
     if sender_id in bot_open_ids:
@@ -1506,6 +1484,10 @@ class BotP2PWatcher:
         self._proc: Any = None
         self._thread: Optional[threading.Thread] = None
 
+        # The daemon thread owns these sets. The watcher thread only produces live events.
+        self._replay_inflight: Set[Tuple[str, str]] = set()
+        self._replay_committed: Set[Tuple[str, str]] = set()
+        self._replay_paths: Optional[Tuple[Path, Path]] = None
         self._state = self._load_initial_state()
         self._seen_order: List[str] = [
             str(x).strip()
@@ -1719,7 +1701,7 @@ class BotP2PWatcher:
         sender_name = self._resolve_sender_name(sender_id, ref_now)
 
         p2p_cfg = get_bot_p2p_config(cfg)
-        if bool(p2p_cfg.get("require_approval_for_new_users", True)):
+        if p2p_cfg.get("require_approval_for_new_users") is not False:
             al_path, pend_path, _rep_path, lk_path = self._resolve_paths(cfg)
             if not is_sender_allowlisted(sender_id, cfg, allowlist_file=al_path, lock_file=lk_path):
                 pending_reason = self._handle_unapproved_sender(
@@ -1735,15 +1717,36 @@ class BotP2PWatcher:
         ev = self._materialize_event(raw_event, cfg, sender_name=sender_name)
         self._out_queue.put(ev)
         self._log(
-            f"BOT_P2P_WAKE bot_p2p_id={ev['bot_p2p_id']} chat={chat_id} sender={sender_name}({sender_id}) "
-            f"msg_id={message_id} content={str(ev.get('content') or '')[:80]}"
+            f"BOT_P2P_WAKE bot_p2p_id={ev['bot_p2p_id']} chat={chat_id} msg_id={message_id}"
         )
         return ev, "ok"
+
+    def ack_replay_events(self, events: List[Dict[str, Any]]) -> None:
+        """Only retire records once the daemon has synced their destination queue."""
+        for ev in events:
+            approval = ev.get("approval_gate") or {}
+            key = (str(approval.get("approval_id") or ""), str(ev.get("msg_id") or ""))
+            if key in self._replay_inflight:
+                self._replay_committed.add(key)
+        if not self._replay_committed or self._replay_paths is None:
+            return
+        processing, lock = self._replay_paths
+        with _approval_file_lock(lock):
+            remaining = [rec for rec in _read_processing(processing)
+                         if _replay_key(rec) not in self._replay_committed]
+            platform_compat.atomic_write_text(
+                processing, "".join(json.dumps(rec, ensure_ascii=False) + "\n" for rec in remaining)
+            )
+        self._replay_inflight.difference_update(self._replay_committed)
+        self._replay_committed.clear()
 
     def drain_replay_events(self, *, gate_cfg: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
         """Drain owner-approved pending events from the cross-process replay spool into `main_inbox`."""
         cfg = gate_cfg if isinstance(gate_cfg, dict) else (self._cfg_loader() or {})
         _al_path, _pend_path, rep_path, lk_path = self._resolve_paths(cfg)
+        self.ack_replay_events([])  # retry a previous post-append I/O failure
+        if self._replay_inflight:
+            return []
         records = pop_replay_records(replay_file=rep_path, lock_file=lk_path)
         if not records:
             return []
@@ -1761,19 +1764,21 @@ class BotP2PWatcher:
                 "approved_by": str(rec.get("approved_by") or ""),
                 "approved_at": str(rec.get("approved_at") or ""),
             }
-            ev = self._materialize_event(
-                raw_ev,
-                cfg,
-                sender_name=sender_name,
-                approval_meta=approval_meta,
-            )
+            try:
+                ev = self._materialize_event(raw_ev, cfg, sender_name=sender_name, approval_meta=approval_meta)
+            except Exception as exc:
+                self._log(f"WARN approval replay deferred error={type(exc).__name__}")
+                continue
             replayed.append(ev)
             self._log(
                 f"BOT_P2P_REPLAY_WAKE bot_p2p_id={ev['bot_p2p_id']} mode={approval_meta['mode']} "
                 f"approval_id={approval_meta['approval_id']} chat={ev.get('chat_id', '')} "
-                f"sender={sender_name}({sender_id}) msg_id={ev.get('msg_id', '')} "
-                f"content={str(ev.get('content') or '')[:80]}"
+                f"msg_id={ev.get('msg_id', '')}"
             )
+        self._replay_paths = (rep_path.with_suffix(".processing.jsonl"), lk_path)
+        self._replay_inflight.update(
+            (ev["approval_gate"]["approval_id"], ev["msg_id"]) for ev in replayed
+        )
         return replayed
 
     def drain_events(self) -> List[Dict[str, Any]]:
@@ -1827,7 +1832,7 @@ class BotP2PWatcher:
         backoff = 2.0
         while not self._stop_event.is_set():
             cfg_now = self._cfg_loader() or {}
-            if not bool(get_bot_p2p_config(cfg_now).get("enabled", False)):
+            if get_bot_p2p_config(cfg_now).get("enabled") is not True:
                 self._stop_event.wait(5.0)
                 continue
 

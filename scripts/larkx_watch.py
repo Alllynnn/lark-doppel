@@ -1075,14 +1075,18 @@ def cmd_cursor(cfg: EnvConfig, args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------------------
 # Subcommand: watch
 # ---------------------------------------------------------------------------
-def _load_state(path: Path) -> Optional[int]:
-    if not path.is_file():
-        return None
+def _load_state(path: Path, field: str = "last_id") -> Optional[int]:
+    """Only a missing checkpoint permits initialization at the current DB head."""
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-        return int(data["last_id"])
-    except Exception:
+    except FileNotFoundError:
         return None
+    value = data.get(field) if isinstance(data, dict) else None
+    if type(value) is int and value >= 0:
+        return value
+    if isinstance(value, str) and value.isascii() and value.isdecimal():
+        return int(value)
+    raise ValueError(f"Invalid {field} checkpoint in {path}")
 
 
 def _save_state(path: Path, last_id: int, chat_ids: List[str]) -> None:
@@ -1163,11 +1167,15 @@ def _query_new_rows(
     include_topic_followups: bool = False,
     topic_followup_checker: Optional[Callable[[sqlite3.Row], bool]] = None,
     plain_name_mention_enabled: bool = False,
+    through_id: Optional[int] = None,
 ) -> Tuple[List[sqlite3.Row], int]:
     con = open_ro_db(db_path)
     try:
         clauses = ["id > ?"]
         params: List[Any] = [last_id]
+        if through_id is not None:
+            clauses.append("id <= ?")
+            params.append(through_id)
         if chat_ids and not inbox:
             placeholders = ",".join("?" for _ in chat_ids)
             clauses.append(f"chat_id IN ({placeholders})")

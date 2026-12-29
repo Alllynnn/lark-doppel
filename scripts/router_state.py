@@ -36,6 +36,7 @@ import avatar_paths  # noqa: E402
 import channel_adapter  # noqa: E402
 import decision_gate  # noqa: E402
 import identity_policy  # noqa: E402
+import inbox_queue  # noqa: E402
 import larkx_watch  # noqa: E402
 import memory_provider  # noqa: E402
 import owner_dm_topics  # noqa: E402
@@ -240,20 +241,8 @@ def _read_unprocessed_events(
         return []
     out: List[Dict[str, Any]] = []
     seen_keys = set()
-    for line in queue_path.read_text(encoding="utf-8", errors="replace").splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            obj = json.loads(line)
-        except Exception:
-            continue
-        events = obj.get("events") if isinstance(obj, dict) else None
-        if not isinstance(events, list):
-            continue
-        for ev in events:
-            if not isinstance(ev, dict):
-                continue
+    for obj in inbox_queue.read_batches(queue_path):
+        for ev in obj["events"]:
             kind = str(ev.get("event_kind") or "message").strip().lower()
             if kind == "reaction":
                 rid = int(ev.get("reaction_id") or 0)
@@ -2051,6 +2040,8 @@ def _enrich_events(events: List[Dict[str, Any]], cfg: Dict[str, Any]) -> List[Di
         ev_auto_allowed, ev_approval_reason = identity_policy.is_auto_reply_allowed(
             cfg, chat_id, identity=reply_identity, owner_dm_chat_ids=cmd_chats
         )
+        if (ev.get("gate") or {}).get("layer") == "fail_open" and chat_id not in cmd_chats:
+            ev_auto_allowed, ev_approval_reason = False, "gate_degraded"
         item["approval_policy"] = (
             identity_policy.POLICY_AUTO if ev_auto_allowed else identity_policy.POLICY_CONFIRM
         )
@@ -2186,12 +2177,76 @@ def _enrich_external_channel_events(
     return out
 
 
+def _lane_state(path: Path) -> Dict[str, Any]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        data = {}
+    if not isinstance(data, dict):
+        raise ValueError(f"Invalid lane cursor in {path}")
+    data.setdefault("last_processed_id", data.get("last_id", 0))
+    return data
+
+
+def _watermarks(events: List[Dict[str, Any]]) -> Dict[str, Any]:
+    marks = {"id": 0, "reaction_id": 0, "bot_p2p_id": 0, "alert_ts": ""}
+    for ev in events:
+        if ev.get("_alert_ts"):
+            marks["alert_ts"] = max(marks["alert_ts"], ev["_alert_ts"])
+            continue
+        kind = ev.get("event_kind")
+        if kind == "reaction":
+            field = "reaction_id"
+        elif kind == "bot_p2p_message":
+            field = "bot_p2p_id"
+        elif (ev.get("channel") or "feishu") == "feishu":
+            field = "id"
+        else:
+            continue
+        marks[field] = max(marks[field], int(ev.get(field) or 0))
+    return marks
+
+
+def _advance(state: Dict[str, Any], marks: Dict[str, Any], *, processed: bool) -> None:
+    for field, value in marks.items():
+        if field in ("bot_p2p_id", "alert_ts") and not value:
+            continue
+        proc, pulled = "last_processed_" + field, "last_pulled_" + field
+        if field == "alert_ts":
+            old = str(state.get(proc) or "").replace(" ", "T")
+            seen = str(state.get(pulled) or "").replace(" ", "T")
+        else:
+            old, seen = int(state.get(proc) or 0), int(state.get(pulled) or 0)
+        state[proc] = max(old, value) if processed else old
+        state[pulled] = max(old, seen, value)
+
+
+def _save_lane(path: Path, state: Dict[str, Any]) -> None:
+    state["revision"] = int(state.get("revision", 0)) + 1
+    state["updated_at"] = datetime.now().isoformat(timespec="seconds")
+    _save_json_atomic(path, state)
+
+
+def _legacy_batch(events: List[Dict[str, Any]], last_id: int) -> Dict[str, Any]:
+    """Old clients echo only the unchanged message cursor on a single-source pull."""
+    if events and all(e.get("event_kind") == "reaction" for e in events):
+        return {"last_id": last_id, "reaction_id": _watermarks(events)["reaction_id"]}
+    if events and all(e.get("channel_event_id") for e in events):
+        channels = {e["channel"] for e in events}
+        if len(channels) == 1:
+            return {"last_id": last_id, "channel": events[0]["channel"],
+                    "channel_id": max(int(e["channel_event_id"]) for e in events)}
+    return {}
+
+
 def cmd_pull(args: argparse.Namespace) -> int:
     cfg = _load_json(Path(args.config).expanduser(), {})
     queue_path, proc_path = _resolve_lane_files(args.lane, cfg)
-    last_proc, last_proc_react, last_pulled_react = _read_processed_cursors(proc_path)
-    last_proc_bp, last_pulled_bp = _read_processed_bot_p2p_cursors(proc_path)
-    last_proc_alert_ts, last_pulled_alert_ts = _read_processed_alert_ts(proc_path)
+    snapshot = _lane_state(proc_path)
+    last_proc = int(snapshot["last_processed_id"])
+    last_proc_react = int(snapshot.get("last_processed_reaction_id") or 0)
+    last_proc_bp = int(snapshot.get("last_processed_bot_p2p_id") or 0)
+    last_proc_alert_ts = str(snapshot.get("last_processed_alert_ts") or "").replace(" ", "T")
     events = _read_unprocessed_events(
         queue_path,
         last_proc,
@@ -2231,60 +2286,25 @@ def cmd_pull(args: argparse.Namespace) -> int:
             )
         )
 
-    msg_ids = [
-        int(e.get("id") or 0)
-        for e in enriched
-        if str(e.get("event_kind") or "message") not in ("reaction", "bot_p2p_message")
-        and str(e.get("channel") or "feishu") in ("feishu", "")
-    ]
-    react_ids = [int(e.get("reaction_id") or 0) for e in enriched if str(e.get("event_kind") or "message") == "reaction"]
-    bp_ids = [int(e.get("bot_p2p_id") or 0) for e in enriched if str(e.get("event_kind") or "message") == "bot_p2p_message"]
-    alert_ts_list = [str(e.get("_alert_ts") or "").strip() for e in enriched if e.get("_alert_ts")]
-    max_id = max(msg_ids, default=last_proc)
-    max_react_id = max(react_ids, default=last_proc_react)
-    max_bp_id = max(bp_ids, default=last_proc_bp)
-    max_alert_ts = max(alert_ts_list, default=last_pulled_alert_ts)
-
-    prev_data = _load_json(proc_path, {})
-    if not isinstance(prev_data, dict):
-        prev_data = {}
-    prev_pulled_id = int(prev_data.get("last_pulled_id") or last_proc)
-    if (
-        max_id > prev_pulled_id
-        or max_react_id > last_pulled_react
-        or max_bp_id > last_pulled_bp
-        or max_alert_ts > last_pulled_alert_ts
-    ):
-        prev_data["last_processed_id"] = last_proc
-        prev_data["last_pulled_id"] = max(prev_pulled_id, max_id)
-        prev_data["last_pulled_ts"] = time.time()
+    marks = _watermarks(enriched)
+    max_id = max(marks["id"], last_proc)
+    max_react_id = max(marks["reaction_id"], last_proc_react)
+    max_bp_id = max(marks["bot_p2p_id"], last_proc_bp)
+    if enriched:
         pulled_mids = [
-            str(e.get("msg_id") or "").strip()
-            for e in enriched
-            if str(e.get("msg_id") or "").strip() and str(e.get("channel") or "feishu") in ("feishu", "feishu_bot_p2p", "")
+            str(e["msg_id"]) for e in enriched if e.get("msg_id")
+            and (e.get("channel") or "feishu") in ("feishu", "feishu_bot_p2p")
         ]
-        if pulled_mids:
-            prev_data["last_pulled_msg_ids"] = pulled_mids[-40:]
-            record_span_events("pulled", args.lane, pulled_mids)
-        prev_data["last_processed_reaction_id"] = last_proc_react
-        prev_data["last_pulled_reaction_id"] = max(last_pulled_react, max_react_id)
-        if last_proc_bp > 0 or max_bp_id > 0:
-            prev_data["last_processed_bot_p2p_id"] = last_proc_bp
-            prev_data["last_pulled_bot_p2p_id"] = max(last_pulled_bp, max_bp_id)
-        if last_proc_alert_ts:
-            prev_data["last_processed_alert_ts"] = last_proc_alert_ts
-        if max_alert_ts:
-            prev_data["last_pulled_alert_ts"] = max_alert_ts
-        prev_data["updated_at"] = datetime.now().isoformat(timespec="seconds")
-        _save_json_atomic(proc_path, prev_data)
-    elif enriched:
-        pulled_mids = [
-            str(e.get("msg_id") or "").strip()
-            for e in enriched
-            if str(e.get("msg_id") or "").strip() and str(e.get("channel") or "feishu") in ("feishu", "feishu_bot_p2p", "")
-        ]
-        if pulled_mids:
-            record_span_events("pulled", args.lane, pulled_mids)
+        with platform_compat.path_lock(proc_path):
+            current = _lane_state(proc_path)
+            # Overlapping pulls make tokenless side-channel confirmation ambiguous.
+            single = "legacy_batch" not in current and current.get("revision") == snapshot.get("revision")
+            current["legacy_batch"] = _legacy_batch(enriched, last_proc) if single else {}
+            _advance(current, marks, processed=False)
+            current["last_pulled_ts"] = time.time()
+            current["last_pulled_msg_ids"] = pulled_mids[-40:]
+            _save_lane(proc_path, current)
+        record_span_events("pulled", args.lane, pulled_mids)
 
     guarded_count = sum(1 for e in enriched if (e.get("owner_live_chat") or {}).get("blocked"))
     out_payload: Dict[str, Any] = {
@@ -2303,7 +2323,9 @@ def cmd_pull(args: argparse.Namespace) -> int:
     if last_proc_bp > 0 or max_bp_id > 0:
         out_payload["last_processed_bot_p2p_id"] = last_proc_bp
         out_payload["max_bot_p2p_id"] = max_bp_id
-        out_payload["bot_p2p_count"] = len(bp_ids)
+        out_payload["bot_p2p_count"] = sum(e.get("event_kind") == "bot_p2p_message" for e in enriched)
+    if marks["alert_ts"]:
+        out_payload["max_alert_ts"] = marks["alert_ts"]
     if ext_channels_meta:
         out_payload["external_channels"] = ext_channels_meta
     fp_cfg = cfg.get("fast_path") if isinstance(cfg.get("fast_path"), dict) else {}
@@ -2721,12 +2743,22 @@ def t3_cli_thread_send(
         err_msg = raw_err or raw_out or f"t3 thread send exited {proc.returncode}"
         return False, {"stdout": raw_out[:400], "stderr": raw_err[:400], "returncode": proc.returncode}, err_msg[:300]
     try:
-        parsed = json.loads(raw_out) if raw_out else {}
-    except Exception:
-        parsed = {"raw": raw_out[:300]}
-    if isinstance(parsed, dict) and parsed.get("error"):
-        return False, parsed, str(parsed.get("error"))[:300]
-    return True, parsed if isinstance(parsed, dict) else {"raw": parsed}, ""
+        parsed = json.loads(raw_out)
+    except ValueError:
+        return False, {}, "invalid_t3_send_receipt"
+    if not isinstance(parsed, dict):
+        return False, {}, "invalid_t3_send_receipt"
+    if parsed.get("error"):
+        return False, parsed, str(parsed["error"])[:300]
+    if "ok" in parsed and parsed["ok"] is not True:
+        return False, parsed, "negative_t3_send_receipt"
+    status = str(parsed.get("status") or "").strip().lower()
+    if status in {"failed", "error", "rejected", "cancelled", "canceled", "aborted"}:
+        return False, parsed, "negative_t3_send_receipt"
+    run_id = parsed.get("runId")
+    if "ok" not in parsed and not (isinstance(run_id, str) and run_id.strip()):
+        return False, parsed, "unconfirmed_t3_send_receipt"
+    return True, parsed, ""
 
 
 def t3_cli_thread_show(
@@ -2789,21 +2821,22 @@ def record_span_events(
     iso_ts = datetime.fromtimestamp(now_ts).isoformat(timespec="seconds")
     try:
         p.parent.mkdir(parents=True, exist_ok=True)
-        if p.is_file() and p.stat().st_size > 3_145_728:
-            tail_lines = p.read_text(encoding="utf-8", errors="ignore").splitlines()[-4000:]
-            platform_compat.atomic_write_text(p, "\n".join(tail_lines) + "\n")
-        with open(p, "a", encoding="utf-8") as fh:
-            for mid in clean_ids:
-                row: Dict[str, Any] = {
-                    "ts": iso_ts,
-                    "epoch": round(now_ts, 3),
-                    "stage": str(stage),
-                    "lane": str(lane),
-                    "msg_id": mid,
-                }
-                if extra:
-                    row.update(extra)
-                fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+        with platform_compat.path_lock(p):
+            if p.is_file() and p.stat().st_size > 3_145_728:
+                tail_lines = p.read_text(encoding="utf-8", errors="ignore").rstrip("\n").split("\n")[-4000:]
+                platform_compat.atomic_write_text(p, "\n".join(tail_lines) + "\n")
+            with open(p, "a", encoding="utf-8") as fh:
+                for mid in clean_ids:
+                    row: Dict[str, Any] = {
+                        "ts": iso_ts,
+                        "epoch": round(now_ts, 3),
+                        "stage": str(stage),
+                        "lane": str(lane),
+                        "msg_id": mid,
+                    }
+                    if extra:
+                        row.update(extra)
+                    fh.write(json.dumps(row, ensure_ascii=False) + "\n")
     except Exception:
         pass
 
@@ -2882,8 +2915,7 @@ def _append_fallback_to_main_inbox(evs: List[Dict[str, Any]]) -> None:
         "count": len(evs),
         "events": evs,
     }
-    with open(q_path, "a", encoding="utf-8") as f:
-        f.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    inbox_queue.append(q_path, payload)
 
 
 def _format_bound_topic_dispatch_message(
@@ -3207,11 +3239,13 @@ def dispatch_bound_lane(
     queue_path, proc_path = _resolve_lane_files(lane, cfg)
     last_proc, last_proc_react, _ = _read_processed_cursors(proc_path)
     last_proc_alert_ts, _ = _read_processed_alert_ts(proc_path)
+    last_bp, _ = _read_processed_bot_p2p_cursors(proc_path)
     events = _read_unprocessed_events(
         queue_path,
         last_proc,
         last_proc_react,
         last_processed_alert_ts=last_proc_alert_ts,
+        last_processed_bot_p2p_id=last_bp,
     )
     if not events:
         return {
@@ -3229,7 +3263,7 @@ def dispatch_bound_lane(
     excluded = _excluded_master_threads(cfg)
     static_target = _resolve_static_lane_target(lane, cfg)
 
-    grouped: Dict[str, List[Dict[str, Any]]] = {}
+    grouped: Dict[Tuple[str, ...], List[Dict[str, Any]]] = {}
     fallback_evs: List[Dict[str, Any]] = []
     skipped_guarded = 0
 
@@ -3264,7 +3298,14 @@ def dispatch_bound_lane(
                     )
                 except Exception:
                     pass
-        grouped.setdefault(tid, []).append(ev)
+        # A dispatch body has one reply target and one set of authorization hints.
+        scope = (
+            tid, str(ev.get("chat_id") or ""),
+            str(ev.get("root_id") or ev.get("topic_key") or ev.get("anchor") or ev.get("msg_id") or ""),
+            str(ev.get("reply_identity") or "auto"), str(ev.get("approval_mode") or ""),
+            str(ev.get("auto_reply_allowed")), str((bound or {}).get("source") or ""),
+        )
+        grouped.setdefault(scope, []).append(ev)
 
     if send_fn is None:
         fp_cfg = cfg.get("fast_path") if isinstance(cfg.get("fast_path"), dict) else {}
@@ -3300,18 +3341,19 @@ def dispatch_bound_lane(
     dispatched: List[Dict[str, Any]] = []
     transient_failures: List[Dict[str, Any]] = []
     touched_bkeys: List[str] = []
-    for tid, evs in grouped.items():
+    for scope, evs in grouped.items():
+        tid = scope[0]
         pending_evs: List[Dict[str, Any]] = []
         for e in evs:
             ev_mid = str(e.get("msg_id") or "").strip()
-            dedupe_k = f"{tid}|{ev_mid or e.get('id') or e.get('reaction_id') or ''}"
+            key = inbox_queue.event_key(lane, e)
+            legacy_msg = e.get("event_kind", "message") == "message" and f"{tid}|{ev_mid}" in sent_cache
             if not dry_run and (
-                dedupe_k in sent_cache
+                f"{tid}|{key}" in sent_cache or legacy_msg
                 or (
                     is_default_state_dir
                     and state_ledger is not None
-                    and ev_mid
-                    and state_ledger.was_delivered_recently(tid, ev_mid, window_secs=300.0)
+                    and state_ledger.was_delivered_recently(tid, ev_mid, event_key=key, window_secs=300.0)
                 )
             ):
                 continue
@@ -3327,7 +3369,7 @@ def dispatch_bound_lane(
         if ok:
             dispatched.append({"thread_id": tid, "count": len(pending_evs), "run_id": res.get("runId"), "status": res.get("status")})
             for e in pending_evs:
-                dedupe_k = f"{tid}|{e.get('msg_id') or e.get('id') or e.get('reaction_id') or ''}"
+                dedupe_k = f"{tid}|{inbox_queue.event_key(lane, e)}"
                 sent_cache[dedupe_k] = now_mono_wall
                 sent_cache_dirty = True
                 bk = str(e.get("binding_key") or "").strip()
@@ -3340,6 +3382,7 @@ def dispatch_bound_lane(
                         lane,
                         tid,
                         mids,
+                        events=pending_evs,
                         status="dispatched",
                         run_id=str(res.get("runId") or "") if isinstance(res, dict) else "",
                     )
@@ -3352,7 +3395,7 @@ def dispatch_bound_lane(
                 extra={"target_thread": tid},
                 trace_path=span_trace_path,
             )
-        elif daemon_zero_hop and not _is_permanent_thread_error(err):
+        elif str(err or "").endswith("_t3_send_receipt") or (daemon_zero_hop and not _is_permanent_thread_error(err)):
             transient_failures.append({"thread_id": tid, "count": len(pending_evs), "error": err})
         else:
             for e in pending_evs:
@@ -3364,7 +3407,12 @@ def dispatch_bound_lane(
 
     if sent_cache_dirty:
         try:
-            _save_json_atomic(sent_dedupe_path, sent_cache)
+            with platform_compat.path_lock(sent_dedupe_path):
+                current = _load_json(sent_dedupe_path, {})
+                for key, ts in current.items():
+                    if isinstance(ts, (int, float)) and now_mono_wall - ts < 300:
+                        sent_cache[key] = max(ts, sent_cache.get(key, 0))
+                _save_json_atomic(sent_dedupe_path, sent_cache)
         except Exception:
             pass
     if touched_bkeys and not dry_run:
@@ -3386,22 +3434,16 @@ def dispatch_bound_lane(
     if fallback_evs and not dry_run:
         _append_fallback_to_main_inbox(fallback_evs)
 
-    msg_ids = [int(e.get("id") or 0) for e in enriched if str(e.get("event_kind") or "message") != "reaction"]
-    react_ids = [int(e.get("reaction_id") or 0) for e in enriched if str(e.get("event_kind") or "message") == "reaction"]
-    new_id = max(msg_ids, default=last_proc)
-    new_react = max(react_ids, default=last_proc_react)
-
+    marks = _watermarks(enriched)
+    new_id, new_react = marks["id"], marks["reaction_id"]
     if not dry_run:
-        _save_json_atomic(
-            proc_path,
-            {
-                "last_processed_id": max(last_proc, new_id),
-                "last_pulled_id": max(last_proc, new_id),
-                "last_processed_reaction_id": max(last_proc_react, new_react),
-                "last_pulled_reaction_id": max(last_proc_react, new_react),
-                "updated_at": datetime.now().isoformat(timespec="seconds"),
-            },
-        )
+        with platform_compat.path_lock(proc_path):
+            current = _lane_state(proc_path)
+            current.pop("legacy_batch", None)
+            _advance(current, marks, processed=True)
+            _save_lane(proc_path, current)
+            new_id = current["last_processed_id"]
+            new_react = current["last_processed_reaction_id"]
 
     return {
         "ok": True,
@@ -3426,95 +3468,69 @@ def cmd_dispatch_bound(args: argparse.Namespace) -> int:
 def cmd_ack(args: argparse.Namespace) -> int:
     cfg = _load_json(Path(args.config).expanduser(), {})
     queue_path, proc_path = _resolve_lane_files(args.lane, cfg)
-    prev_id, prev_react, prev_pulled_react = _read_processed_cursors(proc_path)
-    prev_bp, prev_pulled_bp = _read_processed_bot_p2p_cursors(proc_path)
-    prev_alert_ts, prev_pulled_alert_ts = _read_processed_alert_ts(proc_path)
-    new_id = max(prev_id, int(args.last_id))
-    explicit_react = getattr(args, "last_reaction_id", None)
-    if explicit_react is not None:
-        new_react = max(prev_react, int(explicit_react))
-    elif int(args.last_id) >= prev_id and prev_pulled_react > prev_react:
-        new_react = prev_pulled_react
-    else:
-        new_react = prev_react
-    explicit_bp = getattr(args, "last_bot_p2p_id", None)
-    if explicit_bp is not None:
-        new_bp = max(prev_bp, int(explicit_bp))
-    elif int(args.last_id) >= prev_id and prev_pulled_bp > prev_bp:
-        new_bp = prev_pulled_bp
-    else:
-        new_bp = prev_bp
-    new_alert_ts = max(prev_alert_ts, prev_pulled_alert_ts)
-
-    remaining = _read_unprocessed_events(
-        queue_path,
-        new_id,
-        new_react,
-        last_processed_alert_ts=new_alert_ts,
-        last_processed_bot_p2p_id=new_bp,
-    )
-    enriched = _enrich_events(remaining, cfg) if remaining else []
-    rem_msg_ids = [
-        int(e.get("id") or 0)
-        for e in enriched
-        if str(e.get("event_kind") or "message") not in ("reaction", "bot_p2p_message")
-    ]
-    rem_react_ids = [int(e.get("reaction_id") or 0) for e in enriched if str(e.get("event_kind") or "message") == "reaction"]
-    rem_bp_ids = [int(e.get("bot_p2p_id") or 0) for e in enriched if str(e.get("event_kind") or "message") == "bot_p2p_message"]
-    rem_alert_ts = [str(e.get("_alert_ts") or "").strip() for e in enriched if e.get("_alert_ts")]
-    next_pulled_id = max(rem_msg_ids, default=new_id)
-    next_pulled_react = max(rem_react_ids, default=new_react)
-    next_pulled_bp = max(rem_bp_ids, default=new_bp)
-    next_pulled_alert_ts = max(rem_alert_ts, default=new_alert_ts)
-
-    prev_raw_state = _load_json(proc_path, {})
-    pulled_mids_for_span = (
-        prev_raw_state.get("last_pulled_msg_ids")
-        if isinstance(prev_raw_state, dict) and isinstance(prev_raw_state.get("last_pulled_msg_ids"), list)
-        else []
-    )
-    if pulled_mids_for_span and new_id >= prev_id:
-        record_span_events("dispatched", args.lane, [str(x) for x in pulled_mids_for_span])
-
-    state_payload: Dict[str, Any] = {
-        "last_processed_id": new_id,
-        "last_pulled_id": max(new_id, next_pulled_id),
-        "last_processed_reaction_id": new_react,
-        "last_pulled_reaction_id": max(new_react, next_pulled_react),
-        "updated_at": datetime.now().isoformat(timespec="seconds"),
-    }
-    if new_bp > 0 or next_pulled_bp > 0:
-        state_payload["last_processed_bot_p2p_id"] = new_bp
-        state_payload["last_pulled_bot_p2p_id"] = max(new_bp, next_pulled_bp)
-    if new_alert_ts:
-        state_payload["last_processed_alert_ts"] = new_alert_ts
-    if next_pulled_alert_ts:
-        state_payload["last_pulled_alert_ts"] = max(new_alert_ts, next_pulled_alert_ts)
-    _save_json_atomic(proc_path, state_payload)
-
-    if enriched:
-        pulled_mids = [str(e.get("msg_id") or "").strip() for e in enriched if str(e.get("msg_id") or "").strip()]
-        record_span_events("pulled", args.lane, pulled_mids)
-
-    # Advance & tail-check enabled external ChannelAdapters targeting this lane
     explicit_channel_cursors: Dict[str, int] = {}
     for raw_pair in (getattr(args, "channel_cursor", None) or []):
-        s = str(raw_pair or "").strip()
-        if "=" in s:
-            cname, cval = s.split("=", 1)
-            cname = cname.strip()
-            cval = cval.strip()
-            if cname and cval.isdigit():
-                explicit_channel_cursors[cname] = int(cval)
+        name, _, value = str(raw_pair).partition("=")
+        if name.strip() and value.strip().isdigit():
+            explicit_channel_cursors[name.strip()] = int(value)
+    explicit_react = getattr(args, "last_reaction_id", None)
+    explicit_bp = getattr(args, "last_bot_p2p_id", None)
+    explicit_alert = getattr(args, "last_alert_ts", None)
+    alert_ts = explicit_alert.strip().replace(" ", "T") if isinstance(explicit_alert, str) else ""
+    if alert_ts:
+        datetime.fromisoformat(alert_ts)
+    react = int(explicit_react) if isinstance(explicit_react, (int, str)) else None
+    bp = int(explicit_bp) if isinstance(explicit_bp, (int, str)) else None
+    with platform_compat.path_lock(proc_path):
+        state = _lane_state(proc_path)
+        prev_id = int(state["last_processed_id"])
+        prev_react = int(state.get("last_processed_reaction_id") or 0)
+        prev_bp = int(state.get("last_processed_bot_p2p_id") or 0)
+        prev_alert = str(state.get("last_processed_alert_ts") or "").replace(" ", "T")
+        legacy = state.pop("legacy_batch", {})
+        if (legacy.get("last_id") != prev_id or int(args.last_id) != prev_id
+                or react is not None or bp is not None or alert_ts or explicit_channel_cursors):
+            legacy = {}
+        if legacy.get("channel"):
+            explicit_channel_cursors[legacy["channel"]] = legacy["channel_id"]
+        new_id = max(prev_id, int(args.last_id))
+        new_react = max(prev_react, react or 0, int(legacy.get("reaction_id") or 0))
+        new_bp = max(prev_bp, bp or 0)
+        new_alert_ts = max(prev_alert, alert_ts)
+        # Validate the queue before publishing a cursor across a damaged frame.
+        pending = _read_unprocessed_events(queue_path, prev_id, prev_react,
+                                           last_processed_alert_ts=prev_alert,
+                                           last_processed_bot_p2p_id=prev_bp)
+        remaining, delivered = [], []
+        for ev in pending:
+            if ev.get("event_kind") == "reaction":
+                done = int(ev["reaction_id"]) <= new_react
+            elif ev.get("event_kind") == "bot_p2p_message":
+                done = int(ev["bot_p2p_id"]) <= new_bp
+            elif ev.get("_alert_ts"):
+                done = ev["_alert_ts"] <= new_alert_ts
+            else:
+                done = int(ev.get("id") or 0) <= new_id
+            (delivered if done else remaining).append(ev)
+        _advance(state, {"id": new_id, "reaction_id": new_react, "bot_p2p_id": new_bp,
+                         "alert_ts": new_alert_ts}, processed=True)
+        _advance(state, _watermarks(remaining), processed=False)
+        # Continue only an already unambiguous legacy tail, never adopt a concurrent pull.
+        if remaining:
+            state["legacy_batch"] = _legacy_batch(remaining, new_id) if legacy.get("reaction_id") else {}
+        _save_lane(proc_path, state)
+
+    record_span_events("dispatched", args.lane, [e["msg_id"] for e in delivered if e.get("msg_id")])
+    enriched = _enrich_events(remaining, cfg) if remaining else []
+    if enriched:
+        record_span_events("pulled", args.lane, [e["msg_id"] for e in enriched if e.get("msg_id")])
 
     ext_adapters = channel_adapter.load_external_channel_adapters(cfg, lane=args.lane)
     ext_ack_meta: Dict[str, Dict[str, Any]] = {}
     for adapter in ext_adapters:
-        ext_prev_proc, ext_prev_pulled = adapter.read_cursors()
+        ext_prev_proc, _ = adapter.read_cursors()
         if adapter.channel_name in explicit_channel_cursors:
             target_ext_id = max(ext_prev_proc, explicit_channel_cursors[adapter.channel_name])
-        elif int(args.last_id) >= prev_id and ext_prev_pulled > ext_prev_proc:
-            target_ext_id = ext_prev_pulled
         else:
             target_ext_id = ext_prev_proc
         ack_res = adapter.ack(target_ext_id)
@@ -3538,6 +3554,8 @@ def cmd_ack(args: argparse.Namespace) -> int:
         "remaining_live_chat_guarded_count": guarded_count,
         "remaining_events": enriched,
     }
+    if new_alert_ts:
+        ack_out["last_processed_alert_ts"] = new_alert_ts
     if new_bp > 0:
         ack_out["last_processed_bot_p2p_id"] = new_bp
     if ext_ack_meta:
@@ -3606,6 +3624,7 @@ def main() -> int:
     p_ack.add_argument("--last-id", type=int, required=True)
     p_ack.add_argument("--last-reaction-id", type=int, default=None)
     p_ack.add_argument("--last-bot-p2p-id", type=int, default=None)
+    p_ack.add_argument("--last-alert-ts", help="ISO timestamp from this batch max_alert_ts")
     p_ack.add_argument(
         "--channel-cursor",
         action="append",

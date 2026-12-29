@@ -49,6 +49,7 @@ if str(SCRIPT_DIR) not in sys.path:
 import avatar_paths  # noqa: E402
 import decision_gate  # noqa: E402
 import identity_policy  # noqa: E402
+import inbox_queue  # noqa: E402
 import larkx_watch  # noqa: E402
 import platform_compat  # noqa: E402
 import review_workbench  # noqa: E402
@@ -164,7 +165,17 @@ def _save_cursor(path: Path, last_id: int, mirror_path: Optional[Path] = None) -
 
 
 def _init_cursor(cursor_path: Path, legacy_path: Path, db_path: Path) -> int:
-    cur = larkx_watch._load_state(cursor_path)
+    try:
+        cur = larkx_watch._load_state(cursor_path)
+    except ValueError:
+        legacy = larkx_watch._load_state(legacy_path)
+        if legacy is None:
+            raise
+        backup = cursor_path.with_name(f"{cursor_path.name}.{time.time_ns()}.corrupt")
+        backup.write_bytes(cursor_path.read_bytes())
+        _save_cursor(cursor_path, legacy)
+        _log(f"WARN restored cursor from mirror at {legacy}, saved corrupt original to {backup}")
+        return legacy
     if cur is not None:
         return cur
     legacy = larkx_watch._load_state(legacy_path)
@@ -245,13 +256,9 @@ def _save_reaction_cursor(path: Path, last_reaction_id: int) -> None:
 
 
 def _init_reaction_cursor(cursor_path: Path, db_path: Path) -> int:
-    data = _load_json(cursor_path)
-    if isinstance(data, dict):
-        val = data.get("last_reaction_id")
-        if isinstance(val, int):
-            return val
-        if isinstance(val, str) and val.isdigit():
-            return int(val)
+    checkpoint = larkx_watch._load_state(cursor_path, "last_reaction_id")
+    if checkpoint is not None:
+        return checkpoint
     last_id = 0
     if db_path.is_file():
         con = sqlite3.connect(platform_compat.sqlite_ro_uri(db_path), uri=True, timeout=5.0)
@@ -313,73 +320,13 @@ def _post_webhook(webhook_cfg: Dict[str, Any], payload: Dict[str, Any], timeout:
         return False, 0, str(e)
 
 
-def _line_has_unconsumed_events(
-    raw_line: str,
-    last_proc_id: int,
-    last_proc_react: int,
-    last_proc_bp: int,
-) -> bool:
-    try:
-        obj = json.loads(raw_line)
-    except Exception:
-        return False
-    for ev in (obj.get("events") or []):
-        if not isinstance(ev, dict):
-            continue
-        kind = str(ev.get("event_kind") or "message").strip().lower()
-        if kind == "reaction":
-            if int(ev.get("reaction_id") or 0) > last_proc_react:
-                return True
-        elif kind == "bot_p2p_message":
-            if int(ev.get("bot_p2p_id") or 0) > last_proc_bp:
-                return True
-        else:
-            if int(ev.get("id") or 0) > last_proc_id:
-                return True
-    return False
-
-
 def _append_queue(
     queue_path: Path,
     payload: Dict[str, Any],
     processed_cursor_file: Optional[Path] = None,
 ) -> bool:
-    lock_path = queue_path.with_suffix(f"{queue_path.suffix}.lock")
     try:
-        queue_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(lock_path, "a+", encoding="utf-8") as lf:
-            with platform_compat.file_lock(lf, exclusive=True):
-                with open(queue_path, "a", encoding="utf-8") as f:
-                    f.write(json.dumps(payload, ensure_ascii=False) + "\n")
-                    f.flush()
-                    try:
-                        os.fsync(f.fileno())
-                    except OSError:
-                        pass
-                # Keep queue bounded (trim to last 200 entries if > 500 lines),
-                # NEVER discarding any batch with unconsumed events.
-                lines = queue_path.read_text(encoding="utf-8", errors="replace").splitlines()
-                if len(lines) > 500:
-                    last_proc_id = 0
-                    last_proc_react = 0
-                    last_proc_bp = 0
-                    if processed_cursor_file is not None and Path(processed_cursor_file).is_file():
-                        try:
-                            pdata = json.loads(Path(processed_cursor_file).read_text(encoding="utf-8"))
-                            last_proc_id = int(pdata.get("last_processed_id") or 0)
-                            last_proc_react = int(pdata.get("last_processed_reaction_id") or 0)
-                            last_proc_bp = int(pdata.get("last_processed_bot_p2p_id") or 0)
-                        except Exception:
-                            pass
-                    head = lines[:-200]
-                    tail = lines[-200:]
-                    kept_unconsumed = [
-                        ln
-                        for ln in head
-                        if _line_has_unconsumed_events(ln, last_proc_id, last_proc_react, last_proc_bp)
-                    ]
-                    new_lines = kept_unconsumed + tail
-                    platform_compat.atomic_write_text(queue_path, "\n".join(new_lines) + "\n")
+        inbox_queue.append(queue_path, payload, processed_cursor_file, log=_log)
         return True
     except Exception as e:
         _log(f"ERROR failed appending queue {queue_path}: {e}")
@@ -1048,12 +995,28 @@ def _is_outgoing_ai_summon(row: Any, bot_mention_names: Optional[List[str]] = No
     return False
 
 
+def _scan_messages(
+    db_path: Path, after_id: int, gate_cfg: Dict[str, Any], ai_sent_ids: set, **inbound: Any
+) -> Tuple[List[sqlite3.Row], List[Tuple[sqlite3.Row, str, str]], int]:
+    """Both reads cover (after_id, high]. A failed read publishes no cursor."""
+    with contextlib.closing(larkx_watch.open_ro_db(db_path)) as con:
+        high = int(con.execute("SELECT COALESCE(MAX(id), 0) FROM messages").fetchone()[0])
+    rows, _ = larkx_watch._query_new_rows(
+        db_path, after_id, chat_ids=[], direction="in", inbox=True, through_id=high, **inbound
+    )
+    outgoing, _ = _query_outgoing_ai_summons(
+        db_path, after_id, gate_cfg=gate_cfg, ai_sent_ids=ai_sent_ids, through_id=high
+    )
+    return rows, outgoing, max(after_id, high)
+
+
 def _query_outgoing_ai_summons(
     db_path: Path,
     after_id: int,
     gate_cfg: Optional[Dict[str, Any]] = None,
     ai_sent_ids: Optional[set] = None,
     bindings_file: Optional[Path] = None,
+    through_id: Optional[int] = None,
 ) -> Tuple[List[Tuple[sqlite3.Row, str, str]], int]:
     """Scan new outgoing messages for owner bot/AI summons, bot DM commands, or follow-ups in AI/bot-active topics."""
     con = sqlite3.connect(platform_compat.sqlite_ro_uri(db_path), uri=True, timeout=5.0)
@@ -1066,10 +1029,10 @@ def _query_outgoing_ai_summons(
                    sender_id, sender_name, msg_type, msg_type_name, content,
                    create_time, direction
             FROM messages
-            WHERE id > ? AND direction = 'out'
+            WHERE id > ? AND id <= ? AND direction = 'out'
             ORDER BY id ASC
             """,
-            (after_id,),
+            (after_id, through_id if through_id is not None else 2**63 - 1),
         ).fetchall()
     finally:
         con.close()
@@ -1470,13 +1433,13 @@ def _evaluate_inbound_rows_batch(
                 larkx_cfg=cfg,
             )
         except Exception as e:
-            _log(f"WARN decision_gate error on id={r_eff['id']}: {e}; fail-open WAKE")
+            _log(f"WARN decision_gate error on id={r_eff['id']}: {type(e).__name__}; fail-open WAKE")
             dec = {
                 "action": "WAKE",
-                "layer": "daemon",
+                "layer": "fail_open",
                 "category": "error_fail_open",
                 "route_hint": "",
-                "reason": str(e),
+                "reason": "gate_evaluation_error",
             }
         return r_eff, refetch_meta, dec
 
@@ -1534,16 +1497,16 @@ def _evaluate_inbound_rows_batch(
                                 "reason": f"门控单条超时({per_item_timeout_secs}s)防阻塞放行",
                             },
                         )
-                    except Exception as exc:
+                    except Exception:
                         results_by_idx[idx] = (
                             r,
                             None,
                             {
                                 "action": "WAKE",
-                                "layer": "daemon",
+                                "layer": "fail_open",
                                 "category": "error_fail_open",
                                 "route_hint": "",
-                                "reason": str(exc),
+                                "reason": "gate_worker_error",
                             },
                         )
             finally:
@@ -1712,9 +1675,11 @@ def _maybe_dispatch_instant_ack(
     if str(ev.get("event_kind") or "message") == "reaction":
         return False
     ack_cfg = lane.get("instant_ack") or {}
-    if not ack_cfg.get("enabled"):
+    if ack_cfg.get("enabled") is not True:
         return False
     gate = ev.get("gate") or {}
+    if gate.get("layer") == "fail_open" or (ev.get("owner_live_chat") or {}).get("blocked"):
+        return False
     gate_cat = str(gate.get("category") or "")
     is_owner_summon = gate_cat == "owner_ai_summon"
     if gate_cat in (
@@ -2573,13 +2538,9 @@ def _run_daemon_loop(args: argparse.Namespace, paths: Optional[Dict[str, Path]] 
         bot_info = decision_gate.get_bot_identity(gate_cfg_live)
         ai_sent_ids_now = larkx_watch._load_ai_sent_ids()
         try:
-            rows, max_seen_id = larkx_watch._query_new_rows(
-                cfg.db_path,
-                scan_cursor,
-                chat_ids=[],
-                direction="in",
+            rows, out_summons, max_seen_id = _scan_messages(
+                cfg.db_path, scan_cursor, gate_cfg_live, ai_sent_ids_now,
                 my_uid=my_uid,
-                inbox=True,
                 mention_names=mention_names,
                 include_at_all=include_at_all_live,
                 ignore_chat_ids=list(owner_cmd_chats_live),
@@ -2596,14 +2557,6 @@ def _run_daemon_loop(args: argparse.Namespace, paths: Optional[Dict[str, Path]] 
                 ).get("active", False),
                 plain_name_mention_enabled=plain_name_mention_live,
             )
-            out_summons, out_max_id = _query_outgoing_ai_summons(
-                cfg.db_path,
-                scan_cursor,
-                gate_cfg=gate_cfg_live,
-                ai_sent_ids=ai_sent_ids_now,
-            )
-            if out_max_id > max_seen_id:
-                max_seen_id = out_max_id
             new_reactions, max_seen_reaction_id = _query_new_reactions(cfg.db_path, reaction_scan_cursor)
         except sqlite3.OperationalError as e:
             if "locked" in str(e).lower() or "busy" in str(e).lower():
@@ -2788,8 +2741,10 @@ def _run_daemon_loop(args: argparse.Namespace, paths: Optional[Dict[str, Path]] 
                         ai_sent_ids=ai_sent_ids_now,
                     )
                 except Exception as e:
-                    _log(f"WARN reaction_gate error on react_id={r_react.get('id')}: {e}")
-                    continue
+                    # Rows are ordered by ID. Retry the failed event before any later one.
+                    reaction_scan_cursor = int(r_react["id"]) - 1
+                    _log(f"WARN reaction_gate retry react_id={r_react['id']} error={type(e).__name__}")
+                    break
                 if rdec.get("action") == "IGNORE":
                     _log(
                         f"REACTION_IGNORED react_id={r_react['id']} chat={r_react['chat_id']}({r_react['chat_name']}) "
@@ -2913,6 +2868,11 @@ def _run_daemon_loop(args: argparse.Namespace, paths: Optional[Dict[str, Path]] 
                 }
                 _log(f"ERROR QUEUE_WRITE_FAILED lane={lane['name']} count={len(evs)}; cursor held back for retry")
                 continue
+            if bot_p2p is not None and bp_ids:
+                try:
+                    bot_p2p.ack_replay_events(evs)
+                except (OSError, ValueError) as exc:
+                    _log(f"WARN replay ack deferred: {type(exc).__name__}")
             if state_ledger is not None:
                 try:
                     state_ledger.record_queued_events(lane["name"], evs)

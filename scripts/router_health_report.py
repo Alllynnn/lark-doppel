@@ -93,7 +93,7 @@ def _load_queue_events(
         if not path.is_file():
             continue
         try:
-            lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()
+            lines = path.read_text(encoding="utf-8", errors="ignore").split("\n")
         except Exception:
             continue
         scan_lines = lines if full_scan else lines[-1000:]
@@ -228,7 +228,7 @@ def _load_span_traces(
         return out
     since_epoch = (since - timedelta(hours=2)).timestamp()
     try:
-        all_lines = span_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+        all_lines = span_path.read_text(encoding="utf-8", errors="ignore").split("\n")
         lines = all_lines if full_scan else all_lines[-5000:]
     except Exception:
         return out
@@ -310,7 +310,7 @@ def _audit_decision_gate(since: datetime, log_path: Optional[Path] = None) -> Di
         layers[layer] += 1
         cats[cat] += 1
         reason = str(obj.get("reason") or "").lower()
-        if "fail_open" in reason or "error" in reason or "timeout" in reason or "fail_open" in cat.lower():
+        if layer == "fail_open" or "fail_open" in reason or "error" in reason or "timeout" in reason or "fail_open" in cat.lower():
             fail_open += 1
         em = obj.get("elapsed_ms")
         if isinstance(em, (int, float)) and em >= 0:
@@ -361,7 +361,7 @@ def _audit_decision_cards(
     since_epoch = since.timestamp()
     if span_path.is_file():
         try:
-            for raw in span_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            for raw in span_path.read_text(encoding="utf-8", errors="ignore").split("\n"):
                 raw = raw.strip()
                 if not raw:
                     continue

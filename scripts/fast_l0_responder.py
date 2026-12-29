@@ -124,7 +124,7 @@ def is_l0_candidate(ev: Dict[str, Any], cfg: Dict[str, Any], db_path: Optional[P
     l0 = _get_fast_l0_cfg(cfg)
     if not bool(l0.get("enabled", False)):
         return False
-    if ev.get("_skip_l0"):
+    if ev.get("_skip_l0") or (ev.get("gate") or {}).get("layer") == "fail_open":
         return False
     if str(ev.get("event_kind") or "message") == "reaction":
         return False

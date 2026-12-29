@@ -18,6 +18,7 @@ All defaults are strictly fail-closed and 100% backward-compatible with legacy
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import secrets
@@ -75,6 +76,8 @@ def _clean_str_list(values: Any) -> List[str]:
     out: List[str] = []
     seen: Set[str] = set()
     for v in values:
+        if type(v) not in (str, int):
+            continue
         s = str(v or "").strip()
         if s and s not in seen:
             seen.add(s)
@@ -272,12 +275,12 @@ def get_identity_routing_config(cfg: Optional[Dict[str, Any]]) -> Dict[str, Any]
     """Return normalized `permissions.identity_routing` configuration with safe defaults."""
     perms = _perms_dict(cfg)
     raw = perms.get("identity_routing") if isinstance(perms.get("identity_routing"), dict) else {}
-    enabled = bool(raw.get("enabled", False))
+    enabled = raw.get("enabled") is True
 
     raw_prec = str(raw.get("both_mentions_precedence") or "user").strip().lower()
     both_prec = "bot" if raw_prec == "bot" else "user"
 
-    allow_bot_fallback = bool(raw.get("allow_bot_fallback_to_user", False))
+    allow_bot_fallback = raw.get("allow_bot_fallback_to_user") is True
     isolate_bot_topics = bool(raw.get("isolate_bot_topic_bindings", True))
 
     raw_identities = raw.get("identities") if isinstance(raw.get("identities"), dict) else {}
@@ -560,6 +563,11 @@ def is_auto_reply_allowed(
     if is_owner_dm or (owner_dm_chat_ids and any(a in owner_dm_chat_ids for a in aliases)):
         return True, "owner_bot_dm"
 
+    if not cid or not _normalize_identity(identity, default=""):
+        return False, "invalid_reply_scope"
+    routing = _perms_dict(cfg).get("identity_routing", {})
+    if not isinstance(routing, dict) or not isinstance(routing.get("enabled", False), bool):
+        return False, "invalid_identity_routing"
     ir = get_identity_routing_config(cfg)
     if ir["enabled"]:
         ident = _normalize_identity(identity, default="user")
@@ -804,8 +812,8 @@ def verify_approval_token(
             if bool(rec.get("used")):
                 return False, "approval_token_already_used", dict(rec)
 
-            exp = float(rec.get("expires_at") or 0.0)
-            if exp > 0 and now_ts > exp:
+            exp = rec.get("expires_at")
+            if type(exp) not in (float, int) or not math.isfinite(exp) or now_ts >= exp:
                 return False, "expired_approval_token", dict(rec)
 
             # Check in-flight claim (stale claims > 120s auto-expire)
@@ -815,7 +823,11 @@ def verify_approval_token(
                 if not eff_claim_id or existing_claim != eff_claim_id:
                     return False, "approval_token_in_flight", dict(rec)
 
-            # Scope bindings: fail-closed whenever a bound field is non-empty (omitting CLI flag cannot bypass)
+            # Older unscoped cards may record a click but cannot authorize arbitrary sends.
+            if not all(isinstance(rec.get(k), str) and rec[k].strip() for k in (
+                "target_chat_id", "target_identity", "operator_open_id", "source_thread"
+            )):
+                return False, "approval_token_missing_scope", dict(rec)
             bound_chat = str(rec.get("target_chat_id") or "").strip()
             req_chat = str(chat_id or "").strip()
             if bound_chat and bound_chat != req_chat:
@@ -833,7 +845,7 @@ def verify_approval_token(
 
             bound_reply = str(rec.get("target_reply_to") or "").strip()
             req_reply = str(reply_to or "").strip()
-            if bound_reply and bound_reply != req_reply:
+            if bound_reply != req_reply:
                 return False, "approval_token_reply_to_mismatch", dict(rec)
 
             if consume:
