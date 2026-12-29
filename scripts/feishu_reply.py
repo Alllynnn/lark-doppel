@@ -424,12 +424,9 @@ def _append_dispatch_log(log_path: Path, record: Dict[str, Any]) -> None:
     except Exception as e:
         print(f"WARN failed writing dispatch log {log_path}: {e}", file=sys.stderr)
     try:
-        resolved_log = Path(log_path).expanduser().resolve()
-        default_dir = avatar_paths.get_state_dir().resolve()
-        if resolved_log == DEFAULT_DISPATCH_LOG.expanduser().resolve() or resolved_log.parent == default_dir:
-            import state_ledger  # noqa: WPS433
+        import state_ledger
 
-            state_ledger.record_receipt(record)
+        state_ledger.record_receipt(record)
     except Exception:
         pass
 
@@ -1767,7 +1764,7 @@ def _build_bot_card_json(
             elements.append(
                 {
                     "tag": "form",
-                    "name": f"decision_form_{eff_dec_id}",
+                    "name": "decision_opinion_form" if direct_digest else f"decision_form_{eff_dec_id}",
                     "elements": [
                         {
                             "tag": "column_set",
@@ -4285,7 +4282,8 @@ def main() -> int:
     if (
         args.execute
         and proc.returncode != 0
-        and proc.returncode != 2
+        and proc.returncode not in (2, 3)
+        and not (args.confirmed and (args.reply_to or resolved["quote"]))
         and resolved["root"]
         and "502" in combined_err
     ):

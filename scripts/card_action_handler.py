@@ -21,6 +21,7 @@ import sys
 import threading
 import time
 import traceback
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, Optional, Set, Tuple
@@ -1065,6 +1066,7 @@ def handle_card_action_event(
     send_fn: Optional[Callable[[str, str], Tuple[bool, Dict[str, Any], str]]] = None,
     update_card_fn: Optional[Callable[[str, str, str, str], Tuple[bool, str]]] = None,
     send_topic_receipt_fn: Optional[Callable[[str, str, str], Tuple[bool, str]]] = None,
+    submit_direct: Optional[Callable] = None,
     seen_event_ids: Optional[Set[str]] = None,
     state_file: Any = _STATE_FILE_UNSET,
     event_topics_path: Optional[Path] = None,
@@ -1103,8 +1105,18 @@ def handle_card_action_event(
         return direct_review.handle(
             event, val, cfg, config_path or DEFAULT_CONFIG_PATH, op_oid,
             opinion=_extract_form_opinion(event), send_fn=send_fn,
-            update_fn=update_card_fn or _default_update_card,
+            update_fn=update_card_fn or _default_update_card, submit=submit_direct,
         )
+    # A malformed direct callback must never mint a legacy approval token.
+    card_ids = [str(x) for x in (ctx.get("open_message_id"), event.get("message_id"),
+                                event.get("open_message_id")) if x]
+    if card_ids:
+        import state_ledger
+
+        with contextlib.closing(state_ledger._connect()) as db:
+            if any(db.execute("SELECT 1 FROM direct_reviews WHERE card_id=?", (mid,)).fetchone()
+                   for mid in card_ids):
+                return {"ok": False, "action": "rejected", "reason": "invalid_direct_review"}
     wb_action = str(val.get("wb_action") or "").strip().lower()
     wb_item_id = str(val.get("wb_item_id") or "").strip()
     wb_tab = str(val.get("wb_tab") or "").strip().lower()
@@ -1770,6 +1782,19 @@ def consume_loop(
     logger = log_fn or _log
     spawn = popen_fn or subprocess.Popen
     sleeper = sleep_fn or time.sleep
+    pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="direct-review")
+
+    def complete_direct(job):
+        try:
+            result = job()
+            logger("event_result=" + json.dumps(result, ensure_ascii=False))
+        except Exception as exc:
+            # Exception details may contain approval credentials.
+            logger(f"direct review completion failed: {type(exc).__name__}")
+
+    def enqueue(job):
+        pool.submit(complete_direct, job)
+
     seen: Set[str] = set()
     stop_requested = False
     processing_event = False
@@ -1852,7 +1877,8 @@ def consume_loop(
                     processing_event = True
                     try:
                         cfg = router_state._load_json(cfg_path, {})
-                        res = handle_card_action_event(ev, cfg, seen_event_ids=seen, config_path=cfg_path)
+                        res = handle_card_action_event(ev, cfg, seen_event_ids=seen,
+                                                       config_path=cfg_path, submit_direct=enqueue)
                         res_json = json.dumps(res, ensure_ascii=False)
                         if sys.stdout is not None:
                             try:
@@ -1905,6 +1931,7 @@ def consume_loop(
                 break
             backoff = min(max_backoff, backoff * 2.0)
     finally:
+        pool.shutdown(wait=True)
         if is_main_thread:
             for sig, prev in prev_handlers.items():
                 try:

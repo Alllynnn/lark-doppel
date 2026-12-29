@@ -113,6 +113,17 @@ CREATE TABLE IF NOT EXISTS direct_reviews (
 );
 CREATE INDEX IF NOT EXISTS idx_direct_reviews_target ON direct_reviews(chat_id, reply_to, status);
 
+CREATE TABLE IF NOT EXISTS personal_delivery_events (
+    id INTEGER PRIMARY KEY,
+    decision_id TEXT NOT NULL,
+    ts REAL NOT NULL,
+    status TEXT NOT NULL,
+    operator TEXT NOT NULL DEFAULT '',
+    reason TEXT NOT NULL DEFAULT '',
+    msg_id TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_delivery_decision ON personal_delivery_events(decision_id, ts);
+
 CREATE TABLE IF NOT EXISTS receipts (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     ts TEXT NOT NULL,

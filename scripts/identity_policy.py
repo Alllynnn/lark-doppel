@@ -708,6 +708,7 @@ def issue_approval_token(
     target_chat_id: str = "",
     target_reply_to: str = "",
     target_identity: str = "",
+    direct_review: bool = False,
     ttl_secs: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Mint and persist a single-use approval receipt token after verified card-button click."""
@@ -722,6 +723,7 @@ def issue_approval_token(
     token = f"apr_{secrets.token_urlsafe(24)}"
     rec: Dict[str, Any] = {
         "token": token,
+        "direct_review": direct_review,
         "issued_at": now_ts,
         "issued_at_iso": datetime.now().isoformat(timespec="seconds"),
         "expires_at": now_ts + eff_ttl,
@@ -770,6 +772,7 @@ def verify_approval_token(
     identity: str = "",
     source_thread: str = "",
     reply_to: str = "",
+    direct_review_id: str = "",
     claim: bool = False,
     consume: bool = False,
     claim_id: str = "",
@@ -836,7 +839,12 @@ def verify_approval_token(
             if bound_reply and bound_reply != req_reply:
                 return False, "approval_token_reply_to_mismatch", dict(rec)
 
-            if consume:
+            if (bool(rec.get("direct_review")) != bool(direct_review_id)
+                    or (direct_review_id and rec.get("decision_id") != direct_review_id)):
+                return False, "approval_token_decision_mismatch", dict(rec)
+
+            # A direct claim is terminal even if the transport is killed before it returns.
+            if consume or (claim and direct_review_id):
                 rec["used"] = True
                 rec["used_at"] = now_ts
                 rec["used_at_iso"] = datetime.now().isoformat(timespec="seconds")

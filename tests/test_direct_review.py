@@ -1,5 +1,7 @@
 """Standalone direct reviews: exercise real card payloads and token policy, no live I/O."""
 import io
+import os
+import threading
 import json
 import sqlite3
 import subprocess
@@ -18,6 +20,8 @@ import direct_review
 import feishu_reply
 import identity_policy
 import larkx_watch
+import personal_delivery
+import state_ledger
 import review_workbench
 import router_state
 
@@ -94,11 +98,12 @@ class DirectReviewTests(unittest.TestCase):
         self.card = self.publish_card.call_args.args[2]
         self.buttons = {v.get("choice", "edit"): v for v in callbacks(self.card)}
 
-    def click(self, label="确认发送", card="om_1", **overrides):
+    def click(self, label="确认发送", card="om_1", submit=None, **overrides):
         event = {"event_id": "evt1", "operator_open_id": "ou_owner", "message_id": card,
                  "chat_id": "oc_private", "action_value": self.buttons[label], **overrides}
         return handler.handle_card_action_event(event, self.cfg, config_path=self.path,
-                                                send_fn=self.worker, update_card_fn=self.update)
+                                                send_fn=self.worker, update_card_fn=self.update,
+                                                submit_direct=submit)
 
     def test_direct_group_send_exact_text_and_token(self):
         self.publish()
@@ -119,7 +124,6 @@ class DirectReviewTests(unittest.TestCase):
                 cid, config_path=str(self.path), confirmed=True, approval_token=token,
                 source_thread="worker-1", reply_to="21", claim_token=True)
         self.assertIsNotNone(check("30"))
-        self.assertIsNone(check("20"))
         self.assertIsNotNone(check("20"))
         self.assertFalse(self.click(event_id="another")["ok"])
         self.transport.assert_called_once()
@@ -170,9 +174,11 @@ class DirectReviewTests(unittest.TestCase):
 
     def test_superseded_or_expired(self):
         self.publish()
+        update = self.replace(handler, "_default_update_card")
         old = self.buttons["确认发送"]
         self.publish_card.return_value = (True, "om_2", "ok")
         self.publish(2)
+        update.assert_called_once()
         self.assertFalse(self.click(action_value=old)["ok"])
         with patch.object(direct_review, "TTL", -1):
             self.assertFalse(self.click(card="om_2")["ok"])
@@ -191,6 +197,7 @@ class DirectReviewTests(unittest.TestCase):
         self.publish()
         self.transport.side_effect = subprocess.TimeoutExpired(["secret-placeholder"], 10)
         self.assertEqual(self.click()["status"], "unknown")
+        self.assert_spent()
         self.assertFalse(self.click()["ok"])
         self.publish(2, rc=1)
         self.transport.assert_called_once()
@@ -207,7 +214,9 @@ class DirectReviewTests(unittest.TestCase):
     def test_guard_and_missing_token(self):
         self.publish()
         self.transport.return_value.returncode = 2
+        self.transport.return_value.stdout = '{"ok":false,"aborted":"live_chat_guard","chat_id":"20"}'
         self.assertEqual(self.click()["status"], "takeover")
+        self.assert_spent()
         self.publish_card.return_value = (True, "om_2", "ok")
         self.publish(2)
         with patch.object(identity_policy, "issue_approval_token", return_value={"token": ""}):
@@ -271,8 +280,7 @@ class DirectReviewTests(unittest.TestCase):
         self.assertFalse(self.click()["ok"])
         self.transport.assert_not_called()
 
-    def test_guarded_cli_integration_without_live_feishu(self):
-        self.publish()
+    def mock_cli(self):
         def run_cli(cmd, **kwargs):
             args = larkx_watch.build_parser().parse_args(cmd[2:])
             output = io.StringIO()
@@ -285,6 +293,11 @@ class DirectReviewTests(unittest.TestCase):
             0, '{"ok":true,"chat_id":"20","msg_id":"99"}', ""))
         self.replace(larkx_watch, "_record_ai_sent_id")
         guard = self.replace(larkx_watch, "_check_owner_live_chat_guard", return_value=None)
+        return sender, guard
+
+    def test_guarded_cli_integration_without_live_feishu(self):
+        self.publish()
+        sender, guard = self.mock_cli()
         result = self.click()
         self.assertEqual(result["status"], "sent")
         self.assertEqual(guard.call_args.kwargs["reply_to_msg_id"], "21")
@@ -294,3 +307,220 @@ class DirectReviewTests(unittest.TestCase):
         self.assertEqual(payload["chat_id"], "20")
         self.assertEqual(payload["mentions"][0]["user_id"], "7")
         self.worker.assert_not_called()
+
+    def legacy(self):
+        token = identity_policy.issue_approval_token(
+            self.cfg, source_thread="worker-2", operator_open_id="ou_owner", action_code="confirm_send",
+            target_chat_id="20", target_reply_to="21", target_identity="user",
+        )["token"]
+        args = larkx_watch.build_parser().parse_args([
+            "send", "--chat-id", "20", "--guard-reply-to", "21", "--root", "19", "--text", "old",
+            "--config", str(self.path), "--confirmed", "--source-thread", "worker-2",
+            "--approval-token", token, "--execute",
+        ])
+        return larkx_watch.cmd_send(larkx_watch.EnvConfig(), args)
+
+    def assert_spent(self):
+        cmd = self.transport.call_args.args[0]
+        token = cmd[cmd.index("--approval-token") + 1]
+        ok, reason, _ = identity_policy.verify_approval_token(
+            self.cfg, token, source_thread="worker-1", chat_id="20", reply_to="21",
+            identity="user", claim=True, direct_review_id="send-1")
+        self.assertFalse(ok)
+        self.assertEqual(reason, "approval_token_already_used")
+
+    def test_direct_in_progress_and_unknown_block_legacy(self):
+        self.publish()
+        sender, _ = self.mock_cli()
+        entered, release = threading.Event(), threading.Event()
+
+        def delayed(*args, **kwargs):
+            entered.set()
+            release.wait(5)
+            return 2, '{"ok":false,"aborted":"live_chat_guard","chat_id":"20"}', ""
+
+        sender.side_effect = delayed
+        with ThreadPoolExecutor(1) as pool:
+            future = pool.submit(self.click)
+            try:
+                self.assertTrue(entered.wait(5))
+                self.assertEqual(self.legacy(), 3)
+            finally:
+                release.set()
+            self.assertEqual(future.result()["status"], "unknown")
+        self.assertEqual(self.legacy(), 3)
+        sender.assert_called_once()
+        self.assert_spent()
+
+    def test_legacy_in_progress_blocks_direct(self):
+        self.publish()
+        sender, _ = self.mock_cli()
+        entered, release = threading.Event(), threading.Event()
+
+        def delayed(*args, **kwargs):
+            entered.set()
+            release.wait(5)
+            return 0, '{"ok":true,"chat_id":"20","msg_id":"88"}', ""
+
+        sender.side_effect = delayed
+        with ThreadPoolExecutor(1) as pool:
+            future = pool.submit(self.legacy)
+            try:
+                self.assertTrue(entered.wait(5))
+                self.assertEqual(self.click()["status"], "blocked")
+            finally:
+                release.set()
+            self.assertEqual(future.result(), 0)
+        sender.assert_called_once()
+        self.publish(2, rc=1)
+
+    def test_custom_log_still_blocks_original_message(self):
+        self.publish()
+        with patch.dict(os.environ, FEISHU_TEST_MODE="0"):
+            feishu_reply._append_dispatch_log(self.root / "elsewhere" / "custom.jsonl", {
+                "chat_id": "20", "reply_to": "21", "sent_msg_id": "89", "source_thread": "worker-2",
+            })
+        self.assertEqual(self.click()["status"], "blocked")
+        self.transport.assert_not_called()
+
+    def test_config_unreadable_in_child(self):
+        self.publish()
+        sender, _ = self.mock_cli()
+        self.path.write_text("{", encoding="utf8")
+        self.assertEqual(self.click()["status"], "blocked")
+        sender.assert_not_called()
+        self.assert_spent()
+
+    def test_db_disappears_after_callback_preflight(self):
+        self.publish()
+        sender, _ = self.mock_cli()
+        run = self.transport.side_effect
+
+        def remove_db(*args, **kwargs):
+            self.db.rename(self.root / "unavailable.db")
+            return run(*args, **kwargs)
+
+        self.transport.side_effect = remove_db
+        self.assertEqual(self.click()["status"], "blocked")
+        sender.assert_not_called()
+        self.assert_spent()
+
+    def test_malformed_receipts_stay_unknown(self):
+        for code, data in [(0, {"ok": 1, "msg_id": "34"}), (0, {"ok": True, "msg_id": " "}),
+                           (0, {"ok": True, "msg_id": "om_bad"}), (2, {"ok": False}),
+                           (3, {"ok": False, "aborted": "live_chat_guard"}),
+                           (2, {"ok": False, "aborted": "live_chat_guard", "chat_id": "77"})]:
+            self.assertEqual(personal_delivery.outcome(
+                code, json.dumps({"chat_id": "20", **data}), "20", allow_abort=True), ("unknown", ""))
+
+    def test_failed_replacement_leaves_original_usable(self):
+        self.publish()
+        self.publish_card.return_value = (False, "", "offline")
+        self.publish(2, rc=1)
+        self.assertEqual(self.click()["status"], "sent")
+        with closing(state_ledger._connect()) as db:
+            self.assertEqual(db.execute("SELECT snapshot FROM direct_reviews WHERE decision_id='send-2'").fetchone()[0], "")
+
+    def test_retry_opinion_only(self):
+        self.publish()
+        self.worker.return_value = (False, {}, "offline")
+        self.assertEqual(self.click("edit", form_value={"custom_reply": "fix"})["status"], "edit_failed")
+        self.assertFalse(self.click()["ok"])
+        self.worker.return_value = (True, {}, "")
+        self.assertTrue(self.click("edit", event_id="next", form_value={"custom_reply": "fix"})["ok"])
+        self.assertIn(self.body, self.worker.call_args.args[1])
+        self.transport.assert_not_called()
+
+    def test_direct_card_cannot_degrade_to_legacy(self):
+        self.publish()
+        bad = dict(self.buttons["确认发送"], kind="avatar_decision")
+        self.assertFalse(self.click(action_value=bad)["ok"])
+        self.worker.assert_not_called()
+        self.assertIn("decision_opinion_form", json.dumps(self.card))
+
+    def test_resolution_never_redelivers_or_reopens_card(self):
+        self.publish()
+        self.transport.return_value.stdout = "{}"
+        self.assertEqual(self.click()["status"], "unknown")
+        check = personal_delivery.resolve
+        args = ("send-1", "not_sent", "", "checked original chat")
+        self.assertTrue(check(*args)["dry_run"])
+        self.publish(2, rc=1)
+        with self.assertRaises(ValueError):
+            check("send-1", "sent", "", "no evidence", True)
+        self.assertFalse(check(*args, execute=True)["dry_run"])
+        self.assertFalse(self.click()["ok"])
+        with closing(state_ledger._connect()) as db:
+            self.assertEqual(db.execute("SELECT reason FROM personal_delivery_events WHERE status='not_sent'").fetchone()[0], args[-1])
+        self.publish_card.return_value = (True, "om_3", "ok")
+        self.publish(3)
+        self.transport.assert_called_once()
+
+    def test_stale_claim_requires_manual_check(self):
+        decision = personal_delivery.claim("20", "21", "worker-2")
+        with self.assertRaises(ValueError):
+            personal_delivery.resolve(decision, "not_sent", "", "too soon", True)
+        with closing(state_ledger._connect()) as db:
+            db.execute("UPDATE personal_delivery_events SET ts=ts-300")
+        personal_delivery.resolve(decision, "sent", "99", "verified", True)
+        self.assertFalse(personal_delivery.finish(decision, "unknown"))
+        self.publish(rc=1)
+
+    def test_retry_sql_only(self):
+        self.publish()
+        connect = state_ledger._connect
+        attempts = []
+
+        def flaky():
+            if self.transport.called and not attempts:
+                attempts.append(1)
+                raise sqlite3.OperationalError("database is locked")
+            return connect()
+
+        self.replace(state_ledger, "_connect", side_effect=flaky)
+        self.assertEqual(self.click()["status"], "sent")
+        self.assertTrue(attempts)
+        self.transport.assert_called_once()
+
+    def test_reserve_before_queue_and_handle_other_clicks(self):
+        self.publish()
+        queue = []
+        self.assertEqual(self.click(submit=queue.append)["status"], "sending")
+        self.assertFalse(self.click(submit=queue.append)["ok"])
+        self.publish_card.return_value = (True, "om_2", "ok")
+        self.publish(2, cid="30", mid="31")
+        self.assertEqual(self.click("取消发送", "om_2")["status"], "cancelled")
+        self.transport.assert_not_called()
+        self.assertEqual(queue.pop()()["status"], "sent")
+        self.transport.assert_called_once()
+
+    def test_topic_takeover_precedes_context_change(self):
+        self.publish()
+        with closing(sqlite3.connect(self.db)) as db:
+            db.execute("INSERT INTO messages VALUES (3,'32','20',2,'群聊','topic',-4,'19','21','',"
+                       "'100','owner','out',102,'manual')")
+            db.commit()
+        self.assertEqual(self.click()["status"], "takeover")
+        self.transport.assert_not_called()
+
+    def test_unrelated_private_topic_does_not_invalidate(self):
+        with closing(sqlite3.connect(self.db)) as db:
+            db.execute("UPDATE messages SET scope='topic',position=-3,root_id='29' WHERE msg_id='31'")
+            db.commit()
+        self.publish(cid="30", mid="31")
+        with closing(sqlite3.connect(self.db)) as db:
+            db.execute("INSERT INTO messages VALUES (3,'32','30',1,'Casey','topic',-4,'28','','',"
+                       "'8','Casey','in',102,'other')")
+            db.commit()
+        self.transport.return_value.stdout = '{"ok":true,"chat_id":"30","msg_id":"33"}'
+        self.assertEqual(self.click()["status"], "sent")
+
+    def test_owner_activity_retires_only_same_topic(self):
+        self.publish()
+        update = self.replace(handler, "_default_update_card")
+        direct_review.retire_for_owner("20", ["22"])
+        update.assert_not_called()
+        direct_review.retire_for_owner("20", ["19"])
+        update.assert_called_once()
+        self.assertFalse(self.click()["ok"])
+        self.transport.assert_not_called()

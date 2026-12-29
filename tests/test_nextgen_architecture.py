@@ -846,7 +846,7 @@ class TestNextGenArchitecture(unittest.TestCase):
             popen_kwargs_seen["cmd"] = cmd
             return fake_proc
 
-        def _fake_handle(ev, cfg, seen_event_ids=None, config_path=None):
+        def _fake_handle(ev, cfg, seen_event_ids=None, config_path=None, submit_direct=None):
             stdin_open_during_event.append(not fake_proc.stdin.closed)
             return {"ok": True, "action": "dispatched", "event_id": ev.get("event_id")}
 
@@ -929,7 +929,7 @@ class TestNextGenArchitecture(unittest.TestCase):
             real_logs: list = []
             handled_real: list = []
 
-            def _handle_and_sigterm(ev, cfg, seen_event_ids=None, config_path=None):
+            def _handle_and_sigterm(ev, cfg, seen_event_ids=None, config_path=None, submit_direct=None):
                 handled_real.append(str(ev.get("event_id") or ""))
                 threading.Timer(0.05, lambda: os.kill(os.getpid(), signal.SIGTERM)).start()
                 return {"ok": True, "action": "dispatched", "event_id": ev.get("event_id")}

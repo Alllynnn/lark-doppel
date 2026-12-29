@@ -3115,6 +3115,7 @@ def _check_owner_live_chat_guard(
     after_ts: Optional[float] = None,
     after_msg_id: Optional[str] = None,
     after_db_id: Optional[int] = None,
+    strict: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """Pre-send hard guard against interrupting the owner's live manual chat.
 
@@ -3148,6 +3149,8 @@ def _check_owner_live_chat_guard(
       colleague follow-up in that topic.
     """
     if not chat_id or not cfg.db_path.is_file() or live_guard_secs <= 0:
+        if strict:
+            return {"ok": False, "aborted": "strict_review", "chat_id": chat_id}
         return None
     ai_sent_ids = _load_ai_sent_ids()
     b_sids: Set[str] = set(bot_sender_ids) if bot_sender_ids is not None else set(DEFAULT_BOT_SENDER_IDS)
@@ -3186,6 +3189,8 @@ def _check_owner_live_chat_guard(
                 "SELECT id, chat_type, direction, sender_id, sender_name, create_time FROM messages WHERE msg_id = ? LIMIT 1",
                 (target_mid,),
             ).fetchone()
+            if strict and qrow is None:
+                return {"ok": False, "aborted": "strict_review", "chat_id": chat_id}
             if qrow is not None:
                 db_q_id = int(qrow["id"])
                 chat_type = int(qrow["chat_type"] or 0)
@@ -3464,6 +3469,7 @@ def _check_send_confirmation_policy(
     approval_token: str = "",
     source_thread: str = "",
     reply_to: str = "",
+    direct_review_id: str = "",
     claim_token: bool = False,
     _claim_out: Optional[Dict[str, Any]] = None,
 ) -> Optional[Dict[str, Any]]:
@@ -3486,6 +3492,9 @@ def _check_send_confirmation_policy(
             cfg_data = {}
 
     allowed, reason = identity_policy.is_auto_reply_allowed(cfg_data, cid, identity="user")
+    if direct_review_id and (allowed or not confirmed or not identity_policy.is_card_button_only_mode(
+            cfg_data, identity="user", chat_id=cid)):
+        return {"ok": False, "aborted": "strict_review", "chat_id": cid}
     if allowed:
         return None
 
@@ -3519,6 +3528,7 @@ def _check_send_confirmation_policy(
             source_thread=source_thread,
             reply_to=reply_to,
             claim=claim_token,
+            direct_review_id=direct_review_id,
         )
         if not tok_ok:
             return {
@@ -3561,6 +3571,19 @@ def cmd_send(cfg: EnvConfig, args: argparse.Namespace) -> int:
         return 1
 
     target = args.chat_id if backend == "larkx" else args.oc_chat_id
+    direct_id = getattr(args, "direct_review_id", "")
+    if direct_id:
+        import direct_review
+
+        try:
+            config = json.loads(Path(args.config).expanduser().read_text(encoding="utf-8"))
+            verified = (backend == "larkx" and cfg.db_path.is_file()
+                        and direct_review.check_transport(args, config, text))
+        except (ValueError, TypeError, KeyError, AttributeError, OSError, sqlite3.Error):
+            verified = False
+        if not verified:
+            print(json.dumps({"ok": False, "aborted": "strict_review", "chat_id": target}))
+            return 3
     sha8 = hashlib.sha256(text.encode("utf-8")).hexdigest()[:8]
 
     scripts_dir = str(Path(__file__).resolve().parent)
@@ -3603,6 +3626,7 @@ def cmd_send(cfg: EnvConfig, args: argparse.Namespace) -> int:
             reply_to_msg_id=getattr(args, "guard_reply_to", None) or args.quote,
             only_block_after_message=not bool(getattr(args, "guard_any_recent", False)),
             after_ts=getattr(args, "guard_after_ts", None),
+            **({"strict": True, "gate_cfg": config} if direct_id else {}),
         )
 
     if not args.execute:
@@ -3628,7 +3652,7 @@ def cmd_send(cfg: EnvConfig, args: argparse.Namespace) -> int:
     if backend == "larkx":
         if guard_block is not None:
             print(json.dumps(guard_block, ensure_ascii=False, indent=2))
-            return 2
+            return 3 if guard_block.get("aborted") == "strict_review" else 2
         token_claim: Dict[str, Any] = {}
         confirm_block = _check_send_confirmation_policy(
             str(target or ""),
@@ -3638,6 +3662,7 @@ def cmd_send(cfg: EnvConfig, args: argparse.Namespace) -> int:
             source_thread=str(getattr(args, "source_thread", "") or ""),
             reply_to=str(getattr(args, "guard_reply_to", None) or getattr(args, "quote", None) or ""),
             claim_token=True,
+            direct_review_id=direct_id,
             _claim_out=token_claim,
         )
         if confirm_block is not None:
@@ -3648,8 +3673,18 @@ def cmd_send(cfg: EnvConfig, args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
             return 3
-        rc = 1
+        import personal_delivery
+
+        original = str(getattr(args, "guard_reply_to", None) or args.quote or "")
+        worker = str(getattr(args, "source_thread", "") or "")
+        reserved = ""
+        rc, out = 1, ""
         try:
+            if direct_id or (original and getattr(args, "confirmed", False)):
+                reserved = personal_delivery.claim(str(target), original, worker, direct_id)
+                if not reserved:
+                    print(json.dumps({"ok": False, "aborted": "duplicate_delivery", "chat_id": target}))
+                    return 3
             rc, out, err = run_larkx_py(
                 cfg,
                 SEND_LARKX_PY,
@@ -3670,7 +3705,10 @@ def cmd_send(cfg: EnvConfig, args: argparse.Namespace) -> int:
                 timeout=30,
             )
         finally:
-            if token_claim.get("token"):
+            if reserved and not direct_id:
+                last = out.strip().splitlines()[-1] if out.strip() else ""
+                personal_delivery.finish(reserved, *personal_delivery.outcome(rc, last, str(target)))
+            if token_claim.get("token") and not direct_id:
                 identity_policy.finalize_approval_token(
                     token_claim.get("cfg_data"),
                     token_claim["token"],
@@ -3681,6 +3719,10 @@ def cmd_send(cfg: EnvConfig, args: argparse.Namespace) -> int:
                     used_identity="user",
                 )
         last_line = out.strip().splitlines()[-1] if out.strip() else ""
+        # Once the API ran, a subprocess failure is never a preflight rejection.
+        if reserved and personal_delivery.outcome(rc, last_line, str(target))[0] != "sent":
+            print(json.dumps({"ok": False, "chat_id": target, "status": "unknown", "decision_id": reserved}))
+            return 1
         if last_line:
             print(last_line)
             if rc == 0:
@@ -3900,6 +3942,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--force-after-owner", action="store_true", help="Override pre-send live_chat_guard (ONLY use on explicit owner_ai_summon)")
     sp.add_argument("--config", default=str(avatar_paths.get_config_path()), help="Path to Feishu AI Avatar config.json (for reply confirmation policy)")
     sp.add_argument("--confirmed", action="store_true", help="Mark that the human owner explicitly approved sending this external message")
+    sp.add_argument("--direct-review-id", default="", help=argparse.SUPPRESS)
     sp.add_argument("--approval-token", default="", help="Single-use card-button approval token (required alongside --confirmed when permissions.approval_mode='card_button_only')")
     sp.add_argument("--source-thread", default="", help="Caller thread ID for approval token scope verification")
     sp.add_argument("--idempotency-key", default=None, help="Idempotency key (lark-cli, max 50 chars)")

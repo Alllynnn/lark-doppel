@@ -10,12 +10,14 @@ import sys
 import time
 from contextlib import closing
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 from typing import Any, Dict
 
 import feishu_reply as reply
 import identity_policy
 import larkx_watch
+import personal_delivery
 import platform_compat
 import review_workbench
 import router_state
@@ -63,9 +65,12 @@ def _snapshot(cfg, cid: str, mid: str) -> Dict[str, Any]:
     # Invalidate approvals on intervening messages in the same conversation/topic.
     sql = "SELECT MAX(id) FROM messages WHERE chat_id=?"
     params = [cid]
-    if route["root"] and route["chat_type"] in (2, 3):
+    if route["root"]:
         sql += " AND (root_id=? OR msg_id=? OR anchor=?)"
         params.extend([route["root"]] * 3)
+    elif route["chat_type"] in (2, 3):
+        sql += " AND (msg_id=? OR parent_id=? OR root_id=?)"
+        params.extend([mid] * 3)
     with closing(larkx_watch.open_ro_db(env.db_path)) as db:
         last = db.execute(sql, params).fetchone()[0]
     if last is None:
@@ -84,24 +89,45 @@ def _reserve(decision, tid, cid, mid, draft):
     with closing(state_ledger._connect()) as db, db:
         db.execute("BEGIN IMMEDIATE")
         # A crash after claiming a send is ambiguous. Never release/retry it on a timer.
-        target = (cid, mid, tid)
-        scope = "chat_id=? AND reply_to=? AND (reply_to<>'' OR source_thread=?)"
-        if db.execute(f"SELECT 1 FROM direct_reviews WHERE {scope} AND status IN ('sending','unknown')",
-                      target).fetchone():
-            raise ValueError("unresolved delivery for this target")
-        if mid and db.execute("SELECT 1 FROM direct_reviews WHERE chat_id=? AND reply_to=? AND status='sent'",
-                              (cid, mid)).fetchone():
-            raise ValueError("already sent")
-        if mid and db.execute("SELECT 1 FROM receipts WHERE chat_id=? AND reply_to=? AND is_instant_ack=0 "
-                              "AND msg_id<>''", (cid, mid)).fetchone():
-            raise ValueError("already replied")
+        if personal_delivery.occupied(db, cid, mid, tid):
+            raise ValueError("unresolved or completed delivery for this target")
         db.execute("UPDATE direct_reviews SET status='expired', snapshot='' "
-                   "WHERE status IN ('pending','issuing') AND created<?", (time.time() - TTL,))
-        db.execute(f"UPDATE direct_reviews SET status='superseded', snapshot='' WHERE {scope} "
-                   "AND status IN ('pending','issuing')", target)
+                   "WHERE status IN ('pending','issuing','edit_failed') AND created<?", (time.time() - TTL,))
         db.execute("INSERT INTO direct_reviews(decision_id, source_thread, chat_id, reply_to, "
                    "created, snapshot, status) VALUES(?,?,?,?,?,?,'issuing')",
                    (decision, tid, cid, mid, time.time(), json.dumps(draft, ensure_ascii=False)))
+
+
+def _retire_cards(cards, title):
+    if not cards:
+        return
+    from card_action_handler import _default_update_card
+
+    for card, decision in cards:
+        try:
+            _default_update_card("", card, f"{title} · {decision}", title)
+        except Exception:
+            # The durable decision state is authoritative even if the UI patch fails.
+            continue
+
+
+def retire_for_owner(cid, targets):
+    """Only invalidate pending cards matching this guarded message or topic."""
+    targets = {str(mid) for mid in targets if mid}
+    if not cid or not targets:
+        return
+    cards = []
+    with closing(state_ledger._connect()) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        rows = db.execute("SELECT card_id, decision_id, reply_to, snapshot FROM direct_reviews "
+                          "WHERE chat_id=? AND status IN ('pending','edit_failed')", (cid,)).fetchall()
+        for card, decision, mid, snapshot in rows:
+            root = json.loads(snapshot)["context"]["route"]["root"]
+            if mid in targets or root in targets:
+                db.execute("UPDATE direct_reviews SET status='takeover',snapshot='' WHERE decision_id=?",
+                           (decision,))
+                cards.append((card, decision))
+    _retire_cards(cards, LABELS["takeover"])
 
 
 def publish(args, cfg, text: str) -> int:
@@ -141,64 +167,110 @@ def publish(args, cfg, text: str) -> int:
             print(json.dumps({"dry_run": True, "preview": preview}, ensure_ascii=False))
             return 0
         _reserve(decision, tid, cid, mid, draft)
-        ok, card_id, _ = review_workbench._send_owner_dm_card_raw(
-            reply._find_lark_cli(), dm["owner_open_id"], card,
-        )
-        if not ok or not card_id.startswith("om_"):
-            raise ValueError("owner card not delivered")
-        with closing(state_ledger._connect()) as db:
-            changed = db.execute("UPDATE direct_reviews SET card_id=?, status='pending' "
-                                 "WHERE decision_id=? AND status='issuing'", (card_id, decision))
-            if changed.rowcount != 1:
-                raise ValueError("superseded during publish")
+        try:
+            ok, card_id, _ = review_workbench._send_owner_dm_card_raw(
+                reply._find_lark_cli(), dm["owner_open_id"], card,
+            )
+            if not ok or not card_id or not card_id.startswith("om_"):
+                raise ValueError("owner card not delivered")
+            with closing(state_ledger._connect()) as db, db:
+                db.execute("BEGIN IMMEDIATE")
+                if personal_delivery.occupied(db, cid, mid, tid):
+                    raise ValueError("target already claimed")
+                changed = db.execute("UPDATE direct_reviews SET card_id=?, status='pending' "
+                                     "WHERE decision_id=? AND status='issuing'", (card_id, decision))
+                if changed.rowcount != 1:
+                    raise ValueError("superseded during publish")
+                older = (" WHERE chat_id=? AND reply_to=? AND (reply_to<>'' OR source_thread=?) "
+                         "AND status IN ('pending','issuing','edit_failed') "
+                         "AND rowid < (SELECT rowid FROM direct_reviews WHERE decision_id=?)")
+                params = (cid, mid, tid, decision)
+                cards = db.execute("SELECT card_id,decision_id FROM direct_reviews" + older
+                                   + " AND card_id IS NOT NULL", params).fetchall()
+                db.execute("UPDATE direct_reviews SET status='superseded',snapshot=''" + older, params)
+        except Exception:
+            with closing(state_ledger._connect()) as db:
+                db.execute("UPDATE direct_reviews SET status='failed',snapshot='' "
+                           "WHERE decision_id=? AND status='issuing'", (decision,))
+            raise
     except (OSError, ValueError, sqlite3.Error) as exc:
         print(f"Cannot publish direct review: {exc}", file=sys.stderr)
         return 1
     _audit(cfg, action="draft_review", chat_id=dm["chat_id"], source_thread=tid, summary=decision,
            sent_msg_id=card_id, format="bot_card", mode="direct_review", has_actions=True,
            card_title="待确认发送", card_body=preview)
+    _retire_cards(cards, "已取消，已有新版审稿卡")
     print(json.dumps({"ok": True, "mode": "direct_review", "msg_id": card_id, "decision_id": decision}))
     return 0
+
+
+def check_transport(args, cfg, text):
+    """Re-read policy, identity, target and original context in the actual sending process."""
+    cid, mid = str(args.chat_id), args.guard_reply_to or ""
+    with closing(state_ledger._connect()) as db:
+        row = db.execute("SELECT snapshot,created FROM direct_reviews WHERE decision_id=? "
+                         "AND status='sending' AND chat_id=? AND reply_to=? AND source_thread=?",
+                         (args.direct_review_id, cid, mid, args.source_thread)).fetchone()
+    if not row or not 0 <= time.time() - row[1] <= TTL:
+        return False
+    draft = json.loads(row[0])
+    guard = reply._get_live_guard_policy(cfg)
+    route = draft["context"]["route"]
+    owner = cfg.get("owner_bot_dm") or {}
+    return (args.confirmed and not args.force_after_owner and not args.title and args.no_auto_at
+            and args.live_guard_secs == guard["window_secs"]
+            and args.guard_any_recent != guard["only_block_after_message"]
+            and args.guard_after_ts == (None if mid else row[1])
+            and draft["owner"] == owner.get("owner_open_id") and draft["origin"] == owner.get("oc_chat_id")
+            and text == draft["text"] and args.format == draft["format"]
+            and args.root == route["root"] and args.quote == route["quote"]
+            and (args.at or []) == route["at"] and _snapshot(cfg, cid, mid) == draft["context"])
 
 
 def _deliver(cfg, config_path, row, draft, event_id):
     cid, mid = row["chat_id"], row["reply_to"]
     try:
+        route = draft["context"]["route"]
+        guard = reply._get_live_guard_policy(cfg)
+        if larkx_watch._check_owner_live_chat_guard(
+            larkx_watch.EnvConfig(), cid, route["quote"], route["root"], bool(route["root"]),
+            guard["window_secs"], reply_to_msg_id=mid or None,
+            only_block_after_message=guard["only_block_after_message"],
+            after_ts=None if mid else row["created"], gate_cfg=cfg,
+        ):
+            return "takeover", ""
         current = _snapshot(cfg, cid, mid)
     except (ValueError, OSError, sqlite3.Error):
         return "blocked", ""
     if current != draft["context"]:
         return "blocked", ""
-    route = draft["context"]["route"]
-    guard = reply._get_live_guard_policy(cfg)
     token = identity_policy.issue_approval_token(
         cfg, source_thread=row["source_thread"], operator_open_id=draft["owner"],
         action_code="confirm_send", card_message_id=row["card_id"], decision_id=row["decision_id"],
-        event_id=event_id, target_chat_id=cid, target_reply_to=mid, target_identity="user",
+        event_id=event_id, direct_review=True, target_chat_id=cid, target_reply_to=mid, target_identity="user",
     ).get("token")
     if not token:
         return "blocked", ""
-    # Same guarded transport as feishu_reply. No retries that could change the topic.
-    cmd = reply._build_send_cmd(
-        chat_id=cid, root=route["root"], quote=route["quote"], at_list=route["at"],
-        fmt=draft["format"], title=None, force_after_owner=False, no_auto_at=True,
-        live_guard_secs=guard["window_secs"], only_block_after_message=guard["only_block_after_message"],
-        guard_after_ts=None if mid else row["created"], guard_reply_to=mid or None,
-        execute=True, config_path=str(config_path), confirmed=True, approval_token=token,
-        source_thread=row["source_thread"],
-    )
-    proc = subprocess.run(cmd, input=draft["text"], capture_output=True, text=True, encoding="utf-8",
-                          timeout=40, env=platform_compat.utf8_env(), **platform_compat.subprocess_hidden_kwargs())
-    if proc.returncode in (2, 3):
-        return ("takeover" if proc.returncode == 2 else "blocked"), ""
-    if proc.returncode == 0 and proc.stdout.strip():
-        result = json.loads(proc.stdout.strip().splitlines()[-1])
-        if result.get("ok") and str(result.get("chat_id")) == cid and result.get("msg_id"):
-            return "sent", str(result["msg_id"])
-    return "unknown", ""
+    try:
+        # Same guarded transport as feishu_reply. No retries that could change the topic.
+        cmd = reply._build_send_cmd(
+            chat_id=cid, root=route["root"], quote=route["quote"], at_list=route["at"],
+            fmt=draft["format"], title=None, force_after_owner=False, no_auto_at=True,
+            live_guard_secs=guard["window_secs"], only_block_after_message=guard["only_block_after_message"],
+            guard_after_ts=None if mid else row["created"], guard_reply_to=mid or None,
+            execute=True, config_path=str(config_path), confirmed=True, approval_token=token,
+            source_thread=row["source_thread"],
+        )
+        cmd.extend(["--direct-review-id", row["decision_id"]])
+        proc = subprocess.run(cmd, input=draft["text"], capture_output=True, text=True, encoding="utf-8",
+                              timeout=40, env=platform_compat.utf8_env(), **platform_compat.subprocess_hidden_kwargs())
+        return personal_delivery.outcome(proc.returncode, proc.stdout, cid, allow_abort=True)
+    finally:
+        # Covers early guard rejection, timeout, child crash and pre-claim exceptions.
+        identity_policy.finalize_approval_token(cfg, token, mark_used=True, used_chat_id=cid, used_identity="user")
 
 
-def handle(event, val, cfg, config_path, operator, *, opinion, send_fn, update_fn):
+def handle(event, val, cfg, config_path, operator, *, opinion, send_fn, update_fn, submit=None):
     """Consume the decision before any side effect. Never fall through to worker approval."""
     ctx = event.get("context") if isinstance(event.get("context"), dict) else {}
     owner = cfg.get("owner_bot_dm") or {}
@@ -223,21 +295,33 @@ def handle(event, val, cfg, config_path, operator, *, opinion, send_fn, update_f
         db.row_factory = sqlite3.Row
         db.execute("BEGIN IMMEDIATE")
         row = db.execute("SELECT * FROM direct_reviews WHERE decision_id=? AND card_id=? "
-                         "AND source_thread=? AND status='pending'", (decision, card, tid)).fetchone()
+                         "AND source_thread=? AND (status='pending' OR (status='edit_failed' AND ?))",
+                         (decision, card, tid, editing)).fetchone()
         if not row:
             return rejected
         draft = json.loads(row["snapshot"])
         digest = _fingerprint(decision, tid, row["chat_id"], row["reply_to"], draft)
         if draft["origin"] != origin or draft["owner"] != operator or val.get("direct_digest") != digest:
             return rejected
-        already_sent = row["reply_to"] and db.execute(
-            "SELECT 1 FROM receipts WHERE chat_id=? AND reply_to=? AND is_instant_ack=0 AND msg_id<>''",
-            (row["chat_id"], row["reply_to"]),
-        ).fetchone()
-        if already_sent or not 0 <= time.time() - row["created"] <= TTL:
+        if (personal_delivery.occupied(db, row["chat_id"], row["reply_to"], tid)
+                or not 0 <= time.time() - row["created"] <= TTL):
             state = "blocked"
-        db.execute("UPDATE direct_reviews SET status=?, snapshot='' WHERE decision_id=?", (state, decision))
+        db.execute("UPDATE direct_reviews SET status=?, snapshot=? WHERE decision_id=?",
+                   (state, row["snapshot"] if state in ("sending", "editing") else "", decision))
+        if state == "sending":
+            personal_delivery.log(db, decision, state)
 
+    complete = partial(_complete, cfg, config_path, row, draft, event_id, state, dm["chat_id"],
+                       str(event.get("token") or ""), opinion, send_fn, update_fn)
+    if submit is not None:
+        submit(complete)
+        return {"ok": True, "action": "direct_review_queued", "status": state,
+                "decision_id": decision, "event_id": event_id}
+    return complete()
+
+
+def _complete(cfg, config_path, row, draft, event_id, state, owner_chat, card_token, opinion, send_fn, update_fn):
+    decision, tid, card = row["decision_id"], row["source_thread"], row["card_id"]
     sent = ""
     if state == "sending":
         try:
@@ -245,6 +329,11 @@ def handle(event, val, cfg, config_path, operator, *, opinion, send_fn, update_f
         except Exception:
             # Do not leak subprocess arguments (including the approval token) into event logs.
             state = "unknown"
+        try:
+            if not personal_delivery.finish(decision, state, sent):
+                state, sent = "unknown", ""
+        except (OSError, sqlite3.Error):
+            state, sent = "unknown", ""
     elif state == "editing":
         prompt = (f"草稿 {decision} 已作废。请仅修改后重新送审，禁止直接发送。\n"
                   f"个人号，目标 {row['chat_id']}，原消息 {row['reply_to']}\n"
@@ -262,17 +351,21 @@ def handle(event, val, cfg, config_path, operator, *, opinion, send_fn, update_f
         except Exception:
             state = "edit_failed"
 
-    with closing(state_ledger._connect()) as db:
-        db.execute("UPDATE direct_reviews SET status=?, sent_msg_id=? WHERE decision_id=?",
-                   (state, sent, decision))
+        with closing(state_ledger._connect()) as db:
+            db.execute("UPDATE direct_reviews SET status=?,snapshot=? WHERE decision_id=? AND status='editing'",
+                       (state, row["snapshot"] if state == "edit_failed" else "", decision))
+
     _audit(cfg, action="approved_send" if sent else "direct_review_" + state, source_thread=tid,
-           chat_id=row["chat_id"] if sent else dm["chat_id"], reply_to=row["reply_to"] if sent else "",
+           chat_id=row["chat_id"] if sent else owner_chat, reply_to=row["reply_to"] if sent else "",
            target_chat_id=row["chat_id"], target_reply_to=row["reply_to"], sent_msg_id=sent, summary=decision,
            identity="user", mode="direct_review", format=draft["format"], human_confirmed=bool(sent),
            approval_card_id=card, event_id=event_id, root_id=draft["context"]["route"]["root"] or "")
     try:
-        updated, _ = update_fn(str(event.get("token") or ""), card,
-                               f"{LABELS[state]} · {decision}", LABELS[state])
+        if state == "edit_failed":
+            # Leave the opinion form available. Only edit retries can claim this card.
+            updated = False
+        else:
+            updated, _ = update_fn(card_token, card, f"{LABELS[state]} · {decision}", LABELS[state])
     except Exception:
         updated = False
     return {"ok": state not in ("unknown", "edit_failed", "blocked"), "action": "direct_review",
