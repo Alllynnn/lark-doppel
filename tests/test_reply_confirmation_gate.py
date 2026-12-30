@@ -495,7 +495,9 @@ class TestDefaultReplyConfirmationPolicy(unittest.TestCase):
 
             # 3. larkx backend succeeds with --confirmed
             with (
-                mock.patch.object(larkx_watch, "run_larkx_py", return_value=(0, '{"ok": true, "msg_id": "m1"}', "")),
+                mock.patch.object(larkx_watch.avatar_paths, "get_state_dir", return_value=td_path),
+                mock.patch.object(larkx_watch, "run_larkx_py", return_value=(
+                    0, '{"ok": true, "chat_id": "7100000000000000001", "msg_id": "101"}', "")),
                 mock.patch.object(larkx_watch, "_record_ai_sent_id"),
                 redirect_stdout(io.StringIO()),
             ):
@@ -504,7 +506,9 @@ class TestDefaultReplyConfirmationPolicy(unittest.TestCase):
 
             # 4. Allowlisted chat succeeds without --confirmed
             with (
-                mock.patch.object(larkx_watch, "run_larkx_py", return_value=(0, '{"ok": true, "msg_id": "m2"}', "")),
+                mock.patch.object(larkx_watch.avatar_paths, "get_state_dir", return_value=td_path),
+                mock.patch.object(larkx_watch, "run_larkx_py", return_value=(
+                    0, '{"ok": true, "chat_id": "7200000000000000009", "msg_id": "102"}', "")),
                 mock.patch.object(larkx_watch, "_record_ai_sent_id"),
                 redirect_stdout(io.StringIO()),
             ):

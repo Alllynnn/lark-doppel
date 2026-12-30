@@ -595,17 +595,17 @@ class InboxReliability(unittest.TestCase):
                 self.assertEqual(rc, expected, out)
             patch.assert_called_once()
 
-    def test_root_approval_survives_502_quote_fallback(self):
+    def test_root_approval_keeps_target_and_stops_on_ambiguous_502(self):
         token = self._button_token("user", "42")
-        results = [subprocess.CompletedProcess([], 1, "", "502"), subprocess.CompletedProcess([], 0, "{}", "")]
+        results = [subprocess.CompletedProcess([], 1, "", "502")]
         rc, out, run = self._reply("100", "--as", "user", "--root", "42", "--confirmed",
                                    "--approval-token", token, results=results)
-        self.assertEqual(rc, 0, out)
-        self.assertEqual(run.call_count, 2)
-        for call, flag in zip(run.call_args_list, ("--root", "--quote")):
-            cmd = call.args[0]
-            self.assertEqual(cmd[cmd.index(flag)+1], "42")
-            self.assertEqual(cmd[cmd.index("--guard-reply-to")+1], "42")
+        self.assertEqual(rc, 1, out)
+        run.assert_called_once()
+        cmd = run.call_args.args[0]
+        self.assertEqual(cmd[cmd.index("--root")+1], "42")
+        self.assertEqual(cmd[cmd.index("--guard-reply-to")+1], "42")
+        self.assertNotIn("--quote", cmd)
 
     def test_bot_p2p_approval_hint_binds_target(self):
         ev = p2p.build_colleague_bot_p2p_event(

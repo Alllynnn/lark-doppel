@@ -421,6 +421,7 @@ def fetch_active_reactions_map(
     msg_ids: List[str],
     *,
     operator_id: Optional[str] = None,
+    strict: bool = False,
 ) -> Dict[str, List[Dict[str, Any]]]:
     """Batch-fetch active (non-removed) reactions for a list of msg_ids.
 
@@ -461,6 +462,8 @@ def fetch_active_reactions_map(
                 ).fetchall()
             )
     except sqlite3.Error:
+        if strict:
+            raise
         return {}
 
     if not rows:
@@ -3123,6 +3126,7 @@ def _check_owner_live_chat_guard(
     after_ts: Optional[float] = None,
     after_msg_id: Optional[str] = None,
     after_db_id: Optional[int] = None,
+    strict: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """Pre-send hard guard against interrupting the owner's live manual chat.
 
@@ -3156,6 +3160,8 @@ def _check_owner_live_chat_guard(
       colleague follow-up in that topic.
     """
     if not chat_id or not cfg.db_path.is_file() or live_guard_secs <= 0:
+        if strict:
+            return {"ok": False, "aborted": "strict_review", "chat_id": chat_id}
         return None
     ai_sent_ids = _load_ai_sent_ids()
     b_sids: Set[str] = set(bot_sender_ids) if bot_sender_ids is not None else set(DEFAULT_BOT_SENDER_IDS)
@@ -3175,6 +3181,8 @@ def _check_owner_live_chat_guard(
         except Exception:
             pass
     my_uid = str(owner_user_id if owner_user_id is not None else (cfg.my_user_id() or "")).strip()
+    if strict and not my_uid:
+        return {"ok": False, "aborted": "strict_review", "chat_id": chat_id}
     now_ts = time.time()
     target_mid = str(after_msg_id or reply_to_msg_id or quote_id or "").strip() or None
     direct_target_mids: Set[str] = {
@@ -3194,6 +3202,8 @@ def _check_owner_live_chat_guard(
                 "SELECT id, chat_type, direction, sender_id, sender_name, create_time FROM messages WHERE msg_id = ? LIMIT 1",
                 (target_mid,),
             ).fetchone()
+            if strict and qrow is None:
+                return {"ok": False, "aborted": "strict_review", "chat_id": chat_id}
             if qrow is not None:
                 db_q_id = int(qrow["id"])
                 chat_type = int(qrow["chat_type"] or 0)
@@ -3215,12 +3225,23 @@ def _check_owner_live_chat_guard(
             if crow is not None:
                 chat_type = int(crow["chat_type"] or 0)
 
+        # Scope both owner messages and reactions before applying the history limit.
+        # A different private topic can be active while the owner reviews this one.
+        private_topic = strict and chat_type == 1 and reply_in_thread and effective_root_id
+        scope_sql = ""
+        scope_params = [str(chat_id)]
+        if chat_type in (2, 3) and reply_in_thread and effective_root_id:
+            scope_sql = " AND (root_id=? OR parent_id=?)"
+            scope_params.extend([str(effective_root_id), target_mid])
+        elif private_topic:
+            scope_sql = " AND (root_id=? OR anchor=? OR msg_id=? OR parent_id=?)"
+            scope_params.extend([str(effective_root_id)] * 3 + [target_mid])
         out_rows = con.execute(
             "SELECT id, msg_id, root_id, parent_id, sender_name, create_time, "
             "content, substr(replace(content, char(10), ' '), 1, 120) AS snippet "
             "FROM messages WHERE chat_id = ? AND direction = 'out' "
-            "ORDER BY id DESC LIMIT 20",
-            (str(chat_id),),
+            + scope_sql + " ORDER BY id DESC LIMIT 20",
+            scope_params,
         ).fetchall()
 
         latest_ai_topic_id = 0
@@ -3279,8 +3300,9 @@ def _check_owner_live_chat_guard(
             elif chat_type in (0, 1):
                 p2p_in_rows = con.execute(
                     "SELECT msg_id, sender_id, sender_name FROM messages "
-                    "WHERE chat_id = ? AND direction = 'in' ORDER BY id DESC LIMIT 15",
-                    (str(chat_id),),
+                    "WHERE chat_id = ? AND direction = 'in'"
+                    + scope_sql + " ORDER BY id DESC LIMIT 15",
+                    scope_params,
                 ).fetchall()
                 for pr in p2p_in_rows:
                     pmid = str(pr["msg_id"] or "").strip()
@@ -3295,7 +3317,7 @@ def _check_owner_live_chat_guard(
                         react_cand_mids.append(pmid)
             if react_cand_mids:
                 owner_reactions_by_mid = fetch_active_reactions_map(
-                    con, react_cand_mids, operator_id=my_uid
+                    con, react_cand_mids, operator_id=my_uid, strict=strict
                 )
     finally:
         con.close()
@@ -3375,7 +3397,7 @@ def _check_owner_live_chat_guard(
             if _is_owner_summon_for_guard(raw_content, b_snames):
                 continue
             if reply_in_thread and effective_root_id:
-                if r_root == str(effective_root_id):
+                if r_root == str(effective_root_id) or (target_mid and r_parent == target_mid):
                     if after_target:
                         matched_reason = "owner_replied_in_same_topic"
                     elif (not enforce_strict_after) and age_secs <= live_guard_secs:
@@ -3472,7 +3494,9 @@ def _check_send_confirmation_policy(
     approval_token: str = "",
     source_thread: str = "",
     reply_to: str = "",
+    direct_review_id: str = "",
     claim_token: bool = False,
+    consume_token: bool = False,
     _claim_out: Optional[Dict[str, Any]] = None,
 ) -> Optional[Dict[str, Any]]:
     """Enforce the default confirm-before-send & strict button-only policy for `larkx_watch.py send --execute`.
@@ -3494,7 +3518,11 @@ def _check_send_confirmation_policy(
             cfg_data = {}
 
     allowed, reason = identity_policy.is_auto_reply_allowed(cfg_data, cid, identity="user")
-    if allowed:
+    if direct_review_id and (allowed or not confirmed or not identity_policy.is_card_button_only_mode(
+            cfg_data, identity="user", chat_id=cid)):
+        return {"ok": False, "aborted": "strict_review", "chat_id": cid}
+    # A policy change must not leave a supplied approval reusable after delivery.
+    if allowed and not (consume_token and confirmed and approval_token):
         return None
 
     perms = cfg_data.get("permissions") if isinstance(cfg_data.get("permissions"), dict) else {}
@@ -3527,6 +3555,8 @@ def _check_send_confirmation_policy(
             source_thread=source_thread,
             reply_to=reply_to,
             claim=claim_token,
+            consume=consume_token,
+            direct_review_id=direct_review_id,
         )
         if not tok_ok:
             return {
@@ -3569,6 +3599,8 @@ def cmd_send(cfg: EnvConfig, args: argparse.Namespace) -> int:
         return 1
 
     target = args.chat_id if backend == "larkx" else args.oc_chat_id
+    original = str(getattr(args, "guard_reply_to", None) or args.quote or args.root or "")
+    direct_id = getattr(args, "direct_review_id", "")
     sha8 = hashlib.sha256(text.encode("utf-8")).hexdigest()[:8]
 
     scripts_dir = str(Path(__file__).resolve().parent)
@@ -3586,32 +3618,50 @@ def cmd_send(cfg: EnvConfig, args: argparse.Namespace) -> int:
         else "plain"
     )
 
-    effective_root_id, effective_parent_id, reply_in_thread, mentions = (
-        _resolve_quote_and_mentions(
-            cfg,
-            str(args.chat_id or ""),
-            args.root,
-            args.quote,
-            getattr(args, "at", None),
-            bool(getattr(args, "no_auto_at", False)),
-        )
-        if backend == "larkx"
-        else (args.root, args.quote, bool(args.root), [])
-    )
+    try:
+        if direct_id:
+            import direct_review
 
-    guard_block = None
-    if backend == "larkx" and not getattr(args, "force_after_owner", False):
-        guard_block = _check_owner_live_chat_guard(
-            cfg,
-            str(args.chat_id or ""),
-            args.quote,
-            effective_root_id,
-            reply_in_thread,
-            int(getattr(args, "live_guard_secs", 180)),
-            reply_to_msg_id=getattr(args, "guard_reply_to", None) or args.quote,
-            only_block_after_message=not bool(getattr(args, "guard_any_recent", False)),
-            after_ts=getattr(args, "guard_after_ts", None),
+            config = json.loads(Path(args.config).expanduser().read_text(encoding="utf-8"))
+            if backend != "larkx" or not cfg.db_path.is_file() or not isinstance(config, dict):
+                raise ValueError("direct review requires local chat history and policy")
+
+        effective_root_id, effective_parent_id, reply_in_thread, mentions = (
+            _resolve_quote_and_mentions(
+                cfg,
+                str(args.chat_id or ""),
+                args.root,
+                args.quote,
+                getattr(args, "at", None),
+                bool(getattr(args, "no_auto_at", False)),
+            )
+            if backend == "larkx"
+            else (args.root, args.quote, bool(args.root), [])
         )
+
+        guard_block = None
+        if backend == "larkx" and not getattr(args, "force_after_owner", False):
+            guard_block = _check_owner_live_chat_guard(
+                cfg,
+                str(args.chat_id or ""),
+                args.quote,
+                effective_root_id,
+                reply_in_thread,
+                int(getattr(args, "live_guard_secs", 180)),
+                reply_to_msg_id=original or None,
+                only_block_after_message=not bool(getattr(args, "guard_any_recent", False)),
+                after_ts=getattr(args, "guard_after_ts", None),
+                **({"strict": True, "gate_cfg": config} if direct_id else {}),
+            )
+        # A manual reply between callback and transport changes the snapshot too.
+        # Report that takeover first, then validate the draft before claiming a token.
+        if direct_id and guard_block is None and not direct_review.check_transport(args, config, text):
+            raise ValueError("direct review no longer valid")
+    except (ValueError, TypeError, KeyError, AttributeError, OSError, sqlite3.Error):
+        if not direct_id:
+            raise
+        print(json.dumps({"ok": False, "aborted": "strict_review", "chat_id": target}))
+        return 3
 
     if not args.execute:
         preview = {
@@ -3636,17 +3686,17 @@ def cmd_send(cfg: EnvConfig, args: argparse.Namespace) -> int:
     if backend == "larkx":
         if guard_block is not None:
             print(json.dumps(guard_block, ensure_ascii=False, indent=2))
-            return 2
-        token_claim: Dict[str, Any] = {}
+            return 3 if guard_block.get("aborted") == "strict_review" else 2
         confirm_block = _check_send_confirmation_policy(
             str(target or ""),
             config_path=getattr(args, "config", None),
             confirmed=bool(getattr(args, "confirmed", False)),
             approval_token=str(getattr(args, "approval_token", "") or ""),
             source_thread=str(getattr(args, "source_thread", "") or ""),
-            reply_to=str(getattr(args, "guard_reply_to", None) or args.quote or args.root or ""),
-            claim_token=True,
-            _claim_out=token_claim,
+            reply_to=original,
+            direct_review_id=direct_id,
+            # Personal delivery cannot be retried, even after a manual not_sent resolution.
+            consume_token=True,
         )
         if confirm_block is not None:
             print(json.dumps(confirm_block, ensure_ascii=False))
@@ -3656,8 +3706,20 @@ def cmd_send(cfg: EnvConfig, args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
             return 3
-        rc = 1
+        import personal_delivery
+
+        worker = str(getattr(args, "source_thread", "") or "")
+        reserved = ""
+        rc, out = 1, ""
         try:
+            # A daemon acknowledgement must leave the target free for the business reply.
+            instant_ack = (worker.startswith("daemon:instant_ack:") and not direct_id
+                           and not getattr(args, "confirmed", False))
+            if not instant_ack:
+                reserved = personal_delivery.claim(str(target), original, worker, direct_id)
+                if not reserved:
+                    print(json.dumps({"ok": False, "aborted": "duplicate_delivery", "chat_id": target}))
+                    return 3
             rc, out, err = run_larkx_py(
                 cfg,
                 SEND_LARKX_PY,
@@ -3678,17 +3740,14 @@ def cmd_send(cfg: EnvConfig, args: argparse.Namespace) -> int:
                 timeout=30,
             )
         finally:
-            if token_claim.get("token"):
-                identity_policy.finalize_approval_token(
-                    token_claim.get("cfg_data"),
-                    token_claim["token"],
-                    claim_id=token_claim.get("claim_id", ""),
-                    mark_used=(rc == 0),
-                    release=(rc != 0),
-                    used_chat_id=token_claim.get("chat_id", ""),
-                    used_identity="user",
-                )
+            if reserved and not direct_id:
+                last = out.strip().splitlines()[-1] if out.strip() else ""
+                personal_delivery.finish(reserved, *personal_delivery.outcome(rc, last, str(target)))
         last_line = out.strip().splitlines()[-1] if out.strip() else ""
+        # Once the API ran, a subprocess failure is never a preflight rejection.
+        if reserved and personal_delivery.outcome(rc, last_line, str(target))[0] != "sent":
+            print(json.dumps({"ok": False, "chat_id": target, "status": "unknown", "decision_id": reserved}))
+            return 1
         if last_line:
             print(last_line)
             if rc == 0:
@@ -3712,7 +3771,7 @@ def cmd_send(cfg: EnvConfig, args: argparse.Namespace) -> int:
         confirmed=bool(getattr(args, "confirmed", False)),
         approval_token=str(getattr(args, "approval_token", "") or ""),
         source_thread=str(getattr(args, "source_thread", "") or ""),
-        reply_to=str(getattr(args, "guard_reply_to", None) or args.quote or args.root or ""),
+        reply_to=original,
         claim_token=True,
         _claim_out=token_claim_cli,
     )
@@ -3908,6 +3967,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--force-after-owner", action="store_true", help="Override pre-send live_chat_guard (ONLY use on explicit owner_ai_summon)")
     sp.add_argument("--config", default=str(avatar_paths.get_config_path()), help="Path to Feishu AI Avatar config.json (for reply confirmation policy)")
     sp.add_argument("--confirmed", action="store_true", help="Mark that the human owner explicitly approved sending this external message")
+    sp.add_argument("--direct-review-id", default="", help=argparse.SUPPRESS)
     sp.add_argument("--approval-token", default="", help="Single-use card-button approval token (required alongside --confirmed when permissions.approval_mode='card_button_only')")
     sp.add_argument("--source-thread", default="", help="Caller thread ID for approval token scope verification")
     sp.add_argument("--idempotency-key", default=None, help="Idempotency key (lark-cli, max 50 chars)")

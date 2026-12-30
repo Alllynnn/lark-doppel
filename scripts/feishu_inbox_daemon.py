@@ -1769,7 +1769,7 @@ def _maybe_dispatch_instant_ack(
                 "--kind",
                 "instant_ack",
                 "--source-thread",
-                f"daemon:{lane['name']}",
+                f"daemon:instant_ack:{lane['name']}",
                 "--text",
                 ack_text,
             ]
@@ -2397,14 +2397,19 @@ def _filter_events_for_flush(
                     f"chat={ev.get('chat_id')}({ev.get('chat_name')}) "
                     f"sender={ev.get('sender_name')} reason=live_chat_guard({lcg.get('reason', '')})"
                 )
+                targets = tuple(mid for mid in (ev_mid, str(ev.get("root_id") or "").strip()) if mid)
+                try:
+                    import direct_review
+
+                    direct_review.retire_for_owner(str(ev.get("chat_id") or ""), targets)
+                except (ValueError, KeyError, OSError, sqlite3.Error) as exc:
+                    log(f"Direct review cleanup failed: {type(exc).__name__}")
                 review_workbench.maybe_supersede_for_owner_activity(
                     gate_cfg_live,
                     str(ev.get("chat_id") or ""),
                     reason=str(lcg.get("reason") or "主人已亲自处理"),
                     # Blocking this event does not imply other topics are resolved.
-                    reply_targets=tuple(mid for mid in (
-                        ev_mid, str(ev.get("root_id") or "").strip()
-                    ) if mid),
+                    reply_targets=targets,
                 )
                 continue
         evs.append(ev)

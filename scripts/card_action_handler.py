@@ -21,6 +21,7 @@ import sys
 import threading
 import time
 import traceback
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, Optional, Set, Tuple
@@ -222,7 +223,9 @@ def _default_update_card(
 ) -> Tuple[bool, str]:
     lark_cli = feishu_reply._find_lark_cli()
     clean_title = str(title or "").strip()
-    if clean_title.startswith("已取消"):
+    if clean_title.startswith(("发送中", "已发送", "未发送", "本人已回复", "已由本人接管", "发送结果待核实", "意见投递失败")):
+        progress_stage, progress_steps = "", ""
+    elif clean_title.startswith("已取消"):
         progress_stage, progress_steps = "已取消", "待确认,已取消"
     elif clean_title.startswith("已暂缓"):
         progress_stage, progress_steps = "已暂缓", "待确认,已暂缓"
@@ -1062,9 +1065,12 @@ def handle_card_action_event(
     send_fn: Optional[Callable[[str, str], Tuple[bool, Dict[str, Any], str]]] = None,
     update_card_fn: Optional[Callable[[str, str, str, str], Tuple[bool, str]]] = None,
     send_topic_receipt_fn: Optional[Callable[[str, str, str], Tuple[bool, str]]] = None,
+    submit_direct: Optional[Callable] = None,
+    submit_progress: Optional[Callable] = None,
     seen_event_ids: Optional[Set[str]] = None,
     state_file: Any = _STATE_FILE_UNSET,
     event_topics_path: Optional[Path] = None,
+    config_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Process one `card.action.trigger` event with strict owner authorization, alias resolution & persistent idempotency."""
     if state_file is _STATE_FILE_UNSET:
@@ -1093,6 +1099,25 @@ def handle_card_action_event(
     action_fallback = raw_action.get("value") if isinstance(raw_action, dict) else None
     val = _parse_action_value(event.get("action_value") or action_fallback)
     ctx = event.get("context") if isinstance(event.get("context"), dict) else {}
+    if val.get("kind") in ("direct_review", "direct_review_edit"):
+        import direct_review
+
+        return direct_review.handle(
+            event, val, cfg, config_path or DEFAULT_CONFIG_PATH, op_oid,
+            opinion=_extract_form_opinion(event), send_fn=send_fn,
+            update_fn=update_card_fn or _default_update_card, submit=submit_direct,
+            submit_progress=submit_progress,
+        )
+    # A malformed direct callback must never mint a legacy approval token.
+    card_ids = [str(x) for x in (ctx.get("open_message_id"), event.get("message_id"),
+                                event.get("open_message_id")) if x]
+    if card_ids:
+        import state_ledger
+
+        with contextlib.closing(state_ledger._connect()) as db:
+            if any(db.execute("SELECT 1 FROM direct_reviews WHERE card_id=?", (mid,)).fetchone()
+                   for mid in card_ids):
+                return {"ok": False, "action": "rejected", "reason": "invalid_direct_review"}
     wb_action = str(val.get("wb_action") or "").strip().lower()
     wb_item_id = str(val.get("wb_item_id") or "").strip()
     wb_tab = str(val.get("wb_tab") or "").strip().lower()
@@ -1758,6 +1783,20 @@ def consume_loop(
     logger = log_fn or _log
     spawn = popen_fn or subprocess.Popen
     sleeper = sleep_fn or time.sleep
+    pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="direct-review")
+    progress_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="review-progress")
+
+    def complete_direct(job):
+        try:
+            result = job()
+            logger("event_result=" + json.dumps(result, ensure_ascii=False))
+        except Exception as exc:
+            # Exception details may contain approval credentials.
+            logger(f"direct review completion failed: {type(exc).__name__}")
+
+    def enqueue(job):
+        pool.submit(complete_direct, job)
+
     seen: Set[str] = set()
     stop_requested = False
     processing_event = False
@@ -1840,7 +1879,9 @@ def consume_loop(
                     processing_event = True
                     try:
                         cfg = router_state._load_json(cfg_path, {})
-                        res = handle_card_action_event(ev, cfg, seen_event_ids=seen)
+                        res = handle_card_action_event(ev, cfg, seen_event_ids=seen,
+                                                       config_path=cfg_path, submit_direct=enqueue,
+                                                       submit_progress=progress_pool.submit)
                         res_json = json.dumps(res, ensure_ascii=False)
                         if sys.stdout is not None:
                             try:
@@ -1893,6 +1934,8 @@ def consume_loop(
                 break
             backoff = min(max_backoff, backoff * 2.0)
     finally:
+        pool.shutdown(wait=True)
+        progress_pool.shutdown(wait=True)
         if is_main_thread:
             for sig, prev in prev_handlers.items():
                 try:
@@ -2073,7 +2116,7 @@ def main() -> int:
     if args.event_json:
         ev = json.loads(args.event_json)
         cfg = router_state._load_json(cfg_path, {})
-        res = handle_card_action_event(ev, cfg)
+        res = handle_card_action_event(ev, cfg, config_path=cfg_path)
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0 if res.get("ok") else 1
     parser.print_help()

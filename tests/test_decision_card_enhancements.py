@@ -468,7 +468,7 @@ class TestDecisionCardEnhancements(unittest.TestCase):
                 mock.patch.object(
                     card_action_handler,
                     "handle_card_action_event",
-                    side_effect=lambda ev, cfg, seen_event_ids=None: (
+                    side_effect=lambda ev, cfg, seen_event_ids=None, config_path=None, submit_direct=None, submit_progress=None: (
                         handled.append(str(ev.get("event_id") or "")) or {"ok": True}
                     ),
                 ),
