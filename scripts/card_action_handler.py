@@ -45,14 +45,13 @@ SEEN_EVENTS_LIMIT = 500
 def _authorized_operator_ids(cfg: Dict[str, Any]) -> Set[str]:
     out: Set[str] = set()
     dm = cfg.get("owner_bot_dm") if isinstance(cfg.get("owner_bot_dm"), dict) else {}
-    owner_oid = str(dm.get("owner_open_id") or "").strip()
+    owner_oid = dm["owner_open_id"].strip() if isinstance(dm.get("owner_open_id"), str) else ""
     if owner_oid:
         out.add(owner_oid)
     ic = cfg.get("interactive_cards") if isinstance(cfg.get("interactive_cards"), dict) else {}
-    for x in (ic.get("authorized_open_ids") or []):
-        s = str(x or "").strip()
-        if s:
-            out.add(s)
+    ids = ic.get("authorized_open_ids")
+    if isinstance(ids, list):
+        out.update(x.strip() for x in ids if isinstance(x, str) and x.strip())
     return out
 
 

@@ -142,6 +142,15 @@ def file_lock(
                 pass
 
 
+@contextlib.contextmanager
+def path_lock(path: Path, *, exclusive: bool = True) -> Iterator[None]:
+    """Use a stable lock inode even when the data file is atomically replaced."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.with_suffix(path.suffix + ".lock").open("a+b") as lf:
+        with file_lock(lf, exclusive=exclusive):
+            yield
+
+
 def safe_chmod(path: Union[Path, str], mode: int) -> None:
     """Apply POSIX file permissions; safely skipped on Windows."""
     if IS_WINDOWS:
@@ -198,6 +207,7 @@ def atomic_write_text(
             mode="w",
             encoding="utf-8",
             dir=str(dst.parent),
+            newline="",
             prefix=f".{dst.name}.",
             suffix=".tmp",
             delete=False,
@@ -205,6 +215,7 @@ def atomic_write_text(
             tmp_path = Path(tf.name)
             tf.write(content)
             tf.flush()
+            os.fsync(tf.fileno())
         if mode is not None:
             safe_chmod(tmp_path, mode)
         atomic_replace(tmp_path, dst, retries=retries)

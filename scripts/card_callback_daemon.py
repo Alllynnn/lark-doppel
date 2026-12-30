@@ -31,6 +31,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 import avatar_paths  # noqa: E402
+import platform_compat  # noqa: E402
 
 
 def _load_env_file(path: Path) -> Dict[str, str]:
@@ -84,9 +85,9 @@ def _build_confirmed_card(
 ) -> Dict[str, Any]:
     ts = datetime.now().strftime("%H:%M:%S")
     md_lines = [
-        f"**✅ 已确认**：{summary_text}",
+        "已收到操作，审批结果以业务处理为准。",
         "",
-        f"决策编号：`{decision_id}` · 确认时间：{ts}",
+        f"决策编号：`{decision_id}` · 接收时间：{ts}",
     ]
     if operator_open_id:
         md_lines.append(f"操作人：<at id={operator_open_id}></at>")
@@ -99,9 +100,9 @@ def _build_confirmed_card(
         "header": {
             "title": {
                 "tag": "plain_text",
-                "content": "决策已确认",
+                "content": "已收到操作",
             },
-            "template": "green",
+            "template": "blue",
         },
         "body": {
             "elements": [
@@ -116,8 +117,12 @@ def _build_confirmed_card(
 
 def _append_callback_record(log_path: Path, record: Dict[str, Any]) -> None:
     log_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(log_path, "a", encoding="utf-8") as f:
-        f.write(json.dumps(record, ensure_ascii=False) + "\n")
+    with platform_compat.path_lock(log_path):
+        fd = os.open(log_path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8", newline="") as f:
+            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
 
 
 def build_card_action_handler(log_path: Path):
@@ -174,11 +179,14 @@ def build_card_action_handler(log_path: Path):
         try:
             _append_callback_record(log_path, record)
         except Exception as exc:
-            sys.stderr.write(f"[card_callback_daemon] WARN failed to log callback: {exc}\n")
+            sys.stderr.write(f"[card_callback_daemon] WARN failed to log callback: {type(exc).__name__}\n")
             sys.stderr.flush()
+            return P2CardActionTriggerResponse(
+                {"toast": {"type": "error", "content": "记录失败，请重试"}}
+            )
 
         sys.stdout.write(
-            f"[card_callback_daemon] {record['time']} decision={decision_id} summary={summary}\n"
+            f"[card_callback_daemon] {record['time']} callback_recorded\n"
         )
         sys.stdout.flush()
 
@@ -187,7 +195,7 @@ def build_card_action_handler(log_path: Path):
             {
                 "toast": {
                     "type": "success",
-                    "content": f"已收到：{summary[:40]}",
+                    "content": "已收到操作",
                 },
                 "card": {
                     "type": "raw",
