@@ -119,6 +119,16 @@ _SEARCH_STOPWORDS = {
     "可以", "没有", "现在", "最近", "今天", "昨天", "目前", "如何", "是否", "有没有",
     "老师", "麻烦", "看下", "看一下", "查一下",
 }
+SUBAGENT_PERMISSION_GUARD_MARKER = "【子 session 权限防卡审批红线】"
+SUBAGENT_PERMISSION_GUARD_INLINE = (
+    f"{SUBAGENT_PERMISSION_GUARD_MARKER}若需调用 `delegate_task` 派发子代理，**严禁传入窄权限**"
+    "（`approval-required` / `auto-accept-edits` / `auto`）——请**省略 `runtimeMode`**"
+    "（自动继承父线程 `full-access`）或显式传 `full-access`；只读排查/审阅通过 prompt 约束范围，"
+    "切勿用降权模式代替只读（否则会弹窗卡等主人点批准）。跨机派发若遇远端链接权限上限拒批 "
+    "`full-access`（`runtime_mode_escalation_denied`），**严禁静默降级到 `auto-accept-edits`**"
+    "（尤其是部分不支持 `auto` 的 Provider 通道，会每条 shell 命令弹窗要求手动批准）；"
+    "优先改用免交互审批的通道/SSH 只读核查，或通过飞书提示请主人将远端设备链接升至 `Full access`。"
+)
 
 
 def _load_json(path: Path, default: Any) -> Any:
@@ -2527,6 +2537,16 @@ def cmd_bind(args: argparse.Namespace) -> int:
     return 0
 
 
+def _ensure_subagent_permission_guard(prompt: str) -> str:
+    """Idempotently append subagent full-access permission guardrail to launched worker prompts."""
+    text = str(prompt or "").rstrip()
+    if not text:
+        return ""
+    if SUBAGENT_PERMISSION_GUARD_MARKER in text:
+        return text
+    return f"{text}\n\n{SUBAGENT_PERMISSION_GUARD_INLINE}"
+
+
 def cmd_launch(args: argparse.Namespace) -> int:
     """Launch a new top-level T3 thread in an explicit target projectId via t3_thread_launch.
 
@@ -2549,6 +2569,9 @@ def cmd_launch(args: argparse.Namespace) -> int:
         prompt = Path(args.prompt_file).expanduser().read_text(encoding="utf-8")
     elif args.prompt_stdin:
         prompt = sys.stdin.read()
+
+    if prompt is not None and prompt.strip() and getattr(args, "no_delegation_guard", False) is not True:
+        prompt = _ensure_subagent_permission_guard(prompt)
 
     node_bin = os.environ.get("T3_ACP_MCP_NODE", "").strip()
     entrypoint = os.environ.get("T3_ACP_MCP_ENTRYPOINT", "").strip()
@@ -3196,6 +3219,8 @@ def _format_bound_topic_dispatch_message(
             ]
         )
     next_rule_idx = 5 if (not auto_reply_allowed or is_owner_dm_reply or is_owner_dm_short_confirm) else 4
+    lines.append(f"{next_rule_idx}. {SUBAGENT_PERMISSION_GUARD_INLINE}")
+    next_rule_idx += 1
     if any_media:
         lines.append(f"{next_rule_idx}. 本条含图片/文件附件，请先运行上方 `download-media` 命令查看真实附件内容再作答。")
         next_rule_idx += 1
@@ -3599,6 +3624,7 @@ def main() -> int:
     p_launch.add_argument("--thought-level", default=default_thought, choices=["low", "medium", "high", "xhigh"])
     p_launch.add_argument("--runtime-mode", default="full-access", choices=["approval-required", "auto-accept-edits", "auto", "full-access"])
     p_launch.add_argument("--interaction-mode", default="default", choices=["default", "plan"])
+    p_launch.add_argument("--no-delegation-guard", action="store_true", help="Skip appending the automatic subagent full-access permission guardrail to prompt")
     p_launch.add_argument("--bind-key", default="", help="Optional topic:* key to bind atomically after launch")
     p_launch.add_argument("--chat-id", default="", help="Optional chat_id metadata for topic binding")
     p_launch.add_argument("--client-request-id", default="", help="Optional idempotency key")
