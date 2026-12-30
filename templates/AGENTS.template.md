@@ -79,7 +79,8 @@ python3 <REPO_DIR>/scripts/router_state.py pull --lane main_inbox
 python3 <REPO_DIR>/scripts/router_state.py ack --lane main_inbox --last-id <max_event_id>
 ```
 
-- 若返回 `remaining_count > 0`，顺手将 `remaining_events` 路由完再 `ack` 一次即可退出。
+- 只确认本批已处理的水位。有表情、机器人私聊、告警或外部渠道时，分别追加 `--last-reaction-id <max_reaction_id>`、`--last-bot-p2p-id <max_bot_p2p_id>`、`--last-alert-ts <max_alert_ts>`、`--channel-cursor <name>=<max_event_id>`。不要借用其他消费者的拉取结果。
+- 若返回 `remaining_count > 0`，处理 `remaining_events` 后按各类实际编号和 `_alert_ts` 再次确认，直至尾巡为空。
 
 ---
 
@@ -157,7 +158,7 @@ EOF
 3. 按话题合并投送：
    - 已有话题绑定（`bound.thread_id` 非空）→ 直接续投原线程；
    - 新话题 → 绑定 `router_state.py bind` 后直投至该项目的常驻总控线程 `<PROJECT_MASTER_THREAD_ID>`（附件下载与源码排查均交由项目总控处理）。
-4. 推进游标：`python3 <REPO_DIR>/scripts/router_state.py ack --lane <lane_name> --last-id <max_event_id>`。
+4. 用 `python3 <REPO_DIR>/scripts/router_state.py ack --lane <lane_name> --last-id <max_event_id>` 确认消息，并按第 3 步显式附上本批各类别水位。
 
 ### 5.2 各项目常驻总控规范模板（复制到各业务项目仓 `AGENTS.md`）
 

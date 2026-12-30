@@ -31,6 +31,14 @@ except Exception:
     ImageDraw = None  # type: ignore[assignment]
 
 
+def _download_fixture(source, content_type):
+    """Exercise the same private output directory contract as the production downloaders."""
+    def download(*, out_dir, **kwargs):
+        local = Path(shutil.copyfile(source, out_dir / source.name))
+        return [{"path": str(local), "content_type": content_type, "bytes": local.stat().st_size}], "ok"
+    return download
+
+
 def _make_fake_urlopen(action: str, category: str, confidence: float, captured: list):
     def _fake_urlopen(req, timeout=None):
         body = json.loads(req.data.decode("utf-8"))
@@ -268,7 +276,7 @@ class TestMultimodalDecisionGate(unittest.TestCase):
         with mock.patch.dict(decision_gate.os.environ, {"GATE_API_KEY": "test-key"}), mock.patch.object(
             decision_gate,
             "_download_media_for_gate",
-            return_value=([{"path": str(sample_img), "content_type": "image/png", "bytes": sample_img.stat().st_size}], "ok"),
+            side_effect=_download_fixture(sample_img, "image/png"),
         ), mock.patch("urllib.request.urlopen", _make_fake_urlopen("IGNORE", "offline_personal", 0.96, captured)):
             dec = decision_gate.evaluate_row(row_img, self.db_path, config_path=self.cfg_path)
         self.assertEqual(dec["action"], "IGNORE")
@@ -296,7 +304,7 @@ class TestMultimodalDecisionGate(unittest.TestCase):
         with mock.patch.dict(decision_gate.os.environ, {"GATE_API_KEY": "test-key"}), mock.patch.object(
             decision_gate,
             "_download_media_for_gate",
-            return_value=([{"path": str(sample_ogg), "content_type": "audio/ogg", "bytes": sample_ogg.stat().st_size}], "ok"),
+            side_effect=_download_fixture(sample_ogg, "audio/ogg"),
         ), mock.patch("urllib.request.urlopen", _make_fake_urlopen("WAKE", "work_issue", 0.99, captured)):
             dec = decision_gate.evaluate_row(row_audio, self.db_path, config_path=self.cfg_path)
         self.assertEqual(dec["action"], "WAKE")
@@ -323,7 +331,7 @@ class TestMultimodalDecisionGate(unittest.TestCase):
         with mock.patch.dict(decision_gate.os.environ, {"GATE_API_KEY": "test-key"}), mock.patch.object(
             decision_gate,
             "_download_media_for_gate",
-            return_value=([{"path": str(sample_mp4), "content_type": "video/mp4", "bytes": sample_mp4.stat().st_size}], "ok"),
+            side_effect=_download_fixture(sample_mp4, "video/mp4"),
         ), mock.patch("urllib.request.urlopen", _make_fake_urlopen("WAKE", "work_issue", 0.99, captured)):
             dec = decision_gate.evaluate_row(row_vid, self.db_path, config_path=self.cfg_path)
         self.assertEqual(dec["action"], "WAKE")
@@ -438,7 +446,7 @@ class TestMultimodalDecisionGate(unittest.TestCase):
         with mock.patch.dict(decision_gate.os.environ, {"GATE_API_KEY": "test-key"}), mock.patch.object(
             decision_gate,
             "_download_media_for_gate",
-            return_value=([{"path": str(sample_img), "content_type": "image/png", "bytes": sample_img.stat().st_size}], "ok"),
+            side_effect=_download_fixture(sample_img, "image/png"),
         ), mock.patch("urllib.request.urlopen", _make_fake_urlopen("IGNORE", "banter", 0.62, captured)):
             dec = decision_gate.evaluate_row(row_img, self.db_path, config_path=self.cfg_path)
         self.assertEqual(dec["action"], "WAKE")

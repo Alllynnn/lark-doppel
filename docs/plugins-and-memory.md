@@ -104,7 +104,7 @@ python3 scripts/memory_provider.py search "发布流程" --limit 5
 
 启用后：
 - `router_state.py pull --lane main_inbox` 会自动合流外部渠道未处理事件、注入 `recent_chat_context` / `owner_live_chat` / `memory_hints` / `reply_cmd_hint` / `auto_reply_allowed` / `reply_confirmation_required`（外部渠道默认 `default_auto_reply_allowed: false`，需先经主人确认后再执行 `reply_cmd_hint`），并在输出 JSON 的 `external_channels` 中返回各渠道游标；
-- `router_state.py ack --lane main_inbox --last-id <id> [--channel-cursor wechat=<wid>]` 会原子推进外部渠道游标并执行尾巡，避免丢消息。
+- 混合批次使用 `router_state.py ack --lane main_inbox --last-id <id> --channel-cursor wechat=<wid>`。其中 `<id>` 是已处理的飞书消息编号，`<wid>` 取自本批 `external_channels.wechat.max_event_id`。每个已处理的外部渠道都要单独传入 `--channel-cursor`。只传 `--last-id` 时，旧客户端仅在单一外部渠道、无重叠拉取的情况下兼容自动确认。检查 `remaining_events`，处理后再确认相应编号。
 
 #### 2. `python_plugin` 自定义 Python 适配器
 

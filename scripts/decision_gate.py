@@ -14,8 +14,10 @@ import json
 import mimetypes
 import os
 import re
+import secrets
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -887,6 +889,39 @@ def _fetch_media_metadata(db_path: Path, row: Dict[str, Any]) -> Dict[str, Any]:
     return meta
 
 
+def _media_env() -> Dict[str, str]:
+    allowed = {"PATH", "SYSTEMROOT", "WINDIR", "TMPDIR", "TMP", "TEMP", "LANG", "LC_ALL"}
+    return {k: v for k, v in os.environ.items() if k.upper() in allowed}
+
+
+def _checked_media_path(path: Path, directory: Path, max_bytes: int) -> Optional[Path]:
+    """Only a regular, non-linked download directly inside the private staging directory."""
+    try:
+        if path.parent.resolve(strict=True) != directory.resolve(strict=True):
+            return None
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not 0 < info.st_size <= max_bytes:
+            return None
+        if path.resolve(strict=True).parent != directory.resolve(strict=True):
+            return None
+        return path
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def _supported_media_header(path: Path, modality: str) -> bool:
+    # Never let ffmpeg auto-detect a playlist or other indirection as an attachment.
+    with path.open("rb") as stream:
+        head = stream.read(16)
+    if modality == "video":
+        return head[4:8] == b"ftyp" or head.startswith((b"\x1aE\xdf\xa3", b"FLV")) or head[8:12] == b"AVI "
+    if modality == "audio":
+        return (head.startswith((b"OggS", b"ID3", b"fLaC", b"#!AMR", b"\x1aE\xdf\xa3"))
+                or head[4:8] == b"ftyp" or head[8:12] == b"WAVE"
+                or (len(head) > 1 and head[0] == 0xFF and head[1] & 0xE0 == 0xE0))
+    return True  # Native image/PDF decoders validate their own formats.
+
+
 def _probe_media_duration_secs(path: Path, timeout_secs: float = 4.0) -> float:
     ffprobe = shutil.which("ffprobe")
     if not ffprobe:
@@ -897,6 +932,7 @@ def _probe_media_duration_secs(path: Path, timeout_secs: float = 4.0) -> float:
                 ffprobe,
                 "-v",
                 "error",
+                "-protocol_whitelist", "file",
                 "-show_entries",
                 "format=duration",
                 "-of",
@@ -907,7 +943,7 @@ def _probe_media_duration_secs(path: Path, timeout_secs: float = 4.0) -> float:
             text=True,
             encoding="utf-8",
             errors="replace",
-            env=platform_compat.utf8_env(),
+            env=_media_env(),
             timeout=timeout_secs,
             **platform_compat.subprocess_hidden_kwargs(),
         )
@@ -1028,7 +1064,7 @@ def _encode_audio_part(
     if not ffmpeg:
         return None, 0, "ffmpeg_missing"
 
-    out_mp3 = tmp_dir / f"{path.stem}_gate.mp3"
+    out_mp3 = tmp_dir / f"gate-{secrets.token_hex(12)}.mp3"
     try:
         proc = subprocess.run(
             [
@@ -1036,6 +1072,7 @@ def _encode_audio_part(
                 "-y",
                 "-loglevel",
                 "error",
+                "-protocol_whitelist", "file",
                 "-i",
                 str(path),
                 "-t",
@@ -1053,7 +1090,7 @@ def _encode_audio_part(
             text=True,
             encoding="utf-8",
             errors="replace",
-            env=platform_compat.utf8_env(),
+            env=_media_env(),
             timeout=tc_timeout,
             **platform_compat.subprocess_hidden_kwargs(),
         )
@@ -1101,7 +1138,7 @@ def _encode_video_part(
     if not ffmpeg:
         return None, 0, "ffmpeg_missing"
 
-    out_mp4 = tmp_dir / f"{path.stem}_gate.mp4"
+    out_mp4 = tmp_dir / f"gate-{secrets.token_hex(12)}.mp4"
     vf = f"scale='min({max_edge},iw)':-2,fps={fps}"
     try:
         proc = subprocess.run(
@@ -1110,6 +1147,7 @@ def _encode_video_part(
                 "-y",
                 "-loglevel",
                 "error",
+                "-protocol_whitelist", "file",
                 "-i",
                 str(path),
                 "-t",
@@ -1140,7 +1178,7 @@ def _encode_video_part(
             text=True,
             encoding="utf-8",
             errors="replace",
-            env=platform_compat.utf8_env(),
+            env=_media_env(),
             timeout=tc_timeout,
             **platform_compat.subprocess_hidden_kwargs(),
         )
@@ -1312,7 +1350,7 @@ def _download_media_via_lark_cli(
 
     for idx, (fkey, rtype) in enumerate(keys[:limit], 1):
         ext = ".png" if rtype == "image" else ".bin"
-        dest = out_dir / f"gate_cli_{om_id}_{idx}{ext}"
+        dest = out_dir / f"gate_cli_{idx}{ext}"
         cmd = [
             lark_cli,
             "im",
@@ -1354,15 +1392,14 @@ def _download_media_via_lark_cli(
                 data_obj = parsed.get("data") if isinstance(parsed, dict) else parsed
                 if isinstance(data_obj, dict):
                     p_str = str(data_obj.get("path") or data_obj.get("output") or "").strip()
-                    if p_str and Path(p_str).is_file():
+                    if p_str:
                         actual_path = Path(p_str)
             except Exception:
                 pass
-        if not actual_path.is_file():
+        actual_path = _checked_media_path(actual_path, out_dir, max_bytes)
+        if actual_path is None:
             continue
         size = actual_path.stat().st_size
-        if size <= 0 or (max_bytes > 0 and size > max_bytes):
-            continue
         ct = "image/png" if rtype == "image" else "application/octet-stream"
         files.append({"path": str(actual_path), "content_type": ct, "bytes": size, "source": "lark_cli"})
 
@@ -1424,7 +1461,9 @@ def _download_media_for_gate(
             data = json.loads((out or "").strip())
             files = data.get("files") if isinstance(data, dict) else None
             if isinstance(files, list) and files:
-                return files, "ok"
+                valid = [f for f in files[:max_files] if isinstance(f, dict) and
+                         _checked_media_path(Path(str(f.get("path") or "")), out_dir, max_bytes)]
+                return (valid, "ok") if valid else ([], "unsafe_media_file")
             primary_err = "download_empty"
         except Exception:
             primary_err = "download_parse_error"
@@ -1524,7 +1563,7 @@ def _prepare_multimodal_parts(
             timeout_secs=dl_timeout,
             larkx_cfg=larkx_cfg,
         )
-        if dl_status != "ok" or not files:
+        if dl_status not in ("ok", "ok_lark_cli_fallback") or not files:
             meta["reason"] = dl_status
             meta["prep_ms"] = int((time.monotonic() - t0) * 1000)
             return [], meta
@@ -1533,9 +1572,12 @@ def _prepare_multimodal_parts(
         total_bytes = 0
         last_err = ""
         for item in files[:max_files]:
-            fpath = Path(str(item.get("path") or ""))
-            if not fpath.is_file():
-                last_err = "file_missing"
+            if not isinstance(item, dict):
+                last_err = "unsafe_media_file"
+                continue
+            fpath = _checked_media_path(Path(str(item.get("path") or "")), tmp_dir, max_raw)
+            if fpath is None or not _supported_media_header(fpath, target_modality):
+                last_err = "unsafe_media_file"
                 continue
             ct = str(item.get("content_type") or "")
             if target_modality == "image":
@@ -2503,10 +2545,10 @@ def _log_decision(log_path: Path, row: Dict[str, Any], dec: Dict[str, Any]) -> N
             "id": row.get("id"),
             "msg_id": row.get("msg_id"),
             "chat_id": row.get("chat_id"),
-            "chat_name": row.get("chat_name"),
-            "sender": row.get("sender_name"),
-            "snippet": (row.get("content") or "").replace("\n", " ")[:80],
-            **dec,
+            "action": dec.get("action"),
+            "layer": dec.get("layer"),
+            "category": dec.get("category"),
+            "elapsed_ms": dec.get("elapsed_ms"),
         },
     )
 

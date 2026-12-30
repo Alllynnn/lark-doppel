@@ -1078,14 +1078,18 @@ def cmd_cursor(cfg: EnvConfig, args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------------------
 # Subcommand: watch
 # ---------------------------------------------------------------------------
-def _load_state(path: Path) -> Optional[int]:
-    if not path.is_file():
-        return None
+def _load_state(path: Path, field: str = "last_id") -> Optional[int]:
+    """Only a missing checkpoint permits initialization at the current DB head."""
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-        return int(data["last_id"])
-    except Exception:
+    except FileNotFoundError:
         return None
+    value = data.get(field) if isinstance(data, dict) else None
+    if type(value) is int and value >= 0:
+        return value
+    if isinstance(value, str) and value.isascii() and value.isdecimal():
+        return int(value)
+    raise ValueError(f"Invalid {field} checkpoint in {path}")
 
 
 def _save_state(path: Path, last_id: int, chat_ids: List[str]) -> None:
@@ -1166,11 +1170,15 @@ def _query_new_rows(
     include_topic_followups: bool = False,
     topic_followup_checker: Optional[Callable[[sqlite3.Row], bool]] = None,
     plain_name_mention_enabled: bool = False,
+    through_id: Optional[int] = None,
 ) -> Tuple[List[sqlite3.Row], int]:
     con = open_ro_db(db_path)
     try:
         clauses = ["id > ?"]
         params: List[Any] = [last_id]
+        if through_id is not None:
+            clauses.append("id <= ?")
+            params.append(through_id)
         if chat_ids and not inbox:
             placeholders = ",".join("?" for _ in chat_ids)
             clauses.append(f"chat_id IN ({placeholders})")
@@ -3513,7 +3521,8 @@ def _check_send_confirmation_policy(
     if direct_review_id and (allowed or not confirmed or not identity_policy.is_card_button_only_mode(
             cfg_data, identity="user", chat_id=cid)):
         return {"ok": False, "aborted": "strict_review", "chat_id": cid}
-    if allowed:
+    # A policy change must not leave a supplied approval reusable after delivery.
+    if allowed and not (consume_token and confirmed and approval_token):
         return None
 
     perms = cfg_data.get("permissions") if isinstance(cfg_data.get("permissions"), dict) else {}
@@ -3590,6 +3599,7 @@ def cmd_send(cfg: EnvConfig, args: argparse.Namespace) -> int:
         return 1
 
     target = args.chat_id if backend == "larkx" else args.oc_chat_id
+    original = str(getattr(args, "guard_reply_to", None) or args.quote or args.root or "")
     direct_id = getattr(args, "direct_review_id", "")
     sha8 = hashlib.sha256(text.encode("utf-8")).hexdigest()[:8]
 
@@ -3638,7 +3648,7 @@ def cmd_send(cfg: EnvConfig, args: argparse.Namespace) -> int:
                 effective_root_id,
                 reply_in_thread,
                 int(getattr(args, "live_guard_secs", 180)),
-                reply_to_msg_id=getattr(args, "guard_reply_to", None) or args.quote or args.root,
+                reply_to_msg_id=original or None,
                 only_block_after_message=not bool(getattr(args, "guard_any_recent", False)),
                 after_ts=getattr(args, "guard_after_ts", None),
                 **({"strict": True, "gate_cfg": config} if direct_id else {}),
@@ -3683,8 +3693,7 @@ def cmd_send(cfg: EnvConfig, args: argparse.Namespace) -> int:
             confirmed=bool(getattr(args, "confirmed", False)),
             approval_token=str(getattr(args, "approval_token", "") or ""),
             source_thread=str(getattr(args, "source_thread", "") or ""),
-            reply_to=str(getattr(args, "guard_reply_to", None) or args.quote or args.root or ""),
-            claim_token=True,
+            reply_to=original,
             direct_review_id=direct_id,
             # Personal delivery cannot be retried, even after a manual not_sent resolution.
             consume_token=True,
@@ -3699,7 +3708,6 @@ def cmd_send(cfg: EnvConfig, args: argparse.Namespace) -> int:
             return 3
         import personal_delivery
 
-        original = str(getattr(args, "guard_reply_to", None) or args.quote or args.root or "")
         worker = str(getattr(args, "source_thread", "") or "")
         reserved = ""
         rc, out = 1, ""
@@ -3763,7 +3771,7 @@ def cmd_send(cfg: EnvConfig, args: argparse.Namespace) -> int:
         confirmed=bool(getattr(args, "confirmed", False)),
         approval_token=str(getattr(args, "approval_token", "") or ""),
         source_thread=str(getattr(args, "source_thread", "") or ""),
-        reply_to=str(getattr(args, "guard_reply_to", None) or args.quote or args.root or ""),
+        reply_to=original,
         claim_token=True,
         _claim_out=token_claim_cli,
     )

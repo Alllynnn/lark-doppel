@@ -224,43 +224,45 @@ class JsonlQueueChannelAdapter(ChannelAdapter):
         return proc_id, max(proc_id, pulled_id)
 
     def mark_pulled(self, last_processed_id: int, last_pulled_id: int) -> None:
-        prev = _load_json(self.cursor_path, {})
-        if not isinstance(prev, dict):
-            prev = {}
-        prev_proc, prev_pulled = self.read_cursors()
-        new_proc = max(prev_proc, int(last_processed_id))
-        new_pulled = max(prev_pulled, new_proc, int(last_pulled_id))
-        if new_pulled <= prev_pulled and self.cursor_path.is_file():
-            return
-        prev["last_processed_id"] = new_proc
-        prev["last_pulled_id"] = new_pulled
-        prev["lane"] = str(prev.get("lane") or self.merge_into_lane)
-        prev["channel"] = self.channel_name
-        prev["updated_at"] = datetime.now().isoformat(timespec="seconds")
-        _save_json_atomic(self.cursor_path, prev)
+        with platform_compat.path_lock(self.cursor_path):
+            prev = _load_json(self.cursor_path, {})
+            if not isinstance(prev, dict):
+                prev = {}
+            prev_proc, prev_pulled = self.read_cursors()
+            new_proc = max(prev_proc, int(last_processed_id))
+            new_pulled = max(prev_pulled, new_proc, int(last_pulled_id))
+            if new_pulled <= prev_pulled and self.cursor_path.is_file():
+                return
+            prev["last_processed_id"] = new_proc
+            prev["last_pulled_id"] = new_pulled
+            prev["lane"] = str(prev.get("lane") or self.merge_into_lane)
+            prev["channel"] = self.channel_name
+            prev["updated_at"] = datetime.now().isoformat(timespec="seconds")
+            _save_json_atomic(self.cursor_path, prev)
 
     def ack(self, last_id: int) -> Dict[str, Any]:
-        prev_proc, prev_pulled = self.read_cursors()
-        new_proc = max(prev_proc, int(last_id))
-        remaining = self.pull_events(new_proc)
-        rem_ids = [int(e.get("channel_event_id") or 0) for e in remaining]
-        next_pulled = max(rem_ids, default=new_proc)
-        prev = _load_json(self.cursor_path, {})
-        if not isinstance(prev, dict):
-            prev = {}
-        prev["last_processed_id"] = new_proc
-        prev["last_pulled_id"] = max(new_proc, next_pulled)
-        prev["lane"] = str(prev.get("lane") or self.merge_into_lane)
-        prev["channel"] = self.channel_name
-        prev["updated_at"] = datetime.now().isoformat(timespec="seconds")
-        _save_json_atomic(self.cursor_path, prev)
-        return {
-            "ok": True,
-            "channel": self.channel_name,
-            "last_processed_id": new_proc,
-            "remaining_count": len(remaining),
-            "remaining_events": remaining,
-        }
+        with platform_compat.path_lock(self.cursor_path):
+            prev_proc, prev_pulled = self.read_cursors()
+            new_proc = max(prev_proc, int(last_id))
+            remaining = self.pull_events(new_proc)
+            rem_ids = [int(e.get("channel_event_id") or 0) for e in remaining]
+            next_pulled = max(rem_ids, default=new_proc)
+            prev = _load_json(self.cursor_path, {})
+            if not isinstance(prev, dict):
+                prev = {}
+            prev["last_processed_id"] = new_proc
+            prev["last_pulled_id"] = max(prev_pulled, new_proc, next_pulled)
+            prev["lane"] = str(prev.get("lane") or self.merge_into_lane)
+            prev["channel"] = self.channel_name
+            prev["updated_at"] = datetime.now().isoformat(timespec="seconds")
+            _save_json_atomic(self.cursor_path, prev)
+            return {
+                "ok": True,
+                "channel": self.channel_name,
+                "last_processed_id": new_proc,
+                "remaining_count": len(remaining),
+                "remaining_events": remaining,
+            }
 
     def format_reply_hints(self, ev: Dict[str, Any]) -> Dict[str, str]:
         vals = {
@@ -291,14 +293,14 @@ class JsonlQueueChannelAdapter(ChannelAdapter):
             return []
         out: List[Dict[str, Any]] = []
         seen: set[int] = set()
-        for raw_line in self.queue_path.read_text(encoding="utf-8", errors="replace").splitlines():
-            line = raw_line.strip()
-            if not line:
+        for line in self.queue_path.read_bytes().split(b"\n"):
+            if not line.strip():
                 continue
             try:
-                obj = json.loads(line)
-            except Exception:
-                continue
+                obj = json.loads(line.decode("utf-8"))
+            except ValueError:
+                # An external producer may still be writing. Never pass an unreadable frame.
+                break
             if not isinstance(obj, dict):
                 continue
             # Support both flat single-event lines and {"events": [...]} batch envelopes

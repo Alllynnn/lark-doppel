@@ -785,3 +785,15 @@ class DirectReviewTests(unittest.TestCase):
                        "'100','owner','out',102,'quoted')")
         self.assertEqual(self.click()["status"], "takeover")
         self.transport.assert_not_called()
+
+    def test_allowlist_change_does_not_preserve_supplied_approval(self):
+        sender, _ = self.mock_cli()
+        args = self.personal_args()
+        self.cfg["permissions"]["auto_reply_allowlist_chat_ids"] = ["20"]
+        self.path.write_text(json.dumps(self.cfg), encoding="utf8")
+        self.assertEqual(self.send_personal(args), 0)
+        ok, reason, _ = identity_policy.verify_approval_token(
+            self.cfg, args.approval_token, source_thread="worker-1", chat_id="20", reply_to="21", identity="user")
+        self.assertFalse(ok)
+        self.assertEqual(reason, "approval_token_already_used")
+        sender.assert_called_once()

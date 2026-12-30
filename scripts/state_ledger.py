@@ -29,6 +29,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 import avatar_paths  # noqa: E402
+import inbox_queue  # noqa: E402
 import platform_compat  # noqa: E402
 
 STATE_DIR = avatar_paths.get_state_dir()
@@ -71,6 +72,7 @@ CREATE TABLE IF NOT EXISTS deliveries (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_deliveries_dedupe ON deliveries(target_thread, msg_id, status, created_ts);
+CREATE INDEX IF NOT EXISTS idx_deliveries_event ON deliveries(target_thread, event_key, status, created_ts);
 CREATE INDEX IF NOT EXISTS idx_deliveries_lane_ts ON deliveries(lane, created_ts);
 
 CREATE TABLE IF NOT EXISTS decisions (
@@ -166,20 +168,6 @@ def _connect(db_path: Optional[Path] = None) -> sqlite3.Connection:
     return conn
 
 
-def _make_event_key(lane: str, ev: Dict[str, Any]) -> str:
-    kind = str(ev.get("event_kind") or "message").strip().lower()
-    if kind == "reaction" and int(ev.get("reaction_id") or 0) > 0:
-        return f"{lane}:r:{int(ev['reaction_id'])}"
-    if kind == "bot_p2p_message" and int(ev.get("bot_p2p_id") or 0) > 0:
-        return f"{lane}:bp:{int(ev['bot_p2p_id'])}"
-    if int(ev.get("id") or 0) > 0:
-        return f"{lane}:m:{int(ev['id'])}"
-    mid = str(ev.get("msg_id") or "").strip()
-    if mid:
-        return f"{lane}:mid:{mid}"
-    return f"{lane}:ts:{time.time_ns()}"
-
-
 def record_queued_events(
     lane: str,
     events: List[Dict[str, Any]],
@@ -199,7 +187,7 @@ def record_queued_events(
             for ev in events:
                 if not isinstance(ev, dict):
                     continue
-                ek = _make_event_key(lane, ev)
+                ek = inbox_queue.event_key(lane, ev)
                 gate = ev.get("gate") if isinstance(ev.get("gate"), dict) else {}
                 conn.execute(
                     """
@@ -245,6 +233,7 @@ def record_delivery(
     target_thread: str,
     msg_ids: Iterable[str],
     *,
+    events: Optional[List[Dict[str, Any]]] = None,
     status: str = "dispatched",
     run_id: str = "",
     error: str = "",
@@ -253,8 +242,11 @@ def record_delivery(
     if db_path is None and os.environ.get("FEISHU_TEST_MODE") == "1":
         return 0
     mids = [str(m or "").strip() for m in msg_ids if str(m or "").strip()]
-    if not mids:
-        mids = [""]
+    if events is not None:
+        entries = [(str(ev.get("msg_id") or "").strip(), inbox_queue.event_key(lane, ev)) for ev in events]
+    else:
+        # Legacy callers provide only message IDs, never authorize a reaction/P2P update.
+        entries = [(mid, f"{lane}:{mid}" if mid else "") for mid in mids or [""]]
     now_ts = time.time()
     now_iso = _now_iso()
     written = 0
@@ -262,7 +254,7 @@ def record_delivery(
         conn = _connect(db_path)
         try:
             conn.execute("BEGIN IMMEDIATE;")
-            for mid in mids:
+            for mid, key in entries:
                 conn.execute(
                     """
                     INSERT INTO deliveries (lane, target_thread, msg_id, event_key, status, run_id, error, created_ts, created_at)
@@ -272,7 +264,7 @@ def record_delivery(
                         lane,
                         target_thread,
                         mid,
-                        f"{lane}:{mid}" if mid else "",
+                        key,
                         status,
                         str(run_id or ""),
                         str(error or "")[:500],
@@ -280,10 +272,16 @@ def record_delivery(
                         now_iso,
                     ),
                 )
-                if mid and status == "dispatched":
+                if events is not None and status == "dispatched":
                     conn.execute(
-                        "UPDATE events SET status='dispatched', updated_at=? WHERE msg_id=? AND status='queued'",
-                        (now_iso, mid),
+                        "UPDATE events SET status='dispatched', updated_at=? WHERE event_key=? AND status='queued'",
+                        (now_iso, key),
+                    )
+                elif mid and status == "dispatched":
+                    conn.execute(
+                        "UPDATE events SET status='dispatched', updated_at=? "
+                        "WHERE lane=? AND msg_id=? AND event_kind='message' AND status='queued'",
+                        (now_iso, lane, mid),
                     )
                 written += 1
             conn.execute("COMMIT;")
@@ -298,10 +296,11 @@ def was_delivered_recently(
     target_thread: str,
     msg_id: str,
     *,
+    event_key: str = "",
     window_secs: float = 300.0,
     db_path: Optional[Path] = None,
 ) -> bool:
-    if not target_thread or not msg_id:
+    if not target_thread or not (event_key or msg_id):
         return False
     if db_path is None and os.environ.get("FEISHU_TEST_MODE") == "1":
         return False
@@ -309,13 +308,11 @@ def was_delivered_recently(
     try:
         conn = _connect(db_path)
         try:
+            column = "event_key" if event_key else "msg_id"
             row = conn.execute(
-                """
-                SELECT 1 FROM deliveries
-                WHERE target_thread=? AND msg_id=? AND status='dispatched' AND created_ts>=?
-                LIMIT 1
-                """,
-                (target_thread, msg_id, cutoff),
+                f"SELECT 1 FROM deliveries WHERE target_thread=? AND {column}=? "
+                "AND status='dispatched' AND created_ts>=? LIMIT 1",
+                (target_thread, event_key or msg_id, cutoff),
             ).fetchone()
             return row is not None
         finally:
