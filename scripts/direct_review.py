@@ -66,8 +66,8 @@ def _snapshot(cfg, cid: str, mid: str) -> Dict[str, Any]:
     sql = "SELECT MAX(id) FROM messages WHERE chat_id=?"
     params = [cid]
     if route["root"]:
-        sql += " AND (root_id=? OR msg_id=? OR anchor=?)"
-        params.extend([route["root"]] * 3)
+        sql += " AND (root_id=? OR msg_id=? OR anchor=? OR parent_id=?)"
+        params.extend([route["root"]] * 3 + [mid])
     elif route["chat_type"] in (2, 3):
         sql += " AND (msg_id=? OR parent_id=? OR root_id=?)"
         params.extend([mid] * 3)
@@ -182,7 +182,8 @@ def publish(args, cfg, text: str) -> int:
                 if changed.rowcount != 1:
                     raise ValueError("superseded during publish")
                 older = (" WHERE chat_id=? AND reply_to=? AND (reply_to<>'' OR source_thread=?) "
-                         "AND status IN ('pending','issuing','edit_failed') "
+                         "AND (status IN ('pending','issuing','edit_failed') "
+                         "OR (status='editing' AND snapshot<>'')) "
                          "AND rowid < (SELECT rowid FROM direct_reviews WHERE decision_id=?)")
                 params = (cid, mid, tid, decision)
                 cards = db.execute("SELECT card_id,decision_id FROM direct_reviews" + older
@@ -216,8 +217,8 @@ def check_transport(args, cfg, text):
     draft = json.loads(row[0])
     guard = reply._get_live_guard_policy(cfg)
     route = draft["context"]["route"]
-    owner = cfg.get("owner_bot_dm") or {}
-    return (args.confirmed and not args.force_after_owner and not args.title and args.no_auto_at
+    owner = reply._resolve_owner_bot_dm(cfg, draft["origin"])
+    return (owner is not None and args.confirmed and not args.force_after_owner and not args.title and args.no_auto_at
             and args.live_guard_secs == guard["window_secs"]
             and args.guard_any_recent != guard["only_block_after_message"]
             and args.guard_after_ts == (None if mid else row[1])
@@ -363,8 +364,13 @@ def _complete(cfg, config_path, row, draft, event_id, state, owner_chat, card_to
             state = "edit_failed"
 
         with closing(state_ledger._connect()) as db:
-            db.execute("UPDATE direct_reviews SET status=?,snapshot=? WHERE decision_id=? AND status='editing'",
-                       (state, row["snapshot"] if state == "edit_failed" else "", decision))
+            changed = db.execute(
+                "UPDATE direct_reviews SET status=?,snapshot=? WHERE decision_id=? AND status='editing'",
+                (state, row["snapshot"] if state == "edit_failed" else "", decision))
+            if not changed.rowcount:
+                # A replacement card has already retired this one. Never patch over it.
+                return {"ok": False, "action": "direct_review", "status": "superseded",
+                        "decision_id": decision, "event_id": event_id}
 
     _audit(cfg, action="approved_send" if sent else "direct_review_" + state, source_thread=tid,
            chat_id=row["chat_id"] if sent else owner_chat, reply_to=row["reply_to"] if sent else "",

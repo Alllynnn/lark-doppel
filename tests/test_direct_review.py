@@ -659,3 +659,129 @@ class DirectReviewTests(unittest.TestCase):
             self.assertEqual(result.result()["status"], "sent")
         self.update.assert_called_with("callback", "om_1", "已发送 · send-1", "已发送")
         self.transport.assert_called_once()
+
+    def personal_args(self, cid="20", mid="21", worker="worker-1", *, auto=False, root_only=False):
+        argv = ["send", "--chat-id", cid, "--text", "business", "--config", str(self.path),
+                "--source-thread", worker, "--execute"]
+        if mid:
+            argv.extend(["--root" if root_only else "--guard-reply-to", mid])
+        if not auto:
+            token = identity_policy.issue_approval_token(
+                self.cfg, source_thread=worker, operator_open_id="ou_owner", action_code="confirm_send",
+                target_chat_id=cid, target_reply_to=mid, target_identity="user",
+            )["token"]
+            argv.extend(["--confirmed", "--approval-token", token])
+        return larkx_watch.build_parser().parse_args(argv)
+
+    def send_personal(self, args):
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            return larkx_watch.cmd_send(larkx_watch.EnvConfig(), args)
+
+    def test_legacy_failure_and_manual_unlock_require_fresh_approval(self):
+        sender, _ = self.mock_cli()
+        sender.return_value = (1, "", "502")
+        args = self.personal_args()
+        self.assertEqual(self.send_personal(args), 1)
+        with closing(state_ledger._connect()) as db:
+            decision = db.execute("SELECT decision_id FROM direct_reviews WHERE status='unknown'").fetchone()[0]
+        personal_delivery.resolve(decision, "not_sent", "", "checked original", True)
+        sender.return_value = (0, '{"ok":true,"chat_id":"20","msg_id":"99"}', "")
+        self.assertEqual(self.send_personal(args), 3)
+        sender.assert_called_once()
+        self.assertEqual(self.send_personal(self.personal_args()), 0)
+
+    def test_legacy_timeout_spends_token_before_transport(self):
+        sender, _ = self.mock_cli()
+        args = self.personal_args()
+        sender.side_effect = subprocess.TimeoutExpired("send", 30)
+        with self.assertRaises(subprocess.TimeoutExpired):
+            self.send_personal(args)
+        ok, reason, _ = identity_policy.verify_approval_token(
+            self.cfg, args.approval_token, source_thread="worker-1", chat_id="20", reply_to="21", identity="user")
+        self.assertFalse(ok)
+        self.assertEqual(reason, "approval_token_already_used")
+
+    def test_root_only_legacy_claim_uses_original(self):
+        sender, _ = self.mock_cli()
+        self.assertEqual(self.send_personal(self.personal_args(mid="19", root_only=True)), 0)
+        self.assertFalse(personal_delivery.claim("20", "19", "worker-2"))
+        sender.assert_called_once()
+
+    def test_proactive_dm_and_allowlist_respect_direct_claim(self):
+        self.publish(cid="30", mid="")
+        queue = []
+        self.assertEqual(self.click(submit=queue.append)["status"], "sending")
+        sender, _ = self.mock_cli()
+        self.assertEqual(self.send_personal(self.personal_args("30", "")), 3)
+        self.cfg["permissions"]["auto_reply_allowlist_chat_ids"] = ["30"]
+        self.path.write_text(json.dumps(self.cfg), encoding="utf8")
+        self.assertEqual(self.send_personal(self.personal_args("30", "", auto=True)), 3)
+        sender.assert_not_called()
+        sender.return_value = (0, '{"ok":true,"chat_id":"30","msg_id":"98"}', "")
+        self.assertEqual(self.send_personal(self.personal_args("30", "", "worker-2", auto=True)), 0)
+
+    def test_allowlist_reply_cannot_bypass_direct_reservation(self):
+        self.publish()
+        self.assertEqual(self.click(submit=lambda job: None)["status"], "sending")
+        sender, _ = self.mock_cli()
+        self.cfg["permissions"]["auto_reply_allowlist_chat_ids"] = ["20"]
+        self.path.write_text(json.dumps(self.cfg), encoding="utf8")
+        self.assertEqual(self.send_personal(self.personal_args(worker="worker-2", auto=True)), 3)
+        sender.assert_not_called()
+
+    def test_group_takeover_survives_twenty_unrelated_replies(self):
+        self.publish()
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.executemany("INSERT INTO messages VALUES (?,?,'20',2,'group','topic',-4,?,'','',"
+                           "'100','owner','out',?,'manual')",
+                           [(i, str(i+100), "19" if i == 3 else "18", i+100) for i in range(3, 24)])
+        self.assertEqual(self.click()["status"], "takeover")
+        self.transport.assert_not_called()
+
+    def test_parent_quote_outside_topic_changes_snapshot(self):
+        self.publish()
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("INSERT INTO messages VALUES (3,'33','20',2,'group','chat',3,'','21','',"
+                       "'8','Casey','in',102,'quoted')")
+        self.assertEqual(self.click()["status"], "blocked")
+        self.transport.assert_not_called()
+
+    def test_replacement_during_edit_failure_stays_superseded(self):
+        self.publish()
+        queue = []
+        old = self.buttons["edit"]
+        self.click("edit", submit=queue.append, form_value={"custom_reply": "edit"})
+        self.replace(handler, "_default_update_card")
+        self.publish_card.return_value = (True, "om_2", "ok")
+        self.publish(2)
+        self.worker.return_value = (False, {}, "offline")
+        self.assertEqual(queue.pop()()["status"], "superseded")
+        self.assertFalse(self.click("edit", action_value=old, form_value={"custom_reply":"retry"})["ok"])
+        self.worker.assert_called_once()
+        self.assertEqual(self.click(card="om_2")["status"], "sent")
+
+    def test_owner_chat_map_supported_by_transport(self):
+        owner = self.cfg["owner_bot_dm"]
+        owner["oc_chat_ids"] = {"10": owner.pop("oc_chat_id")}
+        self.path.write_text(json.dumps(self.cfg), encoding="utf8")
+        self.publish()
+        sender, _ = self.mock_cli()
+        self.assertEqual(self.click()["status"], "sent")
+        sender.assert_called_once()
+
+    def test_instant_ack_leaves_business_reply_available(self):
+        sender, _ = self.mock_cli()
+        self.cfg["permissions"]["auto_reply_allowlist_chat_ids"] = ["20"]
+        self.path.write_text(json.dumps(self.cfg), encoding="utf8")
+        self.assertEqual(self.send_personal(self.personal_args(worker="daemon:instant_ack:main_inbox", auto=True)), 0)
+        self.assertEqual(self.send_personal(self.personal_args(auto=True)), 0)
+        self.assertEqual(self.send_personal(self.personal_args(auto=True)), 3)
+        self.assertEqual(sender.call_count, 2)
+
+    def test_owner_quoting_topic_child_in_main_chat_takes_over(self):
+        self.publish()
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("INSERT INTO messages VALUES (3,'33','20',2,'group','chat',3,'','21','',"
+                       "'100','owner','out',102,'quoted')")
+        self.assertEqual(self.click()["status"], "takeover")
+        self.transport.assert_not_called()

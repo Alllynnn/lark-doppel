@@ -4103,6 +4103,7 @@ def main() -> int:
     # spawning any subprocess or DB lookup.
     ir_cfg = identity_policy.get_identity_routing_config(cfg_data)
     cid_str = str(args.chat_id).strip()
+    approval_target = str(args.reply_to or args.quote or args.root or "")
     if not ir_cfg["enabled"]:
         confirm_rc, _ = _enforce_reply_confirmation_gate_ex(
             cfg_data,
@@ -4113,7 +4114,7 @@ def main() -> int:
             identity="bot" if args.as_identity == "bot" else "user",
             approval_token=str(getattr(args, "approval_token", "") or ""),
             source_thread=str(getattr(args, "source_thread", "") or ""),
-            reply_to=str(args.reply_to or args.quote or ""),
+            reply_to=approval_target,
             claim_token=False,
         )
         if confirm_rc is not None:
@@ -4128,7 +4129,7 @@ def main() -> int:
             identity=args.as_identity,
             approval_token=str(getattr(args, "approval_token", "") or ""),
             source_thread=str(getattr(args, "source_thread", "") or ""),
-            reply_to=str(args.reply_to or args.quote or ""),
+            reply_to=approval_target,
             claim_token=False,
         )
         if confirm_rc is not None:
@@ -4193,7 +4194,7 @@ def main() -> int:
             identity=gate_identity,
             approval_token=str(getattr(args, "approval_token", "") or ""),
             source_thread=str(getattr(args, "source_thread", "") or ""),
-            reply_to=str(args.reply_to or args.quote or ""),
+            reply_to=approval_target,
             claim_token=True,
         )
         if confirm_rc is not None:
@@ -4234,7 +4235,7 @@ def main() -> int:
         identity="user",
         approval_token=str(getattr(args, "approval_token", "") or ""),
         source_thread=str(getattr(args, "source_thread", "") or ""),
-        reply_to=str(args.reply_to or args.quote or ""),
+        reply_to=approval_target,
         claim_token=False,
     )
     if confirm_rc is not None:
@@ -4253,7 +4254,7 @@ def main() -> int:
         live_guard_secs=int(args.live_guard_secs or 0),
         execute=args.execute,
         no_auto_at=args.no_auto_at,
-        guard_reply_to=args.reply_to or resolved["quote"],
+        guard_reply_to=approval_target or resolved["quote"],
         only_block_after_message=lcg_policy["only_block_after_message"],
         guard_after_ts=args.after_ts,
         config_path=str(cfg_path),
@@ -4283,7 +4284,7 @@ def main() -> int:
         args.execute
         and proc.returncode != 0
         and proc.returncode not in (2, 3)
-        and not (args.confirmed and (args.reply_to or resolved["quote"]))
+        and not (args.confirmed and (approval_target or resolved["quote"]))
         and resolved["root"]
         and "502" in combined_err
     ):
@@ -4307,7 +4308,7 @@ def main() -> int:
                 live_guard_secs=int(args.live_guard_secs or 0),
                 execute=True,
                 no_auto_at=args.no_auto_at,
-                guard_reply_to=args.reply_to or resolved["quote"],
+                guard_reply_to=approval_target or resolved["quote"],
                 only_block_after_message=lcg_policy["only_block_after_message"],
                 guard_after_ts=args.after_ts,
                 config_path=str(cfg_path),
@@ -4340,7 +4341,7 @@ def main() -> int:
                 live_guard_secs=int(args.live_guard_secs or 0),
                 execute=True,
                 no_auto_at=args.no_auto_at,
-                guard_reply_to=args.reply_to or fallback_quote,
+                guard_reply_to=approval_target or fallback_quote,
                 only_block_after_message=lcg_policy["only_block_after_message"],
                 guard_after_ts=args.after_ts,
                 config_path=str(cfg_path),
@@ -4384,7 +4385,7 @@ def main() -> int:
                 "action": args.kind,
                 "chat_id": str(args.chat_id),
                 "chat_name": resolved["chat_name"],
-                "reply_to": str(args.reply_to or args.quote or ""),
+                "reply_to": approval_target,
                 "root_id": str(resolved["root"] or ""),
                 "sent_msg_id": sent_msg_id,
                 "mode": resolved["mode"] + ("+502_fallback" if used_fallback else ""),

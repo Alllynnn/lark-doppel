@@ -3222,7 +3222,10 @@ def _check_owner_live_chat_guard(
         private_topic = strict and chat_type == 1 and reply_in_thread and effective_root_id
         scope_sql = ""
         scope_params = [str(chat_id)]
-        if private_topic:
+        if chat_type in (2, 3) and reply_in_thread and effective_root_id:
+            scope_sql = " AND (root_id=? OR parent_id=?)"
+            scope_params.extend([str(effective_root_id), target_mid])
+        elif private_topic:
             scope_sql = " AND (root_id=? OR anchor=? OR msg_id=? OR parent_id=?)"
             scope_params.extend([str(effective_root_id)] * 3 + [target_mid])
         out_rows = con.execute(
@@ -3386,7 +3389,7 @@ def _check_owner_live_chat_guard(
             if _is_owner_summon_for_guard(raw_content, b_snames):
                 continue
             if reply_in_thread and effective_root_id:
-                if r_root == str(effective_root_id):
+                if r_root == str(effective_root_id) or (target_mid and r_parent == target_mid):
                     if after_target:
                         matched_reason = "owner_replied_in_same_topic"
                     elif (not enforce_strict_after) and age_secs <= live_guard_secs:
@@ -3485,6 +3488,7 @@ def _check_send_confirmation_policy(
     reply_to: str = "",
     direct_review_id: str = "",
     claim_token: bool = False,
+    consume_token: bool = False,
     _claim_out: Optional[Dict[str, Any]] = None,
 ) -> Optional[Dict[str, Any]]:
     """Enforce the default confirm-before-send & strict button-only policy for `larkx_watch.py send --execute`.
@@ -3542,6 +3546,7 @@ def _check_send_confirmation_policy(
             source_thread=source_thread,
             reply_to=reply_to,
             claim=claim_token,
+            consume=consume_token,
             direct_review_id=direct_review_id,
         )
         if not tok_ok:
@@ -3633,7 +3638,7 @@ def cmd_send(cfg: EnvConfig, args: argparse.Namespace) -> int:
                 effective_root_id,
                 reply_in_thread,
                 int(getattr(args, "live_guard_secs", 180)),
-                reply_to_msg_id=getattr(args, "guard_reply_to", None) or args.quote,
+                reply_to_msg_id=getattr(args, "guard_reply_to", None) or args.quote or args.root,
                 only_block_after_message=not bool(getattr(args, "guard_any_recent", False)),
                 after_ts=getattr(args, "guard_after_ts", None),
                 **({"strict": True, "gate_cfg": config} if direct_id else {}),
@@ -3672,17 +3677,17 @@ def cmd_send(cfg: EnvConfig, args: argparse.Namespace) -> int:
         if guard_block is not None:
             print(json.dumps(guard_block, ensure_ascii=False, indent=2))
             return 3 if guard_block.get("aborted") == "strict_review" else 2
-        token_claim: Dict[str, Any] = {}
         confirm_block = _check_send_confirmation_policy(
             str(target or ""),
             config_path=getattr(args, "config", None),
             confirmed=bool(getattr(args, "confirmed", False)),
             approval_token=str(getattr(args, "approval_token", "") or ""),
             source_thread=str(getattr(args, "source_thread", "") or ""),
-            reply_to=str(getattr(args, "guard_reply_to", None) or getattr(args, "quote", None) or ""),
+            reply_to=str(getattr(args, "guard_reply_to", None) or args.quote or args.root or ""),
             claim_token=True,
             direct_review_id=direct_id,
-            _claim_out=token_claim,
+            # Personal delivery cannot be retried, even after a manual not_sent resolution.
+            consume_token=True,
         )
         if confirm_block is not None:
             print(json.dumps(confirm_block, ensure_ascii=False))
@@ -3694,12 +3699,15 @@ def cmd_send(cfg: EnvConfig, args: argparse.Namespace) -> int:
             return 3
         import personal_delivery
 
-        original = str(getattr(args, "guard_reply_to", None) or args.quote or "")
+        original = str(getattr(args, "guard_reply_to", None) or args.quote or args.root or "")
         worker = str(getattr(args, "source_thread", "") or "")
         reserved = ""
         rc, out = 1, ""
         try:
-            if direct_id or (original and getattr(args, "confirmed", False)):
+            # A daemon acknowledgement must leave the target free for the business reply.
+            instant_ack = (worker.startswith("daemon:instant_ack:") and not direct_id
+                           and not getattr(args, "confirmed", False))
+            if not instant_ack:
                 reserved = personal_delivery.claim(str(target), original, worker, direct_id)
                 if not reserved:
                     print(json.dumps({"ok": False, "aborted": "duplicate_delivery", "chat_id": target}))
@@ -3727,16 +3735,6 @@ def cmd_send(cfg: EnvConfig, args: argparse.Namespace) -> int:
             if reserved and not direct_id:
                 last = out.strip().splitlines()[-1] if out.strip() else ""
                 personal_delivery.finish(reserved, *personal_delivery.outcome(rc, last, str(target)))
-            if token_claim.get("token") and not direct_id:
-                identity_policy.finalize_approval_token(
-                    token_claim.get("cfg_data"),
-                    token_claim["token"],
-                    claim_id=token_claim.get("claim_id", ""),
-                    mark_used=(rc == 0),
-                    release=(rc != 0),
-                    used_chat_id=token_claim.get("chat_id", ""),
-                    used_identity="user",
-                )
         last_line = out.strip().splitlines()[-1] if out.strip() else ""
         # Once the API ran, a subprocess failure is never a preflight rejection.
         if reserved and personal_delivery.outcome(rc, last_line, str(target))[0] != "sent":
@@ -3765,7 +3763,7 @@ def cmd_send(cfg: EnvConfig, args: argparse.Namespace) -> int:
         confirmed=bool(getattr(args, "confirmed", False)),
         approval_token=str(getattr(args, "approval_token", "") or ""),
         source_thread=str(getattr(args, "source_thread", "") or ""),
-        reply_to=str(getattr(args, "guard_reply_to", None) or getattr(args, "quote", None) or ""),
+        reply_to=str(getattr(args, "guard_reply_to", None) or args.quote or args.root or ""),
         claim_token=True,
         _claim_out=token_claim_cli,
     )

@@ -1804,7 +1804,7 @@ def _maybe_dispatch_instant_ack(
                 "--kind",
                 "instant_ack",
                 "--source-thread",
-                f"daemon:{lane['name']}",
+                f"daemon:instant_ack:{lane['name']}",
                 "--text",
                 ack_text,
             ]
